@@ -1,17 +1,21 @@
-"""Comprehensive unit tests for the pure-stdlib RSIBox Python SDK (3.11+ & 3.14+)."""
+"""Comprehensive unit tests for the RSIBox Python SDK (3.11+ & 3.14+)."""
 
 from __future__ import annotations
 
 import hashlib
 import io
 import json
+import os
 import threading
 import time
+import types
+import urllib.error
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from rsibox import ExecWaitTimeout, RsiboxAPIError, RsiboxClient
@@ -72,7 +76,9 @@ class MockGateway:
     """Thread-safe local HTTP server mocking all 25 RSIBox public endpoints."""
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self.requests: list[dict[str, Any]] = []
+        self.connections_opened = 0
         self.retry_once_remaining = 0
         self.exec_polls = 0
         self.exec_state = "done"
@@ -103,6 +109,11 @@ class MockGateway:
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+
+            def setup(self) -> None:
+                super().setup()
+                with gw._lock:
+                    gw.connections_opened += 1
 
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 return
@@ -821,8 +832,8 @@ def test_direct_file_transfer_and_fallbacks(gateway: MockGateway) -> None:
     gw = DirectAwareGateway()
     try:
         with RsiboxClient(base_url=gw.base_url, api_key=api_key, project="team-direct") as client:
-            # 1. Direct PUT (put_file sends size + sha256) and GET -> 0 bytes hit gateway /files.
-            payload = b"direct python payload bytes\n" * 16
+            # 1. Direct PUT (>= 64 KiB put_file sends size + sha256) and GET -> 0 bytes hit gateway /files.
+            payload = b"direct python payload bytes\n" * 2400
             put_res = client.put_file("sb_1", "tmp/direct.bin", payload, mode=0o640)
             assert put_res["size"] == len(payload)
             assert put_res["sha256"] == hashlib.sha256(payload).hexdigest()
@@ -856,24 +867,33 @@ def test_direct_file_transfer_and_fallbacks(gateway: MockGateway) -> None:
                 client.get_file("sb_1", "tmp/direct.bin")
             node.corrupt_get_receipt = False
 
-            # 5. Fallback when available=False.
-            direct_mode["state"] = "unavailable"
-            assert client.put_file("sb_1", "tmp/fb.bin", b"fallback-1")["size"] == 10
-            assert client.get_file("sb_1", "tmp/fb.bin") == gw.download_payload
-            assert legacy_calls["count"] == 2
+            # 4b. Small put_file (< 64 KiB) bypasses /direct-transfer even when available.
+            direct_before = sum(1 for r in gw.requests if r["path"].endswith("/direct-transfer"))
+            assert client.put_file("sb_1", "tmp/small.yaml", b"k: v\n")["size"] == 5
+            assert sum(1 for r in gw.requests if r["path"].endswith("/direct-transfer")) == direct_before
+            assert legacy_calls["count"] == 1
 
+            # 5. Fallback when available=False; cached per sandbox (1 probe across put+get).
+            direct_mode["state"] = "unavailable"
+            large_fb = b"f" * (64 * 1024)
+            assert client.put_file("sb_1", "tmp/fb.bin", large_fb)["size"] == len(large_fb)
+            assert client.get_file("sb_1", "tmp/fb.bin") == gw.download_payload
+            assert sum(1 for r in gw.requests if r["path"].endswith("/direct-transfer")) == direct_before + 1
+            assert legacy_calls["count"] == 3
+
+        with RsiboxClient(base_url=gw.base_url, api_key=api_key, project="team-direct") as client2:
             # 6. Fallback when endpoint returns 404.
             direct_mode["state"] = "404"
-            assert client.put_file("sb_1", "tmp/fb2.bin", b"fallback-2")["size"] == 10
-            assert client.get_file("sb_1", "tmp/fb2.bin") == gw.download_payload
-            assert legacy_calls["count"] == 4
+            assert client2.put_file("sb_1", "tmp/fb2.bin", large_fb)["size"] == len(large_fb)
+            assert client2.get_file("sb_1", "tmp/fb2.bin") == gw.download_payload
+            assert legacy_calls["count"] == 5
 
             # 7. Non-fallback error (409) must propagate without calling legacy /files.
             direct_mode["state"] = "409"
             with pytest.raises(RsiboxAPIError) as exc_info:
-                client.get_file("sb_1", "tmp/err.bin")
+                client2.get_file("sb_1", "tmp/err.bin")
             assert exc_info.value.status == 409
-            assert legacy_calls["count"] == 4
+            assert legacy_calls["count"] == 5
     finally:
         gw.close()
         node.close()
@@ -903,3 +923,76 @@ def test_run_rejects_pending_execution_with_complete_output(gateway: MockGateway
         pytest.raises(RuntimeError, match="non-terminal"),
     ):
         client.run("sb_1", ["echo", "hello"])
+
+
+def test_httpx_config_keepalive_region_and_close(
+    gateway: MockGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, Any] = {}
+    real_cls = httpx.Client
+
+    def _spy(*args: Any, **kwargs: Any) -> httpx.Client:
+        captured.update(kwargs)
+        return real_cls(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", _spy)
+    client = RsiboxClient(base_url=gateway.base_url, api_key="rsi_test_token_1234567890", project="default")
+    assert client.compute_health()["ok"] is True
+    client.create_sandbox({"network": "none"}, name="sg-box", region="sg")
+    assert json.loads(gateway.requests[-1]["body"])["region"] == "sg"
+    client.create_sandbox({"network": "none"})
+    assert "region" not in json.loads(gateway.requests[-1]["body"])
+    gateway.wait_polls, before = 0, len(gateway.requests)
+    assert client.wait_until_running("sb_boot", timeout_s=10, initial_state="requested")["state"] == "running"
+    reqs = gateway.requests[before:]
+    assert all(r["path"] != "/compute/v1/sandboxes/sb_boot" for r in reqs) and reqs[0]["query"]["while_state"] == ["requested"]
+    assert client.put_file("sb_1", "tmp/small.txt", b"hello keep-alive")["size"] == 16
+    assert client.get_file("sb_1", "tmp/small.txt") == gateway.download_payload and gateway.connections_opened == 1
+    http_client = client._http_state[0]
+    assert captured["http2"] is True and captured["follow_redirects"] is False
+    client.close()
+    assert http_client.is_closed and client._http_state[0] is None
+
+
+def test_transport_retry_and_fork_safety(gateway: MockGateway, monkeypatch: pytest.MonkeyPatch) -> None:
+    parent_pid = os.getpid()
+    client = RsiboxClient(base_url=gateway.base_url, api_key="rsi_test_token_1234567890", project="default")
+    assert client.compute_health()["ok"] is True
+    http_client = client._http_state[0]
+    real_req, real_stream, calls = http_client.request, http_client.stream, {"n": 0}
+    client._direct_transfer_unavailable["sb_1"] = None
+
+    def _flaky(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            if "content" in kwargs and not isinstance(kwargs["content"], (bytes, type(None))):
+                list(kwargs["content"])
+            raise httpx.RemoteProtocolError("server disconnected")
+        return fn(*args, **kwargs)
+
+    try:
+        monkeypatch.setattr(http_client, "request", lambda *a, **kw: _flaky(real_req, *a, **kw))
+        assert client.get_sandbox("sb_1")["id"] == "sb_1" and calls["n"] == 2
+        calls["n"], payload = 0, b"seekable-upload-retry"
+        assert client.put_file("sb_1", "tmp/s.txt", payload)["sha256"] == hashlib.sha256(payload).hexdigest() and calls["n"] == 2
+        calls["n"] = 0
+        nonseek = types.SimpleNamespace(seekable=lambda: False, read=io.BytesIO(b"nonseek").read)
+        with pytest.raises(urllib.error.URLError, match="server disconnected"):
+            client.upload_file("sb_1", "tmp/ns.bin", nonseek)  # type: ignore[arg-type]
+        assert calls["n"] == 1
+        monkeypatch.setattr(http_client, "request", real_req)
+        monkeypatch.setattr(http_client, "stream", lambda *a, **kw: _flaky(real_stream, *a, **kw))
+        calls["n"] = 0
+        assert client.get_file("sb_1", "tmp/s.txt") == gateway.download_payload and calls["n"] == 2
+        monkeypatch.setattr(os, "getpid", lambda: parent_pid + 9999)
+        assert client.compute_health()["ok"] is True
+        child_http = client._http_state[0]
+        assert child_http is not http_client and client._http_state[1] == parent_pid + 9999 and not http_client.is_closed
+        client.close()
+        assert child_http.is_closed and not http_client.is_closed
+        client._http_state[:] = [http_client, parent_pid]
+        client.close()
+        assert not http_client.is_closed and client._http_state[0] is None
+    finally:
+        monkeypatch.undo()
+        http_client.close()
