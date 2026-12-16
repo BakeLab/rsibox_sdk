@@ -9,6 +9,15 @@ export class ExecWaitTimeout extends Error {
   }
 }
 
+export class QuiesceError extends Error {
+  override readonly name = "QuiesceError";
+  readonly idempotencyKey: string;
+  constructor(message: string, idempotencyKey: string, options?: ErrorOptions) {
+    super(message, options);
+    this.idempotencyKey = idempotencyKey;
+  }
+}
+
 export class RsiboxAPIError extends Error {
   override readonly name = "RsiboxAPIError";
   readonly status: number;

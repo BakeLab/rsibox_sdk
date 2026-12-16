@@ -39,13 +39,12 @@ func isTerminalExecState(state gen.ExecState) bool {
 	}
 }
 
-// WaitUntilRunning polls WaitSandbox until the sandbox reaches "running",
-// enters a terminal state, or ctx is cancelled.
+// WaitUntilRunning waits for running or a terminal failure. Older gateways
+// require a snapshot and one wait per state transition.
 func (c *Client) WaitUntilRunning(ctx context.Context, sandboxID string) (gen.SandboxResponse, error) {
-	box, err := c.GetSandbox(ctx, sandboxID)
-	if err != nil {
-		return gen.SandboxResponse{}, err
-	}
+	var box gen.SandboxResponse
+	var err error
+	legacy := false
 	for {
 		if box.State == "running" {
 			return box, nil
@@ -57,13 +56,25 @@ func (c *Client) WaitUntilRunning(ctx context.Context, sandboxID string) (gen.Sa
 		if deadline, ok := ctx.Deadline(); ok {
 			remaining := time.Until(deadline).Seconds()
 			if remaining <= 0 {
-				return box, ctx.Err()
+				return box, context.DeadlineExceeded
 			}
 			waitS = min(waitS, remaining)
 		}
-		box, err = c.WaitSandbox(ctx, sandboxID, box.State, waitS)
+		if legacy {
+			box, err = c.WaitSandbox(ctx, sandboxID, box.State, waitS)
+		} else {
+			box, err = c.waitSandbox(ctx, sandboxID, "until_state", "running", waitS)
+			var apiErr *APIError
+			if errors.As(err, &apiErr) && (apiErr.Status == http.StatusBadRequest || apiErr.Status == http.StatusUnprocessableEntity) {
+				legacy = true
+				box, err = c.GetSandbox(ctx, sandboxID)
+			}
+		}
 		if err != nil {
 			return gen.SandboxResponse{}, err
+		}
+		if box.State == "" {
+			return gen.SandboxResponse{}, errors.New("sandbox response missing state")
 		}
 	}
 }
@@ -83,9 +94,9 @@ type RunResult struct {
 type RunOption func(*runOptions)
 
 type runOptions struct {
-	stdout         io.Writer
-	stderr         io.Writer
-	idempotencyKey string
+	stdout io.Writer
+	stderr io.Writer
+	keyed  KeyedOption
 }
 
 // WithStdout streams stdout chunks to w as they arrive (in addition to RunResult.Stdout).
@@ -100,7 +111,7 @@ func WithStderr(w io.Writer) RunOption {
 
 // WithRunIdempotencyKey sets an explicit Idempotency-Key for the exec submission.
 func WithRunIdempotencyKey(key string) RunOption {
-	return func(o *runOptions) { o.idempotencyKey = key }
+	return func(o *runOptions) { o.keyed = WithIdempotencyKey(key) }
 }
 
 // RunCommand executes req in sandboxID and drains both stdout and stderr cursors
@@ -112,48 +123,74 @@ func (c *Client) RunCommand(ctx context.Context, sandboxID string, req gen.ExecS
 			opt(&ro)
 		}
 	}
-	var execOpts []KeyedOption
-	if ro.idempotencyKey != "" {
-		execOpts = append(execOpts, WithIdempotencyKey(ro.idempotencyKey))
+	wait := 25.0
+	if ro.stdout != nil || ro.stderr != nil {
+		wait = 0 // Streaming writers must see output before the command finishes.
+	} else if ctxDeadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(ctxDeadline).Seconds()
+		if remaining <= 0 {
+			return RunResult{}, context.DeadlineExceeded
+		}
+		wait = min(wait, remaining)
 	}
-	created, err := c.ExecSandbox(ctx, sandboxID, req, execOpts...)
+	started := time.Now()
+	created, err := c.ExecSandboxWithWait(ctx, sandboxID, req, wait, ro.keyed)
 	if err != nil {
 		return RunResult{}, err
+	}
+	if created.ExecId == "" || created.RunId == "" {
+		return RunResult{}, errors.New("server returned invalid execution IDs")
+	}
+	inline := created.Exec != nil || created.Stdout != nil || created.Stderr != nil || created.OutputComplete != nil
+	if inline && (created.Exec == nil || created.Stdout == nil || created.Stderr == nil || created.OutputComplete == nil) {
+		return RunResult{}, errors.New("server returned a partial inline output page")
 	}
 
 	var stdoutBuf, stderrBuf strings.Builder
 	var stdoutSince, stderrSince int64
 	var deadline time.Time
 	if req.TimeoutS != nil && *req.TimeoutS > 0 {
-		deadline = time.Now().Add(time.Duration(*req.TimeoutS+30) * time.Second)
+		deadline = started.Add(time.Duration(*req.TimeoutS+30) * time.Second)
 	}
 
 	for {
-		waitS := 25.0
-		if !deadline.IsZero() {
-			remaining := time.Until(deadline).Seconds()
-			if remaining <= 0 {
-				return RunResult{}, fmt.Errorf("%w: exec %s did not finish in %ds", ErrExecWaitTimeout, created.ExecId, *req.TimeoutS)
-			}
-			waitS = min(waitS, remaining)
-		}
-		if ctxDeadline, ok := ctx.Deadline(); ok {
-			remaining := time.Until(ctxDeadline).Seconds()
-			if remaining <= 0 {
-				return RunResult{}, ctx.Err()
-			}
-			waitS = min(waitS, remaining)
-		}
-
 		began := time.Now()
-		page, err := c.GetExecOutput(ctx, created.ExecId, stdoutSince, stderrSince, waitS)
-		if err != nil {
-			return RunResult{}, err
+		waitS := 0.0
+		var page gen.ExecOutputResponse
+		if inline {
+			inline = false
+			page = gen.ExecOutputResponse{
+				Exec: *created.Exec, Stdout: *created.Stdout, Stderr: *created.Stderr, OutputComplete: *created.OutputComplete,
+			}
+		} else {
+			waitS = 25.0
+			if !deadline.IsZero() {
+				remaining := time.Until(deadline).Seconds()
+				if remaining <= 0 {
+					return RunResult{}, fmt.Errorf("%w: exec %s did not finish in %ds", ErrExecWaitTimeout, created.ExecId, *req.TimeoutS)
+				}
+				waitS = min(waitS, remaining)
+			}
+			if ctxDeadline, ok := ctx.Deadline(); ok {
+				remaining := time.Until(ctxDeadline).Seconds()
+				if remaining <= 0 {
+					return RunResult{}, context.DeadlineExceeded
+				}
+				waitS = min(waitS, remaining)
+			}
+			page, err = c.GetExecOutput(ctx, created.ExecId, stdoutSince, stderrSince, waitS)
+			if err != nil {
+				return RunResult{}, err
+			}
 		}
-		if page.Exec.ExecId != created.ExecId {
+		if page.Exec.ExecId != created.ExecId || page.Exec.RunId != created.RunId || page.Exec.SandboxId != sandboxID {
 			return RunResult{}, errors.New("server returned output for a different execution")
 		}
-		if page.OutputComplete && !isTerminalExecState(page.Exec.State) {
+		terminal := isTerminalExecState(page.Exec.State)
+		if !terminal && page.Exec.State != gen.Pending {
+			return RunResult{}, errors.New("server returned an unknown execution state")
+		}
+		if page.OutputComplete && !terminal {
 			return RunResult{}, errors.New("server marked a non-terminal execution's output complete")
 		}
 		if page.Stdout.NextSince < stdoutSince || (len(page.Stdout.Segments) > 0 && page.Stdout.NextSince == stdoutSince) {
@@ -330,6 +367,41 @@ func hostsSatisfied(allowed, required []string) bool {
 
 // ── File Transfers (direct-first with fallback to /files) ───────────────────
 
+const (
+	directUploadMinBytes = 64 << 10
+	maxDirectUnavailable = 256
+)
+
+func (d *directTransferCache) disabled(sandboxID string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Contains(d.unavailable, sandboxID)
+}
+
+func (d *directTransferCache) disable(sandboxID string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if slices.Contains(d.unavailable, sandboxID) {
+		return
+	}
+	if len(d.unavailable) == maxDirectUnavailable {
+		copy(d.unavailable, d.unavailable[1:])
+		d.unavailable[maxDirectUnavailable-1] = sandboxID
+		return
+	}
+	d.unavailable = append(d.unavailable, sandboxID)
+}
+
+func (d *directTransferCache) forget(sandboxID string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if i := slices.Index(d.unavailable, sandboxID); i >= 0 {
+		copy(d.unavailable[i:], d.unavailable[i+1:])
+		d.unavailable[len(d.unavailable)-1] = ""
+		d.unavailable = d.unavailable[:len(d.unavailable)-1]
+	}
+}
+
 func validateDirectTransferURL(rawURL, baseURL string) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
@@ -346,6 +418,9 @@ func validateDirectTransferURL(rawURL, baseURL string) bool {
 }
 
 func (c *Client) tryDirectFileTransfer(ctx context.Context, sandboxID string, req gen.DirectFileTransferRequest) (directURL, token string, ok bool, err error) {
+	if c.direct.disabled(sandboxID) {
+		return "", "", false, nil
+	}
 	ticket, err := c.CreateSandboxDirectFileTransfer(ctx, sandboxID, req)
 	if err != nil {
 		var apiErr *APIError
@@ -383,10 +458,10 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func inferReaderSize(r io.Reader) (int64, bool) {
+func inferReaderSize(r io.Reader) (*int64, error) {
 	if sized, ok := r.(interface{ Len() int }); ok {
 		if n := sized.Len(); n >= 0 {
-			return int64(n), true
+			return Ptr(int64(n)), nil
 		}
 	}
 	if rs, ok := r.(io.ReadSeeker); ok {
@@ -394,50 +469,34 @@ func inferReaderSize(r io.Reader) (int64, bool) {
 		if err == nil {
 			end, err := rs.Seek(0, io.SeekEnd)
 			if err == nil {
-				if _, backErr := rs.Seek(cur, io.SeekStart); backErr == nil && end >= cur {
-					return end - cur, true
+				if _, backErr := rs.Seek(cur, io.SeekStart); backErr != nil {
+					return nil, fmt.Errorf("restore upload offset: %w", backErr)
+				}
+				if end >= cur {
+					return Ptr(end - cur), nil
 				}
 			}
 		}
 	}
-	return 0, false
+	return nil, nil
 }
 
 func (c *Client) uploadFileDirect(ctx context.Context, directURL, token string, src io.Reader, uo uploadOptions) (gen.FilePutResponse, error) {
 	hasher := sha256.New()
 	counter := &countingReader{r: io.TeeReader(src, hasher)}
 
-	var expectedSize int64
-	hasSize := false
-	if uo.size != nil {
-		expectedSize = *uo.size
-		hasSize = true
-	} else if n, ok := inferReaderSize(src); ok {
-		expectedSize = n
-		hasSize = true
-	}
-
-	var body io.Reader = counter
-	if hasSize && expectedSize == 0 && uo.size == nil {
-		body = http.NoBody
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, directURL, body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, directURL, counter)
 	if err != nil {
 		return gen.FilePutResponse{}, err
-	}
-	if hasSize && expectedSize > 0 {
-		req.ContentLength = expectedSize
-	} else if body == http.NoBody {
-		req.ContentLength = 0
 	}
 	// Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "rsibox-go/1.4.0")
 	req.Header.Set("Content-Type", "application/octet-stream")
-	if hasSize {
-		req.Header.Set("X-BB-File-Size", strconv.FormatInt(expectedSize, 10))
+	if uo.size != nil {
+		req.ContentLength = *uo.size
+		req.Header.Set("X-BB-File-Size", strconv.FormatInt(*uo.size, 10))
 	}
 	if uo.sha256 != "" {
 		req.Header.Set("X-BB-File-SHA256", strings.ToLower(uo.sha256))
@@ -538,9 +597,8 @@ func WithFilename(name string) UploadOption {
 	return func(o *uploadOptions) { o.filename = name }
 }
 
-// UploadFile uploads src to guestPath in sandboxID using direct-to-node transfer when
-// available, falling back transparently to POST /compute/v1/sandboxes/{sandbox_id}/files,
-// and verifies the returned size and SHA-256 receipt against the bytes actually transmitted.
+// UploadFile verifies the size and SHA-256 receipt against the transmitted bytes.
+// Known sizes under 64 KiB skip the direct ticket and go straight to the gateway.
 func (c *Client) UploadFile(ctx context.Context, sandboxID, guestPath string, src io.Reader, opts ...UploadOption) (gen.FilePutResponse, error) {
 	dest, err := normalizeGuestPath(guestPath)
 	if err != nil {
@@ -556,14 +614,24 @@ func (c *Client) UploadFile(ctx context.Context, sandboxID, guestPath string, sr
 		return gen.FilePutResponse{}, errors.New("file mode must be between 0 and 0777")
 	}
 
-	if directURL, ticketToken, ok, err := c.tryDirectFileTransfer(ctx, sandboxID, gen.DirectFileTransferRequest{
-		Op:   gen.Put,
-		Path: dest,
-		Mode: uo.mode,
-	}); err != nil {
-		return gen.FilePutResponse{}, err
-	} else if ok {
-		return c.uploadFileDirect(ctx, directURL, ticketToken, src, uo)
+	if uo.size == nil {
+		uo.size, err = inferReaderSize(src)
+		if err != nil {
+			return gen.FilePutResponse{}, err
+		}
+	} else if *uo.size < 0 {
+		return gen.FilePutResponse{}, errors.New("file size cannot be negative")
+	}
+	if uo.size == nil || *uo.size >= directUploadMinBytes {
+		directURL, token, ok, err := c.tryDirectFileTransfer(ctx, sandboxID, gen.DirectFileTransferRequest{
+			Op: gen.Put, Path: dest, Mode: uo.mode,
+		})
+		if err != nil {
+			return gen.FilePutResponse{}, err
+		}
+		if ok {
+			return c.uploadFileDirect(ctx, directURL, token, src, uo)
+		}
 	}
 
 	filename := uo.filename

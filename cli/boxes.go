@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -55,7 +56,8 @@ func boxCommand(a *app) *cobra.Command {
 	root.AddCommand(
 		boxCreateCmd(a),
 		boxListCmd(a),
-		boxGetCmd(a),
+		boxStatusCmd(a, "get", "Show details for a sandbox", (*rsibox.Client).GetSandbox),
+		boxStatusCmd(a, "wait", "Wait for a sandbox to reach running", (*rsibox.Client).WaitUntilRunning),
 		boxGPUCmd(a),
 		boxEventsCmd(a),
 		boxExecCmd(a),
@@ -64,6 +66,7 @@ func boxCommand(a *app) *cobra.Command {
 		boxDownloadCmd(a),
 		boxNetworkCmd(a),
 		boxPackageSetCmd(a),
+		boxQuiesceCmd(a),
 		boxStopCmd(a),
 	)
 	return root
@@ -274,18 +277,18 @@ func boxListCmd(a *app) *cobra.Command {
 	return cmd
 }
 
-func boxGetCmd(a *app) *cobra.Command {
+func boxStatusCmd(a *app, name, description string, get func(*rsibox.Client, context.Context, string) (gen.SandboxResponse, error)) *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{
-		Use:   "get <BOX>",
-		Short: "Show details for a sandbox",
+		Use:   name + " <BOX>",
+		Short: description,
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := a.client()
 			if err != nil {
 				return err
 			}
-			box, err := c.GetSandbox(cmd.Context(), args[0])
+			box, err := get(c, cmd.Context(), args[0])
 			if err != nil {
 				return err
 			}
@@ -829,6 +832,38 @@ func boxPackageSetCmd(a *app) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&timeoutSpec, "timeout", "30m", "Install timeout (e.g. 30m)")
+	return cmd
+}
+
+func boxQuiesceCmd(a *app) *cobra.Command {
+	var asJSON bool
+	var key string
+	cmd := &cobra.Command{
+		Use:   "quiesce <BOX>",
+		Short: "Stop managed commands and containers and verify GPU idleness, keeping the VM and disk",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c, err := a.client()
+			if err != nil {
+				return err
+			}
+			var opts []rsibox.KeyedOption
+			if cmd.Flags().Changed("idempotency-key") {
+				opts = append(opts, rsibox.WithIdempotencyKey(key))
+			}
+			res, err := c.QuiesceSandbox(cmd.Context(), args[0], opts...)
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return writeJSON(cmd.OutOrStdout(), res)
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\n", res.SandboxId, res.State)
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&key, "idempotency-key", "", "Reuse this key when retrying an uncertain quiesce")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output execution metadata as JSON")
 	return cmd
 }
 

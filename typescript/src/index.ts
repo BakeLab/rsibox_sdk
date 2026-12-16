@@ -4,6 +4,7 @@ export {
   ExecWaitTimeout,
   parseAPIError,
   parseRetryAfterMs,
+  QuiesceError,
   RsiboxAPIError,
 } from "./errors.js";
 export type { GpuRatioDetails } from "./errors.js";

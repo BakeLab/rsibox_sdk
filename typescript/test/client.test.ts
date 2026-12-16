@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { RsiboxAPIError, RsiboxClient } from "../src/index.js";
+import { closeServer, listen } from "./http.js";
 
 function sampleSandbox(id = "sb_1", state = "running", network: "gateway" | "none" = "gateway") {
   return {
@@ -261,22 +262,14 @@ describe("RsiboxClient (TypeScript)", () => {
       });
     });
 
-    await new Promise<void>((resolve) => {
-      server.listen(0, "127.0.0.1", () => {
-        const addr = server.address();
-        if (addr && typeof addr === "object") {
-          baseUrl = `http://127.0.0.1:${addr.port}`;
-        }
-        resolve();
-      });
-    });
+    baseUrl = await listen(server);
   });
 
   after(async () => {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await closeServer(server);
   });
 
-  it("supports all 25 operations and file transfers", async () => {
+  it("supports compute, discovery, node operations and file transfers", async () => {
     const client = new RsiboxClient({
       baseUrl,
       apiKey: "rsi_test_token_typescript_123",
@@ -452,16 +445,11 @@ describe("RsiboxClient (TypeScript)", () => {
       });
     });
 
-    const nodeUrl = await new Promise<string>((resolve) => {
-      nodeServer.listen(0, "127.0.0.1", () => {
-        const addr = nodeServer.address();
-        assert(addr && typeof addr === "object");
-        resolve(`http://127.0.0.1:${addr.port}/v1/direct-file`);
-      });
-    });
+    const nodeUrl = `${await listen(nodeServer)}/v1/direct-file`;
 
     let directMode: "available" | "unavailable" | "404" | "409" = "available";
     let legacyCalls = 0;
+    let tickets = 0;
     const gwServer = http.createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on("data", (c: Buffer) => chunks.push(c));
@@ -474,7 +462,9 @@ describe("RsiboxClient (TypeScript)", () => {
           res.end(buf);
         };
 
-        if (req.method === "POST" && u.pathname === "/compute/v1/sandboxes/sb_dir/files/direct-transfer") {
+        const files = /^\/compute\/v1\/sandboxes\/(?:sb_dir|sb_other)(\/files.*)$/.exec(u.pathname)?.[1];
+        if (req.method === "POST" && files === "/files/direct-transfer") {
+          tickets++;
           const body = JSON.parse(rawBody.toString("utf8")) as { op: "put" | "get"; path: string; mode?: number };
           if (directMode === "404") return sendJson(404, { error: { code: "not_found", detail: "unsupported" } });
           if (directMode === "409") return sendJson(409, { error: { code: "sandbox_not_live", detail: "not live" } });
@@ -487,7 +477,7 @@ describe("RsiboxClient (TypeScript)", () => {
             max_bytes: 1073741824,
           });
         }
-        if (req.method === "POST" && u.pathname === "/compute/v1/sandboxes/sb_dir/files") {
+        if (req.method === "POST" && files === "/files") {
           legacyCalls++;
           const ct = String(req.headers["content-type"] ?? "");
           const boundary = ct.split("boundary=")[1]?.trim().replace(/^"|"$/g, "") ?? "";
@@ -498,7 +488,7 @@ describe("RsiboxClient (TypeScript)", () => {
           const sha256 = crypto.createHash("sha256").update(fileBytes).digest("hex");
           return sendJson(200, { size: fileBytes.length, sha256 });
         }
-        if (req.method === "GET" && u.pathname === "/compute/v1/sandboxes/sb_dir/files") {
+        if (req.method === "GET" && files === "/files") {
           legacyCalls++;
           const fb = Buffer.from("legacy ts fallback");
           const wire = buildMultipartMixed("tsfbboundary", fb);
@@ -513,17 +503,11 @@ describe("RsiboxClient (TypeScript)", () => {
       });
     });
 
-    const gwUrl = await new Promise<string>((resolve) => {
-      gwServer.listen(0, "127.0.0.1", () => {
-        const addr = gwServer.address();
-        assert(addr && typeof addr === "object");
-        resolve(`http://127.0.0.1:${addr.port}`);
-      });
-    });
+    const gwUrl = await listen(gwServer);
 
     try {
       const client = new RsiboxClient({ baseUrl: gwUrl, apiKey, project: "team-direct" });
-      const payload = Buffer.from("direct typescript binary bytes\n".repeat(16), "utf8");
+      const payload = Buffer.alloc(64 * 1024, 0xab);
       const expectedSha = crypto.createHash("sha256").update(payload).digest("hex");
 
       // 1. Direct PUT + GET with 0 legacy /files calls and zero credential leaks.
@@ -553,28 +537,36 @@ describe("RsiboxClient (TypeScript)", () => {
       await assert.rejects(() => client.downloadFile("sb_dir", "tmp/direct.bin"), /SHA-256/);
       nodeCorruptGet = false;
 
-      // 3. Fallback on available: false.
+      // 3. Small uploads skip tickets without disabling later direct transfers.
+      const previous = tickets;
+      const small = payload.subarray(1);
+      assert.equal((await client.uploadFile("sb_dir", "tmp/small.bin", small)).size, small.length);
+      assert.equal(tickets, previous);
+
+      // 4. Explicit unavailability is shared by uploads and downloads for this sandbox.
       directMode = "unavailable";
-      assert.equal((await client.uploadFile("sb_dir", "tmp/fb.bin", Buffer.from("fb1"))).size, 3);
+      assert.equal((await client.uploadFile("sb_dir", "tmp/fb.bin", payload)).size, payload.length);
+      directMode = "409";
       assert.equal(Buffer.from((await client.downloadFile("sb_dir", "tmp/fb.bin")).data).toString("utf8"), "legacy ts fallback");
-      assert.equal(legacyCalls, 2);
+      assert.equal(tickets, previous + 1);
+      assert.equal(legacyCalls, 3);
 
-      // 4. Fallback on 404.
+      // 5. Other sandboxes still request tickets. A 404 is not cached.
       directMode = "404";
-      assert.equal((await client.uploadFile("sb_dir", "tmp/fb2.bin", Buffer.from("fb2"))).size, 3);
-      assert.equal(Buffer.from((await client.downloadFile("sb_dir", "tmp/fb2.bin")).data).toString("utf8"), "legacy ts fallback");
-      assert.equal(legacyCalls, 4);
+      assert.equal((await client.uploadFile("sb_other", "tmp/fb2.bin", payload)).size, payload.length);
+      assert.equal(Buffer.from((await client.downloadFile("sb_other", "tmp/fb2.bin")).data).toString("utf8"), "legacy ts fallback");
+      assert.equal(tickets, previous + 3);
+      assert.equal(legacyCalls, 5);
 
-      // 5. Non-fallback 409 surfaces directly without hitting legacy /files.
       directMode = "409";
       await assert.rejects(
-        () => client.downloadFile("sb_dir", "tmp/err.bin"),
+        () => client.downloadFile("sb_other", "tmp/err.bin"),
         (err: unknown) => err instanceof RsiboxAPIError && err.status === 409,
       );
-      assert.equal(legacyCalls, 4);
+      assert.equal(legacyCalls, 5);
     } finally {
-      await new Promise<void>((resolve) => gwServer.close(() => resolve()));
-      await new Promise<void>((resolve) => nodeServer.close(() => resolve()));
+      await closeServer(gwServer);
+      await closeServer(nodeServer);
     }
   });
 

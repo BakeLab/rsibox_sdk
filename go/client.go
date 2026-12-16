@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/BakeLab/inf_rsibox_sdk/go/gen"
@@ -31,6 +32,12 @@ type Client struct {
 	project    string
 	http       *http.Client
 	maxRetries int
+	direct     *directTransferCache
+}
+
+type directTransferCache struct {
+	mu          sync.Mutex
+	unavailable []string
 }
 
 // Option configures NewClient.
@@ -112,6 +119,7 @@ func NewClient(opts ...Option) (*Client, error) {
 		project:    resolved.Project,
 		http:       hc,
 		maxRetries: maxRetries,
+		direct:     &directTransferCache{},
 	}, nil
 }
 
@@ -140,10 +148,17 @@ func generateIdempotencyKey() string {
 	return "rsibox-" + hex.EncodeToString(b[:])
 }
 
-func validateIdempotencyKey(key string) (string, error) {
-	if key == "" {
+func idempotencyKey(opts []KeyedOption) (string, error) {
+	var kc keyedConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&kc)
+		}
+	}
+	if kc.idempotencyKey == nil {
 		return generateIdempotencyKey(), nil
 	}
+	key := *kc.idempotencyKey
 	if !idempotencyKeyPattern.MatchString(key) {
 		return "", errors.New("invalid Idempotency-Key")
 	}
@@ -265,7 +280,7 @@ func (c *Client) doJSON(
 	}
 }
 
-// ── Compute (/compute/*) — 16 operations ────────────────────────────────────
+// ── Compute (/compute/*) ────────────────────────────────────────────────────
 
 // ComputeHealth calls GET /compute/healthz.
 func (c *Client) ComputeHealth(ctx context.Context) (gen.ComputeHealthResponse, error) {
@@ -274,27 +289,21 @@ func (c *Client) ComputeHealth(ctx context.Context) (gen.ComputeHealthResponse, 
 	return out, err
 }
 
-// KeyedOption configures idempotency for CreateSandbox and ExecSandbox.
+// KeyedOption configures idempotency for sandbox creation, exec and quiesce.
 type KeyedOption func(*keyedConfig)
 
 type keyedConfig struct {
-	idempotencyKey string
+	idempotencyKey *string
 }
 
 // WithIdempotencyKey sets an explicit Idempotency-Key header.
 func WithIdempotencyKey(key string) KeyedOption {
-	return func(c *keyedConfig) { c.idempotencyKey = key }
+	return func(c *keyedConfig) { c.idempotencyKey = &key }
 }
 
 // CreateSandbox calls POST /compute/v1/sandboxes.
 func (c *Client) CreateSandbox(ctx context.Context, req gen.CreateSandboxRequest, opts ...KeyedOption) (gen.SandboxResponse, error) {
-	var kc keyedConfig
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&kc)
-		}
-	}
-	key, err := validateIdempotencyKey(kc.idempotencyKey)
+	key, err := idempotencyKey(opts)
 	if err != nil {
 		return gen.SandboxResponse{}, err
 	}
@@ -351,9 +360,13 @@ func (c *Client) GetSandbox(ctx context.Context, sandboxID string) (gen.SandboxR
 
 // WaitSandbox calls GET /compute/v1/sandboxes/{sandbox_id}/wait.
 func (c *Client) WaitSandbox(ctx context.Context, sandboxID, whileState string, waitS float64) (gen.SandboxResponse, error) {
+	return c.waitSandbox(ctx, sandboxID, "while_state", whileState, waitS)
+}
+
+func (c *Client) waitSandbox(ctx context.Context, sandboxID, param, state string, waitS float64) (gen.SandboxResponse, error) {
 	q := url.Values{
-		"while_state": {whileState},
-		"wait_s":      {strconv.FormatFloat(waitS, 'f', -1, 64)},
+		param:    {state},
+		"wait_s": {strconv.FormatFloat(waitS, 'f', -1, 64)},
 	}
 	var out gen.SandboxResponse
 	path := "/compute/v1/sandboxes/" + url.PathEscape(sandboxID) + "/wait"
@@ -395,27 +408,57 @@ func (c *Client) SetSandboxNetwork(ctx context.Context, sandboxID string, req ge
 
 // StopSandbox calls POST /compute/v1/sandboxes/{sandbox_id}/stop.
 func (c *Client) StopSandbox(ctx context.Context, sandboxID string) (gen.SandboxStopResponse, error) {
+	c.direct.forget(sandboxID)
 	var out gen.SandboxStopResponse
 	path := "/compute/v1/sandboxes/" + url.PathEscape(sandboxID) + "/stop"
 	err := c.doJSON(ctx, http.MethodPost, path, nil, struct{}{}, &out, true, "", 0)
 	return out, err
 }
 
-// ExecSandbox calls POST /compute/v1/sandboxes/{sandbox_id}/exec.
-func (c *Client) ExecSandbox(ctx context.Context, sandboxID string, req gen.ExecSandboxRequest, opts ...KeyedOption) (gen.ExecCreatedResponse, error) {
-	var kc keyedConfig
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&kc)
-		}
+// QuiesceSandbox stops managed workloads and verifies GPU idleness, retaining
+// the VM and its disk. Retry uncertain outcomes with the same idempotency key.
+func (c *Client) QuiesceSandbox(ctx context.Context, sandboxID string, opts ...KeyedOption) (gen.ExecResponse, error) {
+	key, err := idempotencyKey(opts)
+	if err != nil {
+		return gen.ExecResponse{}, err
 	}
-	key, err := validateIdempotencyKey(kc.idempotencyKey)
+	// Successful quiesce may report null, but a missing oom_killed is invalid.
+	out := gen.ExecResponse{OomKilled: Ptr(true)}
+	path := "/compute/v1/sandboxes/" + url.PathEscape(sandboxID) + "/quiesce"
+	err = c.doJSON(ctx, http.MethodPost, path, nil, nil, &out, true, key, 0)
+	if err == nil && (out.SandboxId != sandboxID || out.ExecId == "" || out.RunId == "" || out.State != gen.Done ||
+		out.ExitCode == nil || *out.ExitCode != 0 || (out.OomKilled != nil && *out.OomKilled)) {
+		err = errors.New("server did not confirm successful completion")
+	}
+	if err != nil {
+		return gen.ExecResponse{}, &QuiesceError{IdempotencyKey: key, Err: err}
+	}
+	return out, nil
+}
+
+// ExecSandbox submits an execution without waiting for output.
+func (c *Client) ExecSandbox(ctx context.Context, sandboxID string, req gen.ExecSandboxRequest, opts ...KeyedOption) (gen.ExecCreatedResponse, error) {
+	return c.ExecSandboxWithWait(ctx, sandboxID, req, 0, opts...)
+}
+
+// ExecSandboxWithWait requests an inline output page after waiting up to waitS seconds.
+func (c *Client) ExecSandboxWithWait(ctx context.Context, sandboxID string, req gen.ExecSandboxRequest, waitS float64, opts ...KeyedOption) (gen.ExecCreatedResponse, error) {
+	if !(waitS >= 0 && waitS <= 25) {
+		return gen.ExecCreatedResponse{}, errors.New("wait_s must be between 0 and 25")
+	}
+	key, err := idempotencyKey(opts)
 	if err != nil {
 		return gen.ExecCreatedResponse{}, err
 	}
+	var q url.Values
+	var minTimeout time.Duration
+	if waitS > 0 {
+		q = url.Values{"wait_s": {strconv.FormatFloat(waitS, 'f', -1, 64)}}
+		minTimeout = time.Duration(waitS*float64(time.Second)) + 15*time.Second
+	}
 	var out gen.ExecCreatedResponse
 	path := "/compute/v1/sandboxes/" + url.PathEscape(sandboxID) + "/exec"
-	err = c.doJSON(ctx, http.MethodPost, path, nil, req, &out, true, key, 0)
+	err = c.doJSON(ctx, http.MethodPost, path, q, req, &out, true, key, minTimeout)
 	return out, err
 }
 
@@ -445,10 +488,20 @@ func (c *Client) GetExecOutput(ctx context.Context, execID string, stdoutSince, 
 
 // CreateSandboxDirectFileTransfer calls POST /compute/v1/sandboxes/{sandbox_id}/files/direct-transfer.
 func (c *Client) CreateSandboxDirectFileTransfer(ctx context.Context, sandboxID string, req gen.DirectFileTransferRequest) (gen.DirectFileTransferResponse, error) {
-	var out gen.DirectFileTransferResponse
+	// A missing or null flag allows fallback for this request only.
+	var out struct {
+		gen.DirectFileTransferResponse
+		Available *bool `json:"available"`
+	}
 	path := "/compute/v1/sandboxes/" + url.PathEscape(sandboxID) + "/files/direct-transfer"
 	err := c.doJSON(ctx, http.MethodPost, path, nil, req, &out, true, "", 0)
-	return out, err
+	if err == nil && out.Available != nil {
+		out.DirectFileTransferResponse.Available = *out.Available
+		if !*out.Available {
+			c.direct.disable(sandboxID)
+		}
+	}
+	return out.DirectFileTransferResponse, err
 }
 
 // ── Discovery (/v1/*) — 6 operations ────────────────────────────────────────

@@ -16,6 +16,24 @@ import (
 // ErrExecWaitTimeout is returned when waiting for an exec exceeds its deadline.
 var ErrExecWaitTimeout = errors.New("rsibox exec wait timed out")
 
+// QuiesceError retains the key needed to safely retry an unconfirmed quiesce.
+type QuiesceError struct {
+	IdempotencyKey string
+	Err            error
+}
+
+func (e *QuiesceError) Error() string {
+	msg := "sandbox quiesce failed"
+	if e.Err != nil {
+		msg = "sandbox quiesce: " + e.Err.Error()
+	}
+	if e.IdempotencyKey != "" {
+		msg += fmt.Sprintf(" (retry with idempotency key %s)", e.IdempotencyKey)
+	}
+	return msg
+}
+func (e *QuiesceError) Unwrap() error { return e.Err }
+
 // APIError represents an error returned by either the /compute or /v1 gateway APIs.
 type APIError struct {
 	Status         int
