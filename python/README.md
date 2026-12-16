@@ -1,6 +1,6 @@
 # rsibox
 
-Official CLI (`rsibox` / `rsi`) and zero-dependency Python 3.11+ SDK for [RSIBox](https://rsibox.ai) cloud GPU sandboxes.
+Official CLI (`rsibox` / `rsi`) and HTTP/2-enabled Python 3.11+ SDK (`httpx[http2]`) for [RSIBox](https://rsibox.ai) cloud GPU sandboxes.
 
 ## Install
 

@@ -122,6 +122,7 @@ class RsiboxEnvironment(BaseEnvironment):
         base_url: str | None = None,
         api_key: str | None = None,
         project: str | None = None,
+        region: str | None = None,
         system_packages: list[str] | None = None,
         **kwargs: Any,
     ) -> None:
@@ -136,6 +137,7 @@ class RsiboxEnvironment(BaseEnvironment):
             raise ValueError("system_packages must be a list of Arch package names")
         if kwargs.get("stream", False):
             raise ValueError("RSIBox Harbor environment does not support stream=True")
+        self._region = region
         self._system_packages = list(system_packages or [])
         self._client = (
             client
@@ -175,8 +177,8 @@ class RsiboxEnvironment(BaseEnvironment):
                 "network_allowlist": True,
                 "network_allowlist_hostnames": True,
                 "network_allowlist_wildcard_hostnames": True,
-                "network_allowlist_ipv4_addresses": True,
-                "network_allowlist_ipv4_cidrs": True,
+                "network_allowlist_ipv4_addresses": False,
+                "network_allowlist_ipv4_cidrs": False,
             }
         )
 
@@ -294,8 +296,9 @@ class RsiboxEnvironment(BaseEnvironment):
     async def start(self, force_build: bool) -> None:
         if self._sandbox_id is not None:
             raise RuntimeError("Stop the existing RSIBox sandbox before starting again")
+        create_kwargs: dict[str, Any] = {"region": self._region} if self._region is not None else {}
         allocation = asyncio.create_task(
-            asyncio.to_thread(self._client.create_sandbox, self._sandbox_spec())
+            asyncio.to_thread(self._client.create_sandbox, self._sandbox_spec(), **create_kwargs)
         )
         try:
             async with asyncio.timeout(self.task_env_config.build_timeout_sec):
@@ -304,7 +307,8 @@ class RsiboxEnvironment(BaseEnvironment):
                 if not isinstance(sandbox_id, str) or not sandbox_id:
                     raise RuntimeError("RSIBox did not return a sandbox id")
                 self._sandbox_id = sandbox_id
-                await self._prepare_sandbox(force_build)
+                raw_state = created.get("state")
+                await self._prepare_sandbox(force_build, initial_state=raw_state if isinstance(raw_state, str) and raw_state else None)
         except BaseException:
             if self._sandbox_id is None:
                 try:
@@ -320,12 +324,13 @@ class RsiboxEnvironment(BaseEnvironment):
                 self.logger.exception("Failed to stop RSIBox sandbox during startup cleanup")
             raise
 
-    async def _prepare_sandbox(self, force_build: bool) -> None:
+    async def _prepare_sandbox(self, force_build: bool, *, initial_state: str | None = None) -> None:
         sandbox_id = self._require_sandbox_id()
         await asyncio.to_thread(
             self._client.wait_until_running,
             sandbox_id,
             timeout_s=self.task_env_config.build_timeout_sec,
+            initial_state=initial_state,
         )
 
         docker = bool(
@@ -366,7 +371,7 @@ class RsiboxEnvironment(BaseEnvironment):
         if not delete:
             self.logger.debug("RSIBox cannot detach sandboxes; stopping despite delete=False.")
         try:
-            if self._docker_active:
+            if self._docker_active and not delete:
                 result = await self._compose(["down", "--remove-orphans"], 60)
                 if result.return_code:
                     self.logger.warning(
@@ -425,12 +430,31 @@ class RsiboxEnvironment(BaseEnvironment):
         output: dict[OutputStream, list[str]] = {stream: [] for stream in _OUTPUT_STREAMS}
         cursors = dict.fromkeys(_OUTPUT_STREAMS, 0)
         deadline = time.monotonic() + timeout + 30
+        if callback is None:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ExecWaitTimeout(f"RSIBox exec {exec_id} did not finish in {timeout}s")
+                began, wait_s = time.monotonic(), min(25.0, remaining)
+                try:
+                    async with asyncio.timeout(remaining):
+                        execution = await asyncio.to_thread(self._client.get_exec, exec_id, wait_s=wait_s)
+                except TimeoutError:
+                    await asyncio.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+                    continue
+                if execution["exec_id"] != exec_id:
+                    raise RuntimeError("RSIBox returned status for a different execution")
+                if ExecState(execution["state"]).terminal:
+                    break
+                if time.monotonic() - began < wait_s / 2:
+                    await asyncio.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise ExecWaitTimeout(f"RSIBox exec {exec_id} did not finish in {timeout}s")
             began = time.monotonic()
-            wait_s = min(25.0, remaining)
+            wait_s = 0.0 if callback is None else min(25.0, remaining)
             try:
                 async with asyncio.timeout(remaining):
                     page = await asyncio.to_thread(
@@ -473,7 +497,7 @@ class RsiboxEnvironment(BaseEnvironment):
             if (
                 not page["stdout"]["segments"]
                 and not page["stderr"]["segments"]
-                and time.monotonic() - began < wait_s / 2
+                and (wait_s == 0.0 or time.monotonic() - began < wait_s / 2)
             ):
                 await asyncio.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
 
@@ -586,13 +610,7 @@ class RsiboxEnvironment(BaseEnvironment):
             )
         await self._upload_environment_dir_after_start()
 
-    async def _compose(
-        self,
-        args: list[str],
-        timeout_sec: float | None = None,
-        *,
-        cleanup_file: str | None = None,
-    ) -> ExecResult:
+    def _compose_command(self, args: list[str]) -> str:
         files = [f"{self._compose_dir}/base.yaml"]
         files.extend(
             f"{self._compose_dir}/overlay-{i}.yaml" for i, _ in enumerate(self._compose_files())
@@ -609,15 +627,17 @@ class RsiboxEnvironment(BaseEnvironment):
         for compose_file in files:
             command_parts.extend(["-f", compose_file])
         command_parts.extend(args)
-        command = shlex.join(command_parts)
+        return shlex.join(command_parts)
+
+    def _compose_env(self) -> dict[str, str]:
+        return {**self._startup_env(), "PREBUILT_IMAGE_NAME": self._docker_image}
+
+    async def _compose(self, args: list[str], timeout_sec: float | None = None, *, cleanup_file: str | None = None) -> ExecResult:
+        command = self._compose_command(args)
         if cleanup_file is not None:
             cleanup = shlex.join(["rm", "-f", "--", cleanup_file])
             command = f"trap {shlex.quote(cleanup)} EXIT; {command}"
-        env = {
-            **self._startup_env(),
-            "PREBUILT_IMAGE_NAME": self._docker_image,
-        }
-        return await self._exec_guest(command, cwd="/", env=env, timeout_sec=timeout_sec)
+        return await self._exec_guest(command, cwd="/", env=self._compose_env(), timeout_sec=timeout_sec)
 
     def _require_compose_service(self, service: str | None) -> None:
         if not self._docker_active:
@@ -803,31 +823,28 @@ class RsiboxEnvironment(BaseEnvironment):
             None,
             timeout_s=self.task_env_config.build_timeout_sec,
         )
+        if self._docker_active:
+            staging = _guest_temp_path("upload-dir")
+            cleanup = shlex.join(["rm", "-rf", "--", staging, remote_tar])
+            compose_cp = self._compose_command(["cp", f"{staging}/.", f"{MAIN_SERVICE_NAME}:{target_dir}"])
+            command = (
+                f"trap {shlex.quote(cleanup)} EXIT; mkdir -p {shlex.quote(staging)} "
+                f"&& tar -xzf {shlex.quote(remote_tar)} -C {shlex.quote(staging)} && {compose_cp}"
+            )
+            try:
+                result = await self._exec_guest(command, cwd="/", env=self._compose_env(), timeout_sec=120)
+            except BaseException:
+                await self._remove_transfer_file(remote_tar)
+                raise
+            if result.return_code:
+                raise RuntimeError(f"Docker Compose directory upload failed: {result.stderr or result.stdout}")
+            return
         try:
-            if self._docker_active:
-                staging = _guest_temp_path("upload-dir")
-                result = await self._exec_guest(
-                    f"mkdir -p {shlex.quote(staging)} && tar -xzf {shlex.quote(remote_tar)} -C {shlex.quote(staging)}",
-                    cwd="/",
+            result = await self.exec(remote_unpack_command(remote_tar, target_dir))
+            if result.return_code != 0:
+                raise RuntimeError(
+                    f"Failed to extract upload archive into {target_dir!r}: {result.stderr or result.stdout}"
                 )
-                if result.return_code:
-                    raise RuntimeError(
-                        f"Failed to stage directory upload: {result.stderr or result.stdout}"
-                    )
-                result = await self._compose(
-                    ["cp", f"{staging}/.", f"{MAIN_SERVICE_NAME}:{target_dir}"], 120
-                )
-                await self._exec_guest(f"rm -rf {shlex.quote(staging)}", cwd="/")
-                if result.return_code:
-                    raise RuntimeError(
-                        f"Docker Compose directory upload failed: {result.stderr or result.stdout}"
-                    )
-            else:
-                result = await self.exec(remote_unpack_command(remote_tar, target_dir))
-                if result.return_code != 0:
-                    raise RuntimeError(
-                        f"Failed to extract upload archive into {target_dir!r}: {result.stderr or result.stdout}"
-                    )
         finally:
             await self._remove_transfer_file(remote_tar)
 
@@ -837,16 +854,13 @@ class RsiboxEnvironment(BaseEnvironment):
         try:
             if self._docker_active:
                 staging = _guest_temp_path("download-dir")
-                await self._exec_guest(f"mkdir -p {shlex.quote(staging)}", cwd="/")
-                result = await self._compose(
-                    ["cp", f"{MAIN_SERVICE_NAME}:{source_dir}/.", staging], 120
+                cleanup = shlex.join(["rm", "-rf", "--", staging])
+                compose_cp = self._compose_command(["cp", f"{MAIN_SERVICE_NAME}:{source_dir}/.", staging])
+                command = (
+                    f"trap {shlex.quote(cleanup)} EXIT; mkdir -p {shlex.quote(staging)} "
+                    f"&& {compose_cp} && ({remote_pack_command(staging, remote_tar)})"
                 )
-                if result.return_code:
-                    raise RuntimeError(
-                        f"Docker Compose directory download failed: {result.stderr or result.stdout}"
-                    )
-                result = await self._exec_guest(remote_pack_command(staging, remote_tar), cwd="/")
-                await self._exec_guest(f"rm -rf {shlex.quote(staging)}", cwd="/")
+                result = await self._exec_guest(command, cwd="/", env=self._compose_env(), timeout_sec=120)
             else:
                 result = await self.exec(remote_pack_command(source_dir, remote_tar))
             if result.return_code != 0:

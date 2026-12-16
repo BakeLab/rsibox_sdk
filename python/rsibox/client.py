@@ -1,23 +1,25 @@
-"""Pure-stdlib HTTPS client for the RSIBox 1.4.0 public API."""
+"""HTTP/2-enabled synchronous client (httpx[http2]) for the RSIBox 1.4.0 public API."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
-import http.client
 import io
 import json
 import os
 import posixpath
 import re
 import secrets
-import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, BinaryIO, Literal, Self
-from weakref import WeakSet
+from typing import Any, BinaryIO, Literal, NoReturn, Self, TypeVar
+from weakref import WeakSet, finalize
+
+import httpx
 
 from ._types import (
     ComputeHealthResponse,
@@ -54,8 +56,68 @@ from .ports import SandboxPortConnection
 _TERMINAL_SANDBOX_STATES = frozenset({"failed", "terminated"})
 _MAX_RETRY_WAIT_S = 25.0
 _CHUNK_SIZE = 65536
+_T = TypeVar("_T")
+_DIRECT_UPLOAD_MIN_BYTES = 64 * 1024
+_MAX_DIRECT_UNAVAILABLE_CACHE = 256
+_HTTPX_LIMITS = httpx.Limits(max_keepalive_connections=16, max_connections=64)
+_TRANSIENT_TRANSPORT_ERRORS = (
+    httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.ConnectError, httpx.PoolTimeout, OSError,
+)
 _ARCH_X86_HOSTS = ("geo.mirror.pkgbuild.com", "archive.archlinux.org")
 _ARCH_ARM_HOSTS = ("mirror.archlinuxarm.org", "*.mirror.archlinuxarm.org")
+
+
+def _close_http_state(lock: threading.Lock, state: list[Any]) -> None:
+    with lock:
+        client, pid, state[0] = state[0], state[1], None
+    if client is not None and os.getpid() == pid:
+        with contextlib.suppress(Exception):
+            client.close()
+
+
+def _raise_transport_error(exc: Exception) -> NoReturn:
+    if isinstance(exc, httpx.TimeoutException):
+        raise TimeoutError(str(exc)) from exc
+    raise urllib.error.URLError(str(exc)) from exc
+
+
+def _run_transport_retry(fn: Callable[[], _T], *, on_retry: Callable[[], bool] | None = None) -> _T:
+    for attempt in range(2):
+        try:
+            return fn()
+        except TimeoutError:
+            raise
+        except _TRANSIENT_TRANSPORT_ERRORS as exc:
+            if attempt == 0 and (on_retry is None or on_retry()):
+                continue
+            _raise_transport_error(exc)
+        except httpx.HTTPError as exc:
+            _raise_transport_error(exc)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+class _UploadStream:
+    __slots__ = ("_source", "_preamble", "_epilogue", "digest", "sent_bytes")
+
+    def __init__(self, source: BinaryIO, *, preamble: bytes = b"", epilogue: bytes = b"") -> None:
+        self._source, self._preamble, self._epilogue = source, preamble, epilogue
+        self.digest, self.sent_bytes = hashlib.sha256(), 0
+
+    def __iter__(self) -> Iterator[bytes]:
+        if self._preamble:
+            yield self._preamble
+        while chunk := self._source.read(_CHUNK_SIZE):
+            self.digest.update(chunk)
+            self.sent_bytes += len(chunk)
+            yield chunk
+        if self._epilogue:
+            yield self._epilogue
+
+
+def _seekable_pos(source: BinaryIO) -> int | None:
+    with contextlib.suppress(AttributeError, OSError, io.UnsupportedOperation):
+        return source.tell() if source.seekable() else None
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,7 +211,7 @@ def _parse_part_headers(header_block: bytes) -> dict[str, str]:
 
 
 def _stream_multipart_download(
-    resp: http.client.HTTPResponse,
+    resp: httpx.Response,
     boundary: str,
     sink: BinaryIO,
 ) -> FileDownloadReceipt:
@@ -158,13 +220,14 @@ def _stream_multipart_download(
     open_delim = b"--" + b_bytes
     next_delim = b"\r\n--" + b_bytes
 
+    chunks = resp.iter_bytes(chunk_size=_CHUNK_SIZE)
     buf = bytearray()
     eof = False
 
     def read_more(min_bytes: int = 1) -> bool:
         nonlocal eof
         while not eof and len(buf) < min_bytes:
-            chunk = resp.read(_CHUNK_SIZE)
+            chunk = next(chunks, b"")
             if not chunk:
                 eof = True
                 break
@@ -239,10 +302,10 @@ def _stream_multipart_download(
     del buf[:2]
 
     # Drain remaining transport bytes to EOF so late disconnects are surfaced.
-    while True:
-        trailing = resp.read(_CHUNK_SIZE)
+    while not eof:
+        trailing = next(chunks, b"")
         if not trailing:
-            break
+            eof = True
 
     try:
         receipt = json.loads(receipt_bytes.decode("utf-8"))
@@ -262,7 +325,7 @@ def _stream_multipart_download(
 
 
 class RsiboxClient:
-    """Synchronous pure-HTTP client for the RSIBox 1.4.0 public API."""
+    """Synchronous HTTP/2-enabled client for the RSIBox 1.4.0 public API."""
 
     def __init__(
         self,
@@ -281,13 +344,17 @@ class RsiboxClient:
         self.max_retries = max_retries
         self._port_connections: WeakSet[SandboxPortConnection] = WeakSet()
         self._parsed = urllib.parse.urlsplit(self.base_url)
-        self._ssl_ctx = ssl.create_default_context() if self._parsed.scheme == "https" else None
+        self._http_lock = threading.Lock()
+        self._http_state: list[Any] = [None, os.getpid()]
+        self._direct_transfer_unavailable: dict[str, None] = {}
+        self._http_finalizer = finalize(self, _close_http_state, self._http_lock, self._http_state)
 
     def close(self) -> None:
-        """Close active port contexts (ordinary HTTP connections are per request)."""
+        """Close active port contexts and the underlying HTTP client."""
         for connection in list(self._port_connections):
             connection.close()
         self._port_connections.clear()
+        _close_http_state(self._http_lock, self._http_state)
 
     def __enter__(self) -> Self:
         return self
@@ -295,21 +362,46 @@ class RsiboxClient:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def _open_conn(self, timeout_s: float | None) -> http.client.HTTPConnection:
-        return self._open_url_conn(self._parsed, timeout_s)
+    def _get_http_client(self) -> httpx.Client:
+        pid = os.getpid()
+        with self._http_lock:
+            if self._http_state[0] is not None and self._http_state[1] != pid:
+                self._http_state[0] = None  # Forked child: drop without closing parent sockets.
+            if self._http_state[0] is None:
+                self._http_state[0] = httpx.Client(
+                    http2=True, follow_redirects=False, timeout=self.timeout_s, limits=_HTTPX_LIMITS
+                )
+                self._http_state[1] = pid
+            return self._http_state[0]
 
-    def _open_url_conn(
-        self,
-        parsed: urllib.parse.SplitResult,
-        timeout_s: float | None,
-    ) -> http.client.HTTPConnection:
-        host = parsed.hostname or ""
-        port = parsed.port
-        timeout = self.timeout_s if timeout_s is None else timeout_s
-        if parsed.scheme.lower() == "https":
-            ctx = self._ssl_ctx if self._ssl_ctx is not None else ssl.create_default_context()
-            return http.client.HTTPSConnection(host, port=port, timeout=timeout, context=ctx)
-        return http.client.HTTPConnection(host, port=port, timeout=timeout)
+    def _send_upload_stream(
+        self, method: str, url: str, source: BinaryIO, *,
+        headers: Mapping[str, str], timeout: float, preamble: bytes = b"", epilogue: bytes = b"",
+    ) -> FilePutResponse:
+        start_pos = _seekable_pos(source)
+        holder: list[_UploadStream] = []
+
+        def _do() -> httpx.Response:
+            holder[:] = [_UploadStream(source, preamble=preamble, epilogue=epilogue)]
+            return self._get_http_client().request(method, url, headers=headers, content=holder[0], timeout=timeout)
+
+        def _rewind() -> bool:
+            if holder[0].sent_bytes == 0:
+                return True
+            if start_pos is None:
+                return False
+            source.seek(start_pos)
+            return True
+
+        resp = _run_transport_retry(_do, on_retry=_rewind)
+        stream = holder[0]
+        if not (200 <= resp.status_code < 300):
+            raise parse_api_error(resp.status_code, resp.headers, resp.content)
+        receipt = json.loads(resp.content.decode("utf-8"))
+        actual_sha = stream.digest.hexdigest()
+        if receipt.get("size") != stream.sent_bytes or str(receipt.get("sha256", "")).lower() != actual_sha:
+            raise ValueError("upload receipt does not match source size and SHA-256; reconcile destination before retrying")
+        return {"size": stream.sent_bytes, "sha256": actual_sha}
 
     def _build_headers(
         self,
@@ -376,27 +468,16 @@ class RsiboxClient:
             req_headers["Content-Length"] = str(len(payload))
 
         retries = self.max_retries if retry else 0
+        url = f"{self.base_url}{target}"
+        eff_timeout = self.timeout_s if timeout_s is None else timeout_s
         for attempt in range(retries + 1):
-            conn = self._open_conn(timeout_s)
-            try:
-                conn.request(method, target, body=payload, headers=req_headers)
-                resp = conn.getresponse()
-                raw = resp.read()
-                resp_headers = dict(resp.getheaders())
-                status = resp.status
-            except TimeoutError:
-                raise
-            except (http.client.HTTPException, OSError) as exc:
-                raise urllib.error.URLError(str(exc)) from exc
-            finally:
-                conn.close()
+            resp = _run_transport_retry(
+                lambda: self._get_http_client().request(method, url, headers=req_headers, content=payload, timeout=eff_timeout)
+            )
+            if 200 <= resp.status_code < 300:
+                return json.loads(resp.content.decode("utf-8")) if resp.content else None
 
-            if 200 <= status < 300:
-                if not raw:
-                    return None
-                return json.loads(raw.decode("utf-8"))
-
-            err = parse_api_error(status, resp_headers, raw, idempotency_key=idempotency_key)
+            err = parse_api_error(resp.status_code, resp.headers, resp.content, idempotency_key=idempotency_key)
             if err.is_retryable and attempt < retries:
                 delay = min(err.retry_after or 0.0, _MAX_RETRY_WAIT_S)
                 if delay > 0:
@@ -414,12 +495,15 @@ class RsiboxClient:
         spec: SandboxSpecRequest | Mapping[str, Any] | None = None,
         *,
         name: str | None = None,
+        region: str | None = None,
         idempotency_key: str | None = None,
     ) -> SandboxResponse:
         key = _validate_idempotency_key(idempotency_key)
         body: dict[str, Any] = {}
         if name is not None:
             body["name"] = name
+        if region is not None:
+            body["region"] = region
         if spec is not None:
             body["spec"] = dict(spec)
         return self._request_json(
@@ -521,6 +605,8 @@ class RsiboxClient:
 
     def stop_sandbox(self, sandbox_id: str) -> SandboxStopResponse:
         sid = urllib.parse.quote(sandbox_id, safe="")
+        with self._http_lock:
+            self._direct_transfer_unavailable.pop(sandbox_id, None)
         return self._request_json(
             "POST",
             f"/compute/v1/sandboxes/{sid}/stop",
@@ -655,6 +741,10 @@ class RsiboxClient:
         *,
         mode: int | None = None,
     ) -> tuple[urllib.parse.SplitResult, str] | None:
+        with self._http_lock:
+            if sandbox_id in self._direct_transfer_unavailable:
+                return None
+
         try:
             ticket = self.create_sandbox_direct_file_transfer(
                 sandbox_id, op, guest_path, mode=mode
@@ -665,6 +755,11 @@ class RsiboxClient:
             raise
 
         if not ticket.get("available"):
+            with self._http_lock:
+                cache = self._direct_transfer_unavailable
+                if sandbox_id not in cache and len(cache) >= _MAX_DIRECT_UNAVAILABLE_CACHE:
+                    cache.pop(next(iter(cache)))
+                cache[sandbox_id] = None
             return None
         raw_url = ticket.get("url")
         token = ticket.get("token")
@@ -688,9 +783,7 @@ class RsiboxClient:
         sha256: str | None,
         timeout_s: float | None,
     ) -> FilePutResponse:
-        target = parsed.path or "/"
-        if parsed.query:
-            target = f"{target}?{parsed.query}"
+        url = urllib.parse.urlunsplit(parsed)
         # Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
         headers: dict[str, str] = {
             "Authorization": f"Bearer {ticket_token}",
@@ -698,67 +791,14 @@ class RsiboxClient:
             "Accept": "application/json",
             "Content-Type": "application/octet-stream",
         }
-        use_chunked = size is None
-        if use_chunked:
-            headers["Transfer-Encoding"] = "chunked"
-        else:
+        if size is not None:
             headers["Content-Length"] = str(size)
             headers["X-BB-File-Size"] = str(size)
         if sha256 is not None:
             headers["X-BB-File-SHA256"] = sha256.lower()
 
-        conn = self._open_url_conn(
-            parsed, timeout_s if timeout_s is not None else max(self.timeout_s, 120.0)
-        )
-        digest = hashlib.sha256()
-        sent_bytes = 0
-
-        def send_bytes(data: bytes) -> None:
-            if not data:
-                return
-            if use_chunked:
-                conn.send(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
-            else:
-                conn.send(data)
-
-        try:
-            conn.putrequest("PUT", target)
-            for k, v in headers.items():
-                conn.putheader(k, v)
-            conn.endheaders()
-
-            while True:
-                chunk = source.read(_CHUNK_SIZE)
-                if not chunk:
-                    break
-                digest.update(chunk)
-                sent_bytes += len(chunk)
-                send_bytes(chunk)
-            if use_chunked:
-                conn.send(b"0\r\n\r\n")
-
-            resp = conn.getresponse()
-            raw = resp.read()
-            resp_headers = dict(resp.getheaders())
-            status = resp.status
-        except TimeoutError:
-            raise
-        except (http.client.HTTPException, OSError) as exc:
-            raise urllib.error.URLError(str(exc)) from exc
-        finally:
-            conn.close()
-
-        if not (200 <= status < 300):
-            raise parse_api_error(status, resp_headers, raw)
-
-        receipt = json.loads(raw.decode("utf-8"))
-        actual_sha = digest.hexdigest()
-        if receipt.get("size") != sent_bytes or str(receipt.get("sha256", "")).lower() != actual_sha:
-            raise ValueError(
-                "upload receipt does not match source size and SHA-256; "
-                "reconcile destination before retrying"
-            )
-        return {"size": sent_bytes, "sha256": actual_sha}
+        eff_timeout = timeout_s if timeout_s is not None else max(self.timeout_s, 120.0)
+        return self._send_upload_stream("PUT", url, source, headers=headers, timeout=eff_timeout)
 
     def upload_file(
         self,
@@ -777,7 +817,11 @@ class RsiboxClient:
         if mode is not None and (mode < 0 or mode > 0o777):
             raise ValueError("file mode must be between 0 and 0o777")
 
-        direct = self._try_direct_file_transfer(sandbox_id, "put", guest_path, mode=mode)
+        direct = (
+            None
+            if size is not None and size < _DIRECT_UPLOAD_MIN_BYTES
+            else self._try_direct_file_transfer(sandbox_id, "put", guest_path, mode=mode)
+        )
         if direct is not None:
             return self._upload_file_direct(
                 direct[0],
@@ -809,68 +853,16 @@ class RsiboxClient:
         if mode is not None:
             headers["X-BB-File-Mode"] = str(mode)
         if size is not None:
+            headers["Content-Length"] = str(len(preamble) + size + len(epilogue))
             headers["X-BB-File-Size"] = str(size)
         if sha256 is not None:
             headers["X-BB-File-SHA256"] = sha256.lower()
 
-        use_chunked = size is None
-        if use_chunked:
-            headers["Transfer-Encoding"] = "chunked"
-        else:
-            headers["Content-Length"] = str(len(preamble) + size + len(epilogue))
-
-        conn = self._open_conn(timeout_s if timeout_s is not None else max(self.timeout_s, 120.0))
-        digest = hashlib.sha256()
-        sent_bytes = 0
-
-        def send_bytes(data: bytes) -> None:
-            if not data:
-                return
-            if use_chunked:
-                conn.send(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
-            else:
-                conn.send(data)
-
-        try:
-            conn.putrequest("POST", f"/compute/v1/sandboxes/{sid}/files")
-            for k, v in headers.items():
-                conn.putheader(k, v)
-            conn.endheaders()
-
-            send_bytes(preamble)
-            while True:
-                chunk = source.read(_CHUNK_SIZE)
-                if not chunk:
-                    break
-                digest.update(chunk)
-                sent_bytes += len(chunk)
-                send_bytes(chunk)
-            send_bytes(epilogue)
-            if use_chunked:
-                conn.send(b"0\r\n\r\n")
-
-            resp = conn.getresponse()
-            raw = resp.read()
-            resp_headers = dict(resp.getheaders())
-            status = resp.status
-        except TimeoutError:
-            raise
-        except (http.client.HTTPException, OSError) as exc:
-            raise urllib.error.URLError(str(exc)) from exc
-        finally:
-            conn.close()
-
-        if not (200 <= status < 300):
-            raise parse_api_error(status, resp_headers, raw)
-
-        receipt = json.loads(raw.decode("utf-8"))
-        actual_sha = digest.hexdigest()
-        if receipt.get("size") != sent_bytes or str(receipt.get("sha256", "")).lower() != actual_sha:
-            raise ValueError(
-                "upload receipt does not match source size and SHA-256; "
-                "reconcile destination before retrying"
-            )
-        return {"size": sent_bytes, "sha256": actual_sha}
+        eff_timeout = timeout_s if timeout_s is not None else max(self.timeout_s, 120.0)
+        return self._send_upload_stream(
+            "POST", f"{self.base_url}/compute/v1/sandboxes/{sid}/files", source,
+            headers=headers, timeout=eff_timeout, preamble=preamble, epilogue=epilogue,
+        )
 
     def put_file(
         self,
@@ -908,37 +900,33 @@ class RsiboxClient:
         direct = self._try_direct_file_transfer(sandbox_id, "get", guest_path)
         if direct is not None:
             parsed, ticket_token = direct
-            target = parsed.path or "/"
-            if parsed.query:
-                target = f"{target}?{parsed.query}"
+            url = urllib.parse.urlunsplit(parsed)
             # Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
             headers = {
                 "Authorization": f"Bearer {ticket_token}",
                 "User-Agent": "rsibox-python/1.4.0",
                 "Accept": "multipart/mixed",
             }
-            conn = self._open_url_conn(parsed, eff_timeout)
         else:
             sid = urllib.parse.quote(sandbox_id, safe="")
             target = self._encode_path(f"/compute/v1/sandboxes/{sid}/files", {"path": guest_path})
+            url = f"{self.base_url}{target}"
             headers = self._build_headers(compute=True, extra={"Accept": "multipart/mixed"})
-            conn = self._open_conn(eff_timeout)
 
-        try:
-            conn.request("GET", target, headers=headers)
-            resp = conn.getresponse()
-            resp_headers = dict(resp.getheaders())
-            if not (200 <= resp.status < 300):
-                raw = resp.read()
-                raise parse_api_error(resp.status, resp_headers, raw)
-            boundary = _parse_multipart_boundary(resp.getheader("Content-Type", ""))
-            return _stream_multipart_download(resp, boundary, sink)
-        except TimeoutError:
-            raise
-        except (http.client.HTTPException, OSError) as exc:
-            raise urllib.error.URLError(str(exc)) from exc
-        finally:
-            conn.close()
+        headers_received = False
+
+        def _download() -> FileDownloadReceipt:
+            nonlocal headers_received
+            headers_received = False
+            with self._get_http_client().stream("GET", url, headers=headers, timeout=eff_timeout) as resp:
+                headers_received = True
+                if not (200 <= resp.status_code < 300):
+                    raise parse_api_error(resp.status_code, resp.headers, resp.read())
+                return _stream_multipart_download(
+                    resp, _parse_multipart_boundary(resp.headers.get("Content-Type", "")), sink
+                )
+
+        return _run_transport_retry(_download, on_retry=lambda: not headers_received)
 
     def get_file(
         self,
@@ -1037,18 +1025,20 @@ class RsiboxClient:
         sandbox_id: str,
         *,
         timeout_s: float = 300.0,
+        initial_state: str | None = None,
     ) -> SandboxResponse:
         """Wait until a sandbox enters 'running', raising on terminal state or timeout."""
         deadline = time.monotonic() + timeout_s
-        sandbox = self.get_sandbox(sandbox_id)
-        while True:
+        if initial_state is None:
+            sandbox: SandboxResponse | None = self.get_sandbox(sandbox_id)
             state = sandbox["state"]
+        else:
+            sandbox, state = None, initial_state
+        while True:
             if state == "running":
-                return sandbox
+                return self.get_sandbox(sandbox_id) if sandbox is None else sandbox
             if state in _TERMINAL_SANDBOX_STATES:
-                reason = " ".join(
-                    filter(None, (sandbox.get("state_reason_code"), sandbox.get("state_reason")))
-                )
+                reason = " ".join(filter(None, (sandbox.get("state_reason_code"), sandbox.get("state_reason")))) if sandbox is not None else ""
                 msg = f"sandbox {sandbox_id} entered terminal state {state!r}"
                 raise RuntimeError(f"{msg}: {reason}" if reason else msg)
             remaining = deadline - time.monotonic()
@@ -1057,6 +1047,7 @@ class RsiboxClient:
                     f"sandbox {sandbox_id} did not reach running within {timeout_s}s (last state: {state})"
                 )
             sandbox = self.wait_sandbox(sandbox_id, state, wait_s=min(25.0, remaining))
+            state = sandbox["state"]
 
     def run(
         self,

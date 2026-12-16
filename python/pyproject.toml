@@ -5,12 +5,14 @@ build-backend = "hatchling.build"
 [project]
 name = "rsibox"
 version = "1.4.0"
-description = "Official RSIBox CLI and zero-dependency Python SDK for cloud GPU sandboxes"
+description = "Official RSIBox CLI and HTTP/2-enabled Python SDK for cloud GPU sandboxes"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES"]
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "httpx[http2]>=0.29.0",
+]
 keywords = ["rsibox", "gpu", "sandbox", "cli", "sdk"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",

@@ -81,10 +81,10 @@ if [ "$CAN_RUN" -eq 1 ]; then
   SMOKE_VENV="$TMP_BUILD/smoke-venv"
   if command -v uv >/dev/null 2>&1; then
     uv venv --quiet "$SMOKE_VENV" --python "$PYTHON_BIN"
-    uv pip install --quiet --python "$SMOKE_VENV/bin/python" --no-deps "$BUILT_WHEEL"
+    uv pip install --quiet --python "$SMOKE_VENV/bin/python" "$BUILT_WHEEL"
   else
     "$PYTHON_BIN" -m venv "$SMOKE_VENV"
-    "$SMOKE_VENV/bin/pip" install --quiet --no-deps "$BUILT_WHEEL"
+    "$SMOKE_VENV/bin/pip" install --quiet "$BUILT_WHEEL"
   fi
 
   GOT_RSIBOX="$("$SMOKE_VENV/bin/rsibox" version)"

@@ -1,11 +1,11 @@
 # RSIBox SDK (1.4.0)
 
-Official OpenAPI contract and zero-dependency client SDKs for the public RSIBox API (`https://rsibox.ai`):
+Official OpenAPI contract and client SDKs for the public RSIBox API (`https://rsibox.ai`):
 
 - **OpenAPI specification**: [`openapi/rsibox.openapi.yaml`](openapi/rsibox.openapi.yaml) (26 public operations across `/compute/*`, `/v1/*`, and `/v1/nodes*`)
 - **Go SDK**: [`go/`](go/) (`github.com/BakeLab/inf_rsibox_sdk/go`, Go 1.24+, stdlib only)
 - **Go CLI**: [`cli/`](cli/) (`github.com/BakeLab/inf_rsibox_sdk/cli`, builds the `rsibox` / `rsi` binary on top of `go/`)
-- **Python SDK & PyPI package**: [`python/`](python/) (`rsibox`, Python 3.11+, bundles both the native `rsibox`/`rsi` CLI and zero-dependency Python SDK, optional `harbor` extra)
+- **Python SDK & PyPI package**: [`python/`](python/) (`rsibox`, Python 3.11+, bundles the native `rsibox`/`rsi` CLI and HTTP/2-enabled Python SDK powered by `httpx[http2]`, optional `harbor` extra)
 - **TypeScript SDK**: [`typescript/`](typescript/) (`@rsibox/sdk`, Node 20+ / native `fetch`, zero runtime dependencies)
 
 ## Authentication & Project Resolution
