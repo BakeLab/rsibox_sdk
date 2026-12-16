@@ -37,7 +37,10 @@ type Client struct {
 
 type directTransferCache struct {
 	mu          sync.Mutex
-	unavailable []string
+	unavailable map[string]time.Time
+	order       []string
+	now         func() time.Time
+	ttl         time.Duration
 }
 
 // Option configures NewClient.
@@ -119,7 +122,7 @@ func NewClient(opts ...Option) (*Client, error) {
 		project:    resolved.Project,
 		http:       hc,
 		maxRetries: maxRetries,
-		direct:     &directTransferCache{},
+		direct:     newDirectTransferCache(),
 	}, nil
 }
 
@@ -309,6 +312,9 @@ func (c *Client) CreateSandbox(ctx context.Context, req gen.CreateSandboxRequest
 	}
 	var out gen.SandboxResponse
 	err = c.doJSON(ctx, http.MethodPost, "/compute/v1/sandboxes", nil, req, &out, true, key, 0)
+	if err == nil && out.Id != "" {
+		c.direct.forget(out.Id)
+	}
 	return out, err
 }
 
@@ -372,6 +378,9 @@ func (c *Client) waitSandbox(ctx context.Context, sandboxID, param, state string
 	path := "/compute/v1/sandboxes/" + url.PathEscape(sandboxID) + "/wait"
 	minTimeout := time.Duration(waitS*float64(time.Second)) + 15*time.Second
 	err := c.doJSON(ctx, http.MethodGet, path, q, nil, &out, true, "", minTimeout)
+	if err == nil {
+		c.direct.forget(sandboxID)
+	}
 	return out, err
 }
 
@@ -488,7 +497,7 @@ func (c *Client) GetExecOutput(ctx context.Context, execID string, stdoutSince, 
 
 // CreateSandboxDirectFileTransfer calls POST /compute/v1/sandboxes/{sandbox_id}/files/direct-transfer.
 func (c *Client) CreateSandboxDirectFileTransfer(ctx context.Context, sandboxID string, req gen.DirectFileTransferRequest) (gen.DirectFileTransferResponse, error) {
-	// A missing or null flag allows fallback for this request only.
+	// A missing, null, or transient unavailability allows fallback for this request only.
 	var out struct {
 		gen.DirectFileTransferResponse
 		Available *bool `json:"available"`
@@ -497,7 +506,9 @@ func (c *Client) CreateSandboxDirectFileTransfer(ctx context.Context, sandboxID 
 	err := c.doJSON(ctx, http.MethodPost, path, nil, req, &out, true, "", 0)
 	if err == nil && out.Available != nil {
 		out.DirectFileTransferResponse.Available = *out.Available
-		if !*out.Available {
+		if *out.Available {
+			c.direct.forget(sandboxID)
+		} else if out.Reason != nil && isCacheableDirectUnavailableReason(*out.Reason) {
 			c.direct.disable(sandboxID)
 		}
 	}

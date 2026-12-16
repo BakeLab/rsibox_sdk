@@ -1066,7 +1066,7 @@ components:
           type: integer
           format: int64
           minimum: 0
-          maximum: 524288
+          maximum: 655360
         exclusive:
           type: boolean
           description: Dedicated host CPU cores (defaults to true on hosted RSIBox).

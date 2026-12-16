@@ -168,23 +168,299 @@ it("evicts direct-transfer unavailability cache when stopSandbox is called", asy
   const payload = Buffer.alloc(64 * 1024, 0xcd);
   const sha = crypto.createHash("sha256").update(payload).digest("hex");
   const { client, requests } = await gateway(t,
-    { body: { available: false } },
+    { body: { available: false, reason: "node_no_direct_file" } },
+    { body: { size: payload.length, sha256: sha } },
     { body: { size: payload.length, sha256: sha } },
     { body: { sandbox_id: "sb_1", state: "terminating" } },
-    { body: { available: false } },
+    { body: { available: false, reason: "node_no_direct_file" } },
     { body: { size: payload.length, sha256: sha } },
   );
   await client.uploadFile("sb_1", "tmp/a.bin", payload);
+  await client.uploadFile("sb_1", "tmp/a2.bin", payload);
   await client.stopSandbox("sb_1");
-  await client.uploadFile("sb_1", "tmp/a.bin", payload);
+  await client.uploadFile("sb_1", "tmp/b.bin", payload);
   assert.deepEqual(
     requests.map((r) => `${r.method} ${r.url}`),
     [
       `POST ${box}/files/direct-transfer`,
+      `POST ${box}/files`,
       `POST ${box}/files`,
       `POST ${box}/stop`,
       `POST ${box}/files/direct-transfer`,
       `POST ${box}/files`,
     ],
   );
+});
+
+it("enforces quiesce oom_killed contract matrix and idempotent replay", async (t) => {
+  const missingOom = { exec_id: done.exec_id, run_id: done.run_id, sandbox_id: done.sandbox_id, state: done.state, exit_code: done.exit_code };
+  const rejected = [
+    { ...done, oom_killed: true },
+    { ...done, oom_killed: "true" },
+    { ...done, oom_killed: 0 },
+    missingOom,
+  ];
+  const { client, requests } = await gateway(
+    t,
+    { status: 503, headers: { "Retry-After": "0" }, body: { error: { code: "service_busy", detail: "retry" } } },
+    { body: { ...done, oom_killed: null } },
+    { body: done },
+    ...rejected.map((body) => ({ body })),
+  );
+
+  const replayed = await client.quiesceSandbox("sb_1", { idempotencyKey: "replay-1" });
+  assert.equal(replayed.oom_killed, null);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0]?.headers["idempotency-key"], "replay-1");
+  assert.equal(requests[1]?.headers["idempotency-key"], "replay-1");
+
+  const okFalse = await client.quiesceSandbox("sb_1", { idempotencyKey: "ok-false" });
+  assert.equal(okFalse.oom_killed, false);
+
+  for (const [idx] of rejected.entries()) {
+    const key = `rej-${idx}`;
+    await assert.rejects(
+      client.quiesceSandbox("sb_1", { idempotencyKey: key }),
+      (err: unknown) => err instanceof QuiesceError && err.idempotencyKey === key,
+    );
+  }
+});
+
+it("does not permanently cache transient direct-transfer unavailability and invalidates capability cache on recovery", async (t) => {
+  const putToken = "ts_direct_put_ticket_transient";
+  let nodeUploads = 0;
+
+  const nodeServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method !== "PUT" || req.url !== "/v1/direct-file" || req.headers.authorization !== `Bearer ${putToken}`) {
+        res.writeHead(401);
+        res.end();
+        return;
+      }
+      const raw = Buffer.concat(chunks);
+      nodeUploads++;
+      const sha256 = crypto.createHash("sha256").update(raw).digest("hex");
+      const out = Buffer.from(JSON.stringify({ size: raw.length, sha256 }), "utf8");
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": String(out.length) });
+      res.end(out);
+    });
+  });
+  const nodeUrl = `${await listen(nodeServer)}/v1/direct-file`;
+  t.after(() => closeServer(nodeServer));
+
+  const ticketReplies = new Map<string, unknown[]>();
+  const ticketProbes = new Map<string, number>();
+  const cpUploads = new Map<string, number>();
+
+  const gwServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks);
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      const sendJson = (status: number, body: unknown) => {
+        const buf = Buffer.from(JSON.stringify(body), "utf8");
+        res.writeHead(status, { "Content-Type": "application/json", "Content-Length": String(buf.length) });
+        res.end(buf);
+      };
+      const m = /^\/compute\/v1\/sandboxes\/([^/]+)(\/.*)$/.exec(u.pathname);
+      if (!m?.[1] || !m[2]) return sendJson(404, { error: { code: "not_found", detail: "not found" } });
+      const sid = decodeURIComponent(m[1]);
+      const tail = m[2];
+      if (req.method === "POST" && tail === "/files/direct-transfer") {
+        ticketProbes.set(sid, (ticketProbes.get(sid) ?? 0) + 1);
+        const queue = ticketReplies.get(sid);
+        if (queue && queue.length > 0) {
+          return sendJson(200, queue.shift());
+        }
+        return sendJson(200, {
+          available: true,
+          url: nodeUrl,
+          method: "PUT",
+          token: putToken,
+          max_bytes: 1073741824,
+        });
+      }
+      if (req.method === "POST" && tail === "/files") {
+        cpUploads.set(sid, (cpUploads.get(sid) ?? 0) + 1);
+        const ct = String(req.headers["content-type"] ?? "");
+        const boundary = ct.split("boundary=")[1]?.trim().replace(/^"|"$/g, "") ?? "";
+        const sep = Buffer.from("\r\n\r\n");
+        const start = rawBody.indexOf(sep) + sep.length;
+        const end = rawBody.lastIndexOf(Buffer.from(`\r\n--${boundary}`));
+        const fileBytes = rawBody.subarray(start, end);
+        const sha256 = crypto.createHash("sha256").update(fileBytes).digest("hex");
+        return sendJson(200, { size: fileBytes.length, sha256 });
+      }
+      if (req.method === "GET" && tail === "/wait") {
+        return sendJson(200, { id: sid, state: "running" });
+      }
+      return sendJson(404, { error: { code: "not_found", detail: "not found" } });
+    });
+  });
+  const baseUrl = await listen(gwServer);
+  t.after(() => closeServer(gwServer));
+
+  const client = new RsiboxClient({ baseUrl, apiKey: "rsi_test_token_typescript_123", project: "team" });
+  const payload = Buffer.alloc(64 * 1024, 0xef);
+
+  const transientCases: [string, unknown][] = [
+    ["sb_offline", { available: false, reason: "node_offline" }],
+    ["sb_creds", { available: false, reason: "node_credentials_unavailable" }],
+    ["sb_empty_reason", { available: false, reason: "" }],
+    ["sb_unknown_reason", { available: false, reason: "temporary_backend_error" }],
+    ["sb_missing_avail", {}],
+    ["sb_null_avail", { available: null }],
+  ];
+  for (const [sid, reply] of transientCases) {
+    ticketReplies.set(sid, [reply]);
+    const beforeNode = nodeUploads;
+    assert.equal((await client.uploadFile(sid, "tmp/a.bin", payload)).size, payload.length);
+    assert.equal(cpUploads.get(sid) ?? 0, 1);
+    assert.equal(nodeUploads, beforeNode);
+
+    // After node recovers, second upload MUST retry direct transfer and hit direct node.
+    assert.equal((await client.uploadFile(sid, "tmp/b.bin", payload)).size, payload.length);
+    assert.equal(ticketProbes.get(sid) ?? 0, 2);
+    assert.equal(cpUploads.get(sid) ?? 0, 1);
+    assert.equal(nodeUploads, beforeNode + 1);
+  }
+
+  // Capability reasons ARE cached across transfers and invalidated on recovery wait.
+  const capCases: [string, string, boolean][] = [
+    ["sb_no_direct", "node_no_direct_file", true],
+    ["sb_bad_domain", "invalid_tunnel_domain", false],
+  ];
+  for (const [sid, reason, useWaitUntil] of capCases) {
+    ticketReplies.set(sid, [{ available: false, reason }]);
+    const beforeNode = nodeUploads;
+    assert.equal((await client.uploadFile(sid, "tmp/c1.bin", payload)).size, payload.length);
+    assert.equal((await client.uploadFile(sid, "tmp/c2.bin", payload)).size, payload.length);
+    assert.equal(ticketProbes.get(sid) ?? 0, 1);
+    assert.equal(cpUploads.get(sid) ?? 0, 2);
+    assert.equal(nodeUploads, beforeNode);
+
+    if (useWaitUntil) {
+      assert.equal((await client.waitUntilRunning(sid)).state, "running");
+    } else {
+      assert.equal((await client.waitSandbox(sid, "starting", 5)).state, "running");
+    }
+
+    assert.equal((await client.uploadFile(sid, "tmp/c3.bin", payload)).size, payload.length);
+    assert.equal(ticketProbes.get(sid) ?? 0, 2);
+    assert.equal(cpUploads.get(sid) ?? 0, 2);
+    assert.equal(nodeUploads, beforeNode + 1);
+  }
+});
+
+it("expires capability direct-transfer negative cache after bounded TTL using injectable clock", async (t) => {
+  const putToken = "ts_direct_put_ticket_ttl";
+  let nodeUploads = 0;
+
+  const nodeServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method !== "PUT" || req.url !== "/v1/direct-file" || req.headers.authorization !== `Bearer ${putToken}`) {
+        res.writeHead(401);
+        res.end();
+        return;
+      }
+      const raw = Buffer.concat(chunks);
+      nodeUploads++;
+      const sha256 = crypto.createHash("sha256").update(raw).digest("hex");
+      const out = Buffer.from(JSON.stringify({ size: raw.length, sha256 }), "utf8");
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": String(out.length) });
+      res.end(out);
+    });
+  });
+  const nodeUrl = `${await listen(nodeServer)}/v1/direct-file`;
+  t.after(() => closeServer(nodeServer));
+
+  const ticketReplies = new Map<string, unknown[]>();
+  const ticketProbes = new Map<string, number>();
+  const cpUploads = new Map<string, number>();
+
+  const gwServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks);
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      const sendJson = (status: number, body: unknown) => {
+        const buf = Buffer.from(JSON.stringify(body), "utf8");
+        res.writeHead(status, { "Content-Type": "application/json", "Content-Length": String(buf.length) });
+        res.end(buf);
+      };
+      const m = /^\/compute\/v1\/sandboxes\/([^/]+)(\/.*)$/.exec(u.pathname);
+      if (!m?.[1] || !m[2]) return sendJson(404, { error: { code: "not_found", detail: "not found" } });
+      const sid = decodeURIComponent(m[1]);
+      const tail = m[2];
+      if (req.method === "POST" && tail === "/files/direct-transfer") {
+        ticketProbes.set(sid, (ticketProbes.get(sid) ?? 0) + 1);
+        const queue = ticketReplies.get(sid);
+        if (queue && queue.length > 0) {
+          return sendJson(200, queue.shift());
+        }
+        return sendJson(200, {
+          available: true,
+          url: nodeUrl,
+          method: "PUT",
+          token: putToken,
+          max_bytes: 1073741824,
+        });
+      }
+      if (req.method === "POST" && tail === "/files") {
+        cpUploads.set(sid, (cpUploads.get(sid) ?? 0) + 1);
+        const ct = String(req.headers["content-type"] ?? "");
+        const boundary = ct.split("boundary=")[1]?.trim().replace(/^"|"$/g, "") ?? "";
+        const sep = Buffer.from("\r\n\r\n");
+        const start = rawBody.indexOf(sep) + sep.length;
+        const end = rawBody.lastIndexOf(Buffer.from(`\r\n--${boundary}`));
+        const fileBytes = rawBody.subarray(start, end);
+        const sha256 = crypto.createHash("sha256").update(fileBytes).digest("hex");
+        return sendJson(200, { size: fileBytes.length, sha256 });
+      }
+      return sendJson(404, { error: { code: "not_found", detail: "not found" } });
+    });
+  });
+  const baseUrl = await listen(gwServer);
+  t.after(() => closeServer(gwServer));
+
+  let fakeNow = 1_000_000;
+  const client = new RsiboxClient({
+    baseUrl,
+    apiKey: "rsi_test_token_typescript_123",
+    project: "team-ttl",
+    now: () => fakeNow,
+  });
+  const payload = Buffer.alloc(64 * 1024, 0xaa);
+
+  for (const [sid, reason] of [
+    ["sb_ttl_no_direct", "node_no_direct_file"],
+    ["sb_ttl_bad_domain", "invalid_tunnel_domain"],
+  ] as const) {
+    ticketReplies.set(sid, [{ available: false, reason }]);
+    const beforeNode = nodeUploads;
+
+    // Cached at t=fakeNow.
+    assert.equal((await client.uploadFile(sid, "tmp/1.bin", payload)).size, payload.length);
+    assert.equal(ticketProbes.get(sid) ?? 0, 1);
+    assert.equal(cpUploads.get(sid) ?? 0, 1);
+
+    // Still cached at t+59s.
+    fakeNow += 59_000;
+    assert.equal((await client.uploadFile(sid, "tmp/2.bin", payload)).size, payload.length);
+    assert.equal(ticketProbes.get(sid) ?? 0, 1);
+    assert.equal(cpUploads.get(sid) ?? 0, 2);
+
+    // Expired at t+60s -> re-probes and uploads directly to node.
+    fakeNow += 1_000;
+    assert.equal((await client.uploadFile(sid, "tmp/3.bin", payload)).size, payload.length);
+    assert.equal(ticketProbes.get(sid) ?? 0, 2);
+    assert.equal(cpUploads.get(sid) ?? 0, 2);
+    assert.equal(nodeUploads, beforeNode + 1);
+  }
 });

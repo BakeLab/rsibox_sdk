@@ -1099,7 +1099,7 @@ def test_transport_retry_and_fork_safety(gateway: MockGateway, monkeypatch: pyte
     http_client = client._state.http_client
     assert http_client is not None
     real_req, real_stream, calls = http_client.request, http_client.stream, {"n": 0}
-    client._state.direct_unavailable["sb_1"] = None
+    client._disable_direct_transfer("sb_1")
 
     def _flaky(fn: Any, *args: Any, **kwargs: Any) -> Any:
         calls["n"] += 1
@@ -1230,3 +1230,271 @@ def test_package_set_restore_error_does_not_mask_primary_error() -> None:
         assert exc_info.value.code == "sandbox_not_live"
         assert net_calls == 2
         assert any("restore sandbox network policy" in note for note in getattr(exc_info.value, "__notes__", []))
+
+
+def _make_scripted_http_server(
+    handler_fn: Callable[[str, str, dict[str, str], bytes], tuple[int, dict[str, str], Any]],
+) -> tuple[ThreadingHTTPServer, threading.Thread, str]:
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _dispatch(self, method: str) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length) if length > 0 else b""
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            status, resp_headers, payload = handler_fn(method, self.path, hdrs, raw_body)
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            for k, v in resp_headers.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            self._dispatch("GET")
+
+        def do_POST(self) -> None:
+            self._dispatch("POST")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    return server, thread, f"http://{host}:{port}"
+
+
+def test_quiesce_oom_killed_and_contract_matrix() -> None:
+    base_exec: dict[str, Any] = {
+        "sandbox_id": "sb_1",
+        "exec_id": "exec_1",
+        "run_id": "run_1",
+        "state": "done",
+        "exit_code": 0,
+        "oom_killed": False,
+    }
+    missing_oom = {k: v for k, v in base_exec.items() if k != "oom_killed"}
+    replies: list[tuple[int, dict[str, str], Any]] = [
+        (503, {"Retry-After": "0"}, {"error": {"code": "service_busy", "detail": "retry"}}),
+        (200, {}, {**base_exec, "oom_killed": None}),
+        (200, {}, dict(base_exec)),
+        (200, {}, {**base_exec, "oom_killed": True}),
+        (200, {}, {**base_exec, "oom_killed": "true"}),
+        (200, {}, {**base_exec, "oom_killed": 0}),
+        (200, {}, missing_oom),
+    ]
+    seen: list[tuple[str, str, dict[str, str], bytes]] = []
+    lock = threading.Lock()
+
+    def handle(method: str, path: str, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], Any]:
+        with lock:
+            seen.append((method, path, headers, body))
+            return replies.pop(0)
+
+    server, thread, base_url = _make_scripted_http_server(handle)
+    try:
+        with RsiboxClient(base_url=base_url, api_key="rsi_test_token_1234567890", project="team") as client:
+            # Idempotent replay across 503 + Retry-After: 0 with oom_killed=None succeeds.
+            replay_res = client.quiesce_sandbox("sb_1", idempotency_key="replay-key-1")
+            assert replay_res["oom_killed"] is None
+            assert len(seen) == 2
+            assert seen[0][0] == "POST" and seen[0][1] == "/compute/v1/sandboxes/sb_1/quiesce"
+            assert seen[0][3] == b"" and seen[1][3] == b""
+            assert seen[0][2]["idempotency-key"] == "replay-key-1"
+            assert seen[1][2]["idempotency-key"] == "replay-key-1"
+
+            # oom_killed=False succeeds.
+            ok_res = client.quiesce_sandbox("sb_1", idempotency_key="ok-false")
+            assert ok_res["oom_killed"] is False
+
+            # oom_killed=True, non-boolean ("true", 0), and missing must all be rejected.
+            for key in ("rej-true", "rej-str", "rej-int", "rej-missing"):
+                with pytest.raises(RuntimeError, match="quiesce") as err:
+                    client.quiesce_sandbox("sb_1", idempotency_key=key)
+                assert err.value.idempotency_key == key  # type: ignore[attr-defined]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_direct_transfer_transient_unavailability_not_cached() -> None:
+    api_key = "rsi_test_python_secret_999"
+    put_token = "py_direct_put_ticket_transient"
+    get_token = "py_direct_get_ticket_transient"
+    node = MockDirectNode(put_token, get_token, api_key)
+
+    lock = threading.Lock()
+    ticket_replies: dict[str, list[dict[str, Any]]] = {}
+    ticket_probes: dict[str, int] = {}
+    cp_uploads: dict[str, int] = {}
+
+    def handle(method: str, raw_path: str, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], Any]:
+        parsed = urllib.parse.urlsplit(raw_path)
+        parts = parsed.path.strip("/").split("/")
+        if len(parts) >= 4 and parts[:3] == ["compute", "v1", "sandboxes"]:
+            sid = parts[3]
+            tail = "/" + "/".join(parts[4:])
+            if method == "POST" and tail == "/files/direct-transfer":
+                with lock:
+                    ticket_probes[sid] = ticket_probes.get(sid, 0) + 1
+                    queue = ticket_replies.get(sid, [])
+                    if queue:
+                        return 200, {}, queue.pop(0)
+                return 200, {}, {
+                    "available": True,
+                    "url": node.url,
+                    "method": "PUT",
+                    "token": put_token,
+                    "max_bytes": 1073741824,
+                }
+            if method == "POST" and tail == "/files":
+                with lock:
+                    cp_uploads[sid] = cp_uploads.get(sid, 0) + 1
+                ct = headers.get("content-type", "")
+                boundary = ct.split("boundary=", 1)[1].strip().strip('"').encode("ascii")
+                sep = b"\r\n\r\n"
+                start = body.index(sep) + len(sep)
+                end = body.rindex(b"\r\n--" + boundary)
+                file_bytes = body[start:end]
+                return 200, {}, {"size": len(file_bytes), "sha256": hashlib.sha256(file_bytes).hexdigest()}
+            if method == "GET" and tail == "/wait":
+                return 200, {}, _sample_sandbox(sid, state="running")
+        return 404, {}, {"error": {"code": "not_found", "detail": "not found"}}
+
+    server, thread, base_url = _make_scripted_http_server(handle)
+    payload = b"t" * (64 * 1024)
+    try:
+        with RsiboxClient(base_url=base_url, api_key=api_key, project="team-direct") as client:
+            transient_cases: list[tuple[str, dict[str, Any]]] = [
+                ("sb_offline", {"available": False, "reason": "node_offline"}),
+                ("sb_creds", {"available": False, "reason": "node_credentials_unavailable"}),
+                ("sb_empty_reason", {"available": False, "reason": ""}),
+                ("sb_unknown_reason", {"available": False, "reason": "temporary_backend_error"}),
+                ("sb_missing_avail", {}),
+                ("sb_null_avail", {"available": None}),
+            ]
+            for sid, reply in transient_cases:
+                with lock:
+                    ticket_replies[sid] = [reply]
+                before_node = len(node.requests)
+                # 1st upload gets transient unavailability -> falls back to control plane.
+                assert client.put_file(sid, "tmp/a.bin", payload)["size"] == len(payload)
+                assert cp_uploads.get(sid, 0) == 1
+                assert len(node.requests) == before_node
+                # 2nd upload after recovery MUST retry direct transfer and hit direct node.
+                assert client.put_file(sid, "tmp/b.bin", payload)["size"] == len(payload)
+                assert ticket_probes.get(sid, 0) == 2
+                assert cp_uploads.get(sid, 0) == 1
+                assert len(node.requests) == before_node + 1
+
+            # Capability reasons ARE negative-cached across transfers, and invalidated on recovery wait.
+            for sid, reason, use_wait_until in (
+                ("sb_no_direct", "node_no_direct_file", True),
+                ("sb_bad_domain", "invalid_tunnel_domain", False),
+            ):
+                with lock:
+                    ticket_replies[sid] = [{"available": False, "reason": reason}]
+                before_node = len(node.requests)
+                assert client.put_file(sid, "tmp/c1.bin", payload)["size"] == len(payload)
+                assert client.put_file(sid, "tmp/c2.bin", payload)["size"] == len(payload)
+                assert ticket_probes.get(sid, 0) == 1
+                assert cp_uploads.get(sid, 0) == 2
+                assert len(node.requests) == before_node
+
+                # Recovery via wait_until_running / wait_sandbox invalidates capability cache.
+                if use_wait_until:
+                    assert client.wait_until_running(sid, timeout_s=5)["state"] == "running"
+                else:
+                    assert client.wait_sandbox(sid, while_state="starting", wait_s=5)["state"] == "running"
+
+                assert client.put_file(sid, "tmp/c3.bin", payload)["size"] == len(payload)
+                assert ticket_probes.get(sid, 0) == 2
+                assert cp_uploads.get(sid, 0) == 2
+                assert len(node.requests) == before_node + 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        node.close()
+
+
+def test_direct_transfer_capability_cache_ttl_expires_with_injectable_clock() -> None:
+    api_key = "rsi_test_python_secret_ttl"
+    put_token = "py_direct_put_ticket_ttl"
+    get_token = "py_direct_get_ticket_ttl"
+    node = MockDirectNode(put_token, get_token, api_key)
+
+    lock = threading.Lock()
+    ticket_replies: dict[str, list[dict[str, Any]]] = {}
+    ticket_probes: dict[str, int] = {}
+    cp_uploads: dict[str, int] = {}
+
+    def handle(method: str, raw_path: str, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], Any]:
+        parsed = urllib.parse.urlsplit(raw_path)
+        parts = parsed.path.strip("/").split("/")
+        if len(parts) >= 4 and parts[:3] == ["compute", "v1", "sandboxes"]:
+            sid = parts[3]
+            tail = "/" + "/".join(parts[4:])
+            if method == "POST" and tail == "/files/direct-transfer":
+                with lock:
+                    ticket_probes[sid] = ticket_probes.get(sid, 0) + 1
+                    queue = ticket_replies.get(sid, [])
+                    if queue:
+                        return 200, {}, queue.pop(0)
+                return 200, {}, {
+                    "available": True,
+                    "url": node.url,
+                    "method": "PUT",
+                    "token": put_token,
+                    "max_bytes": 1073741824,
+                }
+            if method == "POST" and tail == "/files":
+                with lock:
+                    cp_uploads[sid] = cp_uploads.get(sid, 0) + 1
+                ct = headers.get("content-type", "")
+                boundary = ct.split("boundary=", 1)[1].strip().strip('"').encode("ascii")
+                sep = b"\r\n\r\n"
+                start = body.index(sep) + len(sep)
+                end = body.rindex(b"\r\n--" + boundary)
+                file_bytes = body[start:end]
+                return 200, {}, {"size": len(file_bytes), "sha256": hashlib.sha256(file_bytes).hexdigest()}
+        return 404, {}, {"error": {"code": "not_found", "detail": "not found"}}
+
+    server, thread, base_url = _make_scripted_http_server(handle)
+    payload = b"x" * (64 * 1024)
+    now = [100.0]
+    try:
+        with RsiboxClient(base_url=base_url, api_key=api_key, project="team-ttl") as client:
+            client._clock = lambda: now[0]
+            for sid, reason in (
+                ("sb_ttl_no_direct", "node_no_direct_file"),
+                ("sb_ttl_bad_domain", "invalid_tunnel_domain"),
+            ):
+                with lock:
+                    ticket_replies[sid] = [{"available": False, "reason": reason}]
+                before_node = len(node.requests)
+                # Cached at t=now[0].
+                assert client.put_file(sid, "tmp/1.bin", payload)["size"] == len(payload)
+                assert ticket_probes.get(sid, 0) == 1
+                assert cp_uploads.get(sid, 0) == 1
+                # Still cached at t+59s (no new direct-transfer probe).
+                now[0] += 59.0
+                assert client.put_file(sid, "tmp/2.bin", payload)["size"] == len(payload)
+                assert ticket_probes.get(sid, 0) == 1
+                assert cp_uploads.get(sid, 0) == 2
+                # Expired at t+60s -> re-probes and uploads directly to node.
+                now[0] += 1.0
+                assert client.put_file(sid, "tmp/3.bin", payload)["size"] == len(payload)
+                assert ticket_probes.get(sid, 0) == 2
+                assert cp_uploads.get(sid, 0) == 2
+                assert len(node.requests) == before_node + 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        node.close()
