@@ -20,6 +20,34 @@ Optional Harbor adapter (Python 3.12+):
 pip install "rsibox[harbor]"
 ```
 
+### Shared verifier handoff
+
+For a trusted single-step Harbor 0.27.0 task using `RsiboxEnvironment` and a shared
+verifier, opt in before running the trial. Harbor [collects artifacts before
+verification](https://github.com/harbor-framework/harbor/blob/v0.27.0/src/harbor/trial/single_step.py#L34-L50).
+
+```python
+from harbor.trial.trial import Trial
+
+trial = await Trial.create(config)
+trial.agent_environment.enable_shared_verifier_handoff(trial, restore=restore_checkpoint)
+result = await trial.run()
+```
+
+Provide an async `restore_checkpoint(environment)` that restores and verifies this
+trial's workspace and required agent artifacts from a trusted external checkpoint.
+Return `True` only when complete. On a failed handoff the SDK requests shutdown,
+creates a fresh VM, and calls this function once. An unconfirmed restore aborts
+verification and shuts down the replacement.
+
+On success the original VM retains its disk. The guest checks GPU idleness during
+quiesce. The SDK confirms the verifier network policy before restarting the single
+local Docker main container. Custom `DOCKER_*` settings are unsupported for this
+handoff, and sidecars stay stopped. Use a main entrypoint that is safe to restart
+and keeps the GPU free, and save any required process state to disk before handoff.
+Use a fresh trial and VM for each task. Shared verification provides no isolation
+from agent changes to disk; use separate verification when that isolation is required.
+
 ## CLI Quickstart
 
 ```bash

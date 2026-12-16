@@ -20,9 +20,10 @@ import tarfile
 import time
 import tomllib
 import uuid
+from collections.abc import Awaitable, Callable
 from http import HTTPStatus
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 from harbor.environments.base import (
@@ -63,6 +64,9 @@ from ._types import SandboxNetworkMode
 from .client import RsiboxClient, _ExecOutput
 from .errors import ExecWaitTimeout, RsiboxAPIError
 
+if TYPE_CHECKING:
+    from harbor.trial.single_step import SingleStepTrial
+
 if sys.version_info >= (3, 12):
     from typing import override
 else:
@@ -74,6 +78,7 @@ else:
 _DEFAULT_WORKDIR = "/workspace"
 _DOCKER_ROOT = "/var/lib/harbor-bb"
 _PACKAGE_NAME = re.compile(r"[a-z0-9][a-z0-9+@._-]*")
+_CONTAINER_ID_RE = re.compile(r"[a-f0-9]{64}")
 _NETWORK_MODES = {
     NetworkMode.PUBLIC: SandboxNetworkMode.gateway,
     NetworkMode.NO_NETWORK: SandboxNetworkMode.none,
@@ -113,6 +118,10 @@ def _remote_file_path(path: str) -> str:
 
 def _guest_temp_path(prefix: str) -> str:
     return f"/tmp/.hb-{prefix}-{uuid.uuid4().hex}"
+
+
+def _has_custom_docker_env(env: dict[str, str]) -> bool:
+    return any(key.startswith("DOCKER_") for key in env)
 
 
 def _reject_task_packages(environment_dir: Path, config: EnvironmentConfig) -> None:
@@ -168,6 +177,8 @@ class RsiboxEnvironment(BaseEnvironment):
             else RsiboxClient(base_url=base_url, api_key=api_key, project=project)
         )
         self._sandbox_id: str | None = None
+        self._handoff_enabled = False
+        self._force_build = False
         self._docker_active = False
         self._main_container_id: str | None = None
         self._compose_project = ""
@@ -236,10 +247,15 @@ class RsiboxEnvironment(BaseEnvironment):
                     allowed_hosts=allowed_hosts,
                     wait_s=min(_NETWORK_SWITCH_WINDOW_SEC, remaining),
                 )
-                if (
-                    applied.get("network") != mode.value
-                    or list(applied.get("allowed_hosts") or []) != allowed_hosts
-                ):
+                if not isinstance(applied, dict):
+                    raise RuntimeError("RSIBox has not confirmed the requested network policy")
+                hosts = applied.get("allowed_hosts")
+                if self._handoff_enabled:
+                    if applied.get("sandbox_id") != sandbox_id:
+                        raise RuntimeError("Network confirmation belongs to another sandbox")
+                else:
+                    hosts = list(hosts or [])
+                if applied.get("network") != mode.value or hosts != allowed_hosts:
                     raise RuntimeError("RSIBox has not confirmed the requested network policy")
                 return
             except RsiboxAPIError as error:
@@ -320,6 +336,7 @@ class RsiboxEnvironment(BaseEnvironment):
     async def start(self, force_build: bool) -> None:
         if self._sandbox_id is not None:
             raise RuntimeError("Stop the existing RSIBox sandbox before starting again")
+        self._force_build = force_build
         create_kwargs: dict[str, Any] = {"region": self._region} if self._region is not None else {}
         allocation = asyncio.create_task(
             asyncio.to_thread(self._client.create_sandbox, self._sandbox_spec(), **create_kwargs)
@@ -387,6 +404,133 @@ class RsiboxEnvironment(BaseEnvironment):
         if self.network_policy.network_mode != NetworkMode.PUBLIC:
             await self._apply_network_policy(self.network_policy)
 
+    def enable_shared_verifier_handoff(
+        self,
+        trial: SingleStepTrial,
+        *,
+        restore: Callable[[RsiboxEnvironment], Awaitable[bool]],
+    ) -> None:
+        """Register once before trial.run(). Restore must confirm a complete task checkpoint."""
+        from harbor.models.task.verifier_mode import (
+            VerifierEnvironmentMode,
+            resolve_task_verifier_mode,
+        )
+        from harbor.trial.hooks import TrialEvent, TrialHookEvent
+        from harbor.trial.single_step import SingleStepTrial
+
+        if self._handoff_enabled or self._sandbox_id is not None:
+            raise RuntimeError("Register the verifier handoff once before starting the trial")
+        if (
+            not isinstance(trial, SingleStepTrial)
+            or trial.agent_environment is not self
+            or getattr(self, "context_id", None) != trial.id
+            or trial.config.verifier.disable
+            or not callable(getattr(trial, "_network_plan", None))
+            or resolve_task_verifier_mode(trial.task.config) != VerifierEnvironmentMode.SHARED
+        ):
+            raise ValueError("Handoff requires this environment's single-step shared verifier")
+        if not callable(restore) or not callable(getattr(self._client, "quiesce_sandbox", None)):
+            raise TypeError("Handoff requires a restore callback and a quiesce-capable client")
+
+        # Harbor 0.27 emits VERIFICATION_START after collecting artifacts and before
+        # applying the verifier network policy. Apply it before restarting any container.
+        trial_id = trial.id
+        pending = True
+
+        async def handoff(event: TrialHookEvent) -> None:
+            nonlocal pending
+            if (
+                not pending
+                or event.trial_id != trial_id
+                or getattr(self, "context_id", None) != trial_id
+                or trial.agent_environment is not self
+            ):
+                raise RuntimeError("Verifier handoff was already used or belongs to another trial")
+            pending = False
+            await self._handoff_to_verifier(trial._network_plan().verifier_phase, restore)
+
+        trial.add_hook(TrialEvent.VERIFICATION_START, handoff)
+        self._handoff_enabled = True
+
+    async def _handoff_to_verifier(
+        self, policy: NetworkPolicy, restore: Callable[[RsiboxEnvironment], Awaitable[bool]]
+    ) -> None:
+        sandbox_id = self._require_sandbox_id()
+        docker = self._docker_active
+        cid, self._main_container_id = self._main_container_id, None
+        try:
+            if docker and (not cid or not _CONTAINER_ID_RE.fullmatch(cid)):
+                raise RuntimeError("Verifier requires one local main container")
+            execution = await asyncio.to_thread(self._client.quiesce_sandbox, sandbox_id)
+            if (
+                not isinstance(execution, dict)
+                or execution.get("sandbox_id") != sandbox_id
+                or not isinstance(execution.get("exec_id"), str)
+                or not execution["exec_id"]
+                or not isinstance(execution.get("run_id"), str)
+                or not execution["run_id"]
+                or execution.get("state") != "done"
+                or type(execution.get("exit_code")) is not int
+                or execution["exit_code"] != 0
+                or execution.get("oom_killed") not in (False, None)
+            ):
+                raise RuntimeError("Sandbox quiesce was not confirmed")
+            await self._activate_verifier(policy, cid)
+            return
+        except BaseException as error:
+            await self.stop(delete=True)
+            if not isinstance(error, Exception):
+                raise
+            self.logger.warning(
+                "Shared verifier handoff failed (%s); restoring on a fresh sandbox", error
+            )
+
+        await self.start(force_build=self._force_build)
+        try:
+            replacement = self._require_sandbox_id()
+            if replacement == sandbox_id or self._docker_active != docker:
+                raise RuntimeError("Verifier recovery requires a fresh matching sandbox")
+            replacement_cid, self._main_container_id = self._main_container_id, None
+            if self._docker_active:
+                stopped = await self._compose(["stop", "--timeout", "1"], 60)
+                if stopped.return_code:
+                    raise RuntimeError("Could not stop replacement Compose services")
+            await self._activate_verifier(policy, replacement_cid)
+            if (
+                await restore(self) is not True
+                or self._sandbox_id != replacement
+                or self.network_policy != policy
+            ):
+                raise RuntimeError("Verifier workspace restoration was not confirmed")
+        except BaseException:
+            await self.stop(delete=True)
+            raise
+
+    async def _activate_verifier(self, policy: NetworkPolicy, cid: str | None) -> None:
+        if self.network_policy == policy:
+            await self._apply_network_policy(policy)
+        else:
+            await self.set_network_policy(policy)
+        if not self._docker_active:
+            return
+        if not cid or not _CONTAINER_ID_RE.fullmatch(cid):
+            raise RuntimeError("Verifier requires one local main container")
+        compose_env = self._compose_env()
+        if _has_custom_docker_env(compose_env):
+            raise ValueError("Shared verifier handoff requires the sandbox's local Docker daemon")
+        # Start the original writable layer only. Compose up can replace it or start sidecars.
+        identify = self._compose_command(["ps", "-q", MAIN_SERVICE_NAME])
+        command = (
+            f"set -e\ndocker start {cid} >/dev/null\n"
+            f'test "$({identify})" = {cid}\n'
+            f'test "$(docker ps -q --no-trunc)" = {cid}\n'
+            f"docker exec {cid} sh -c :"
+        )
+        result = await self._exec_guest(command, env=compose_env, timeout_sec=60)
+        if result.return_code:
+            raise RuntimeError("Could not resume the original main container alone")
+        self._main_container_id = cid
+
     @override
     async def stop(self, delete: bool) -> None:
         if self._sandbox_id is None:
@@ -403,10 +547,19 @@ class RsiboxEnvironment(BaseEnvironment):
                         "docker compose down failed: %s", result.stderr or result.stdout
                     )
         finally:
-            await asyncio.to_thread(self._client.stop_sandbox, sandbox_id)
+            stopped = await asyncio.to_thread(self._client.stop_sandbox, sandbox_id)
+            if self._handoff_enabled and (
+                not isinstance(stopped, dict)
+                or stopped.get("sandbox_id") != sandbox_id
+                or stopped.get("state") not in {"terminating", "terminated", "failed"}
+            ):
+                raise RuntimeError("Sandbox termination was not confirmed")
             self._sandbox_id = None
             self._docker_active = False
             self._main_container_id = None
+            self._compose_project = ""
+            self._docker_image = ""
+            self._overlay_count = 0
 
     @override
     async def exec(
@@ -523,6 +676,9 @@ class RsiboxEnvironment(BaseEnvironment):
         self._overlay_count = len(overlays)
         remote = f"{_guest_temp_path('start')}.tar.gz"
         startup_env = self._startup_env()
+        custom_docker = _has_custom_docker_env(startup_env)
+        if self._handoff_enabled and custom_docker:
+            raise ValueError("Shared verifier handoff requires the sandbox's local Docker daemon")
         archive = await asyncio.to_thread(self._docker_archive, overlays, startup_env)
         await asyncio.to_thread(
             self._client.put_file,
@@ -584,7 +740,7 @@ class RsiboxEnvironment(BaseEnvironment):
             raise RuntimeError(f"{msg}: {detail}" if detail else msg)
         # Keep using docker compose when a custom DOCKER_* endpoint is configured.
         cid = (result.stdout or "").strip()
-        if re.fullmatch(r"[a-f0-9]{64}", cid) and not any(k.startswith("DOCKER_") for k in startup_env):
+        if _CONTAINER_ID_RE.fullmatch(cid) and not custom_docker:
             self._main_container_id = cid
         self._docker_active = True
 

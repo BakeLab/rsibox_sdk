@@ -13,11 +13,11 @@ import types
 from enum import Enum
 from pathlib import Path
 from typing import Any
-from unittest.mock import create_autospec
+from unittest.mock import AsyncMock, Mock, create_autospec
 
 import pytest
 
-from rsibox import RsiboxClient
+from rsibox import RsiboxAPIError, RsiboxClient
 
 
 def _page(eid: str, out: str = "", err: str = "", out_n: int = 0, err_n: int = 0, done: bool = True, rc: int = 0) -> dict[str, Any]:
@@ -55,6 +55,10 @@ def _install_stubs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Any
 
         def _resolve_user(self, user: str | int | None) -> str | int | None:
             return self.default_user if user is None else user
+
+        async def set_network_policy(self, policy: Any) -> None:
+            await self._apply_network_policy(policy)
+            self.network_policy = policy
 
     extracted: list[tuple[bytes, Path]] = []
     prebuilt = tmp_path / "compose-prebuilt.yaml"
@@ -134,6 +138,215 @@ def make_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
         return env
 
     return _build, extracted
+
+
+@pytest.fixture
+def shared_trial(make_env: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    mode = Enum("VerifierEnvironmentMode", ["SHARED", "SEPARATE"])
+    step = type("SingleStepTrial", (types.SimpleNamespace,), {})
+    event = Enum("TrialEvent", ["VERIFICATION_START"])
+    specs = {
+        "harbor.models.task.verifier_mode": {
+            "VerifierEnvironmentMode": mode,
+            "resolve_task_verifier_mode": lambda cfg: cfg.mode,
+        },
+        "harbor.trial.hooks": {"TrialEvent": event, "TrialHookEvent": types.SimpleNamespace},
+        "harbor.trial.single_step": {"SingleStepTrial": step},
+    }
+    for name, attrs in specs.items():
+        module = types.ModuleType(name)
+        module.__dict__.update(attrs)
+        monkeypatch.setitem(sys.modules, name, module)
+
+    client = create_autospec(RsiboxClient, instance=True)
+    client.quiesce_sandbox.return_value = _page("quiesce")["exec"]
+    client.set_sandbox_network.side_effect = lambda sid, network, **kw: {
+        "sandbox_id": sid,
+        "network": network,
+        "allowed_hosts": kw["allowed_hosts"],
+    }
+    client.stop_sandbox.side_effect = lambda sid: {"sandbox_id": sid, "state": "terminating"}
+    client.create_sandbox.return_value = {"id": "sb_2", "state": "running"}
+
+    def inline(sid: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        page = _page("ex_1")
+        page["exec"]["sandbox_id"] = sid
+        return {"exec_id": "ex_1", "run_id": "r1", **page}
+
+    client.exec_sandbox.side_effect = inline
+    env = make_env[0](client)
+    env.context_id = "trial-1"
+    policy = types.SimpleNamespace(
+        network_mode=type(env.network_policy.network_mode).NO_NETWORK, allowed_hosts=None
+    )
+    trial = step(
+        id=env.context_id,
+        agent_environment=env,
+        task=types.SimpleNamespace(config=types.SimpleNamespace(mode=mode.SHARED)),
+        config=types.SimpleNamespace(verifier=types.SimpleNamespace(disable=False)),
+        add_hook=Mock(),
+        _network_plan=lambda: types.SimpleNamespace(verifier_phase=policy),
+    )
+    return trial, env, client, AsyncMock(return_value=True)
+
+
+def test_shared_handoff_requires_explicit_same_trial_registration(shared_trial: Any) -> None:
+    trial, env, client, restore = shared_trial
+    with pytest.raises(TypeError, match="restore"):
+        env.enable_shared_verifier_handoff(trial, restore=None)
+    cfg = trial.task.config
+    cfg.mode = type(cfg.mode).SEPARATE
+    with pytest.raises(ValueError, match="shared"):
+        env.enable_shared_verifier_handoff(trial, restore=restore)
+    cfg.mode = type(cfg.mode).SHARED
+    trial.add_hook.assert_not_called()
+    env.enable_shared_verifier_handoff(trial, restore=restore)
+    event, hook = trial.add_hook.call_args.args
+    assert event.name == "VERIFICATION_START"
+    with pytest.raises(RuntimeError, match="once"):
+        env.enable_shared_verifier_handoff(trial, restore=restore)
+    with pytest.raises(RuntimeError, match="another trial"):
+        asyncio.run(hook(types.SimpleNamespace(trial_id="other")))
+    client.quiesce_sandbox.assert_not_called()
+
+
+@pytest.mark.parametrize("docker", [False, True])
+def test_shared_handoff_keeps_workspace_and_starts_only_original_main(
+    shared_trial: Any, docker: bool
+) -> None:
+    trial, env, client, restore = shared_trial
+    env.enable_shared_verifier_handoff(trial, restore=restore)
+    env._sandbox_id, env._docker_active = "sb_1", docker
+    cid = "a" * 64
+    if docker:
+        env._main_container_id = cid
+    hook = trial.add_hook.call_args.args[1]
+    request = types.SimpleNamespace(trial_id=trial.id)
+    asyncio.run(hook(request))
+    assert env._sandbox_id == "sb_1"
+    assert [call[0] for call in client.method_calls] == [
+        "quiesce_sandbox",
+        "set_sandbox_network",
+        *(["exec_sandbox"] if docker else []),
+    ]
+    client.quiesce_sandbox.assert_called_once_with("sb_1")
+    assert client.set_sandbox_network.call_args.args == ("sb_1", "none")
+    if docker:
+        command = client.exec_sandbox.call_args.args[1][-1]
+        assert f"docker start {cid}" in command and "ps -q main" in command
+        assert "docker ps -q --no-trunc" in command and "up --detach" not in command
+        assert env._main_container_id == cid
+    with pytest.raises(RuntimeError, match="already used"):
+        asyncio.run(hook(request))
+    restore.assert_not_awaited()
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+@pytest.mark.parametrize(
+    "quiesce_outcome",
+    [
+        TimeoutError("quiesce timeout"),
+        RsiboxAPIError("not_found", "unsupported", 404),
+        RsiboxAPIError("conflict", "isolation disabled", 409),
+        RsiboxAPIError("bad_gateway", "guest error", 502),
+        {"sandbox_id": "other"},
+        {"state": "failed"},
+        {"exit_code": 1},
+        {"oom_killed": True},
+    ],
+)
+def test_handoff_failure_rebuilds_once_and_requires_restored_checkpoint(
+    shared_trial: Any, confirmed: bool, quiesce_outcome: Any
+) -> None:
+    trial, env, client, restore = shared_trial
+    env.enable_shared_verifier_handoff(trial, restore=restore)
+    env._sandbox_id = "sb_1"
+    if isinstance(quiesce_outcome, Exception):
+        client.quiesce_sandbox.side_effect = quiesce_outcome
+    else:
+        client.quiesce_sandbox.return_value = {**client.quiesce_sandbox.return_value, **quiesce_outcome}
+    restore.return_value = confirmed
+    hook = trial.add_hook.call_args.args[1]
+    handoff = hook(types.SimpleNamespace(trial_id=trial.id))
+    if confirmed:
+        asyncio.run(handoff)
+        assert env._sandbox_id == "sb_2"
+    else:
+        with pytest.raises(RuntimeError, match="restoration"):
+            asyncio.run(handoff)
+        assert env._sandbox_id is None
+    assert [call[0] for call in client.method_calls] == [
+        "quiesce_sandbox",
+        "stop_sandbox",
+        "create_sandbox",
+        "exec_sandbox",
+        "set_sandbox_network",
+        *([] if confirmed else ["stop_sandbox"]),
+    ]
+    assert client.set_sandbox_network.call_args.args == ("sb_2", "none")
+    restore.assert_awaited_once_with(env)
+
+
+def test_handoff_docker_recovery_resets_state_and_rejects_custom_docker_env(shared_trial: Any) -> None:
+    trial, env, client, restore = shared_trial
+    env.enable_shared_verifier_handoff(trial, restore=restore)
+    env.task_env_config.docker_image = "ubuntu:24.04"
+    env._startup_env = lambda: {"DOCKER_CONTEXT": "custom-endpoint"}
+    with pytest.raises(ValueError, match="local Docker daemon"):
+        asyncio.run(env.start(force_build=False))
+    env._startup_env = lambda: {}
+    cid2 = "b" * 64
+    calls = 0
+
+    def docker_exec(sid: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        page = _page(f"ex_{calls}", out=f"{cid2}\n" if calls == 1 else "", out_n=1 if calls == 1 else 0)
+        page["exec"]["sandbox_id"] = sid
+        return {"exec_id": f"ex_{calls}", "run_id": "r1", **page}
+
+    client.exec_sandbox.side_effect = docker_exec
+    env._sandbox_id, env._docker_active, env._main_container_id = "sb_1", True, None
+    env._compose_project, env._docker_image, env._overlay_count = "bb-old", "old:img", 2
+    asyncio.run(trial.add_hook.call_args.args[1](types.SimpleNamespace(trial_id=trial.id)))
+    client.quiesce_sandbox.assert_not_called()
+    assert env._sandbox_id == "sb_2" and env._main_container_id == cid2
+    assert env._compose_project == "bb-sess-1" and env._docker_image == "ubuntu:24.04" and env._overlay_count == 0
+    assert any("stop --timeout 1" in c.args[1][-1] for c in client.exec_sandbox.call_args_list)
+    assert f"docker start {cid2}" in client.exec_sandbox.call_args_list[-1].args[1][-1]
+    restore.assert_awaited_once_with(env)
+
+
+def test_handoff_cancellation_stops_without_recreating(shared_trial: Any) -> None:
+    trial, env, client, restore = shared_trial
+    env.enable_shared_verifier_handoff(trial, restore=restore)
+    env._sandbox_id = "sb_1"
+    client.quiesce_sandbox.side_effect = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(trial.add_hook.call_args.args[1](types.SimpleNamespace(trial_id=trial.id)))
+    client.stop_sandbox.assert_called_once_with("sb_1")
+    client.create_sandbox.assert_not_called()
+    restore.assert_not_awaited()
+
+
+def test_handoff_requires_network_and_stop_confirmation_for_the_bound_vm(shared_trial: Any) -> None:
+    trial, env, client, restore = shared_trial
+    env.enable_shared_verifier_handoff(trial, restore=restore)
+    env._sandbox_id = "sb_1"
+    client.set_sandbox_network.side_effect = None
+    client.set_sandbox_network.return_value = {
+        "sandbox_id": "other",
+        "network": "none",
+        "allowed_hosts": [],
+    }
+    client.stop_sandbox.side_effect = None
+    client.stop_sandbox.return_value = {"sandbox_id": "other", "state": "terminating"}
+    with pytest.raises(RuntimeError, match="termination"):
+        asyncio.run(trial.add_hook.call_args.args[1](types.SimpleNamespace(trial_id=trial.id)))
+    client.stop_sandbox.assert_called_once_with("sb_1")
+    client.create_sandbox.assert_not_called()
+    assert env._sandbox_id == "sb_1"
+    restore.assert_not_awaited()
 
 
 @pytest.mark.parametrize("region", ["sg", None])
@@ -255,8 +468,10 @@ def test_compose_separates_container_identity_and_env_from_guest(make_env: Any, 
 def test_stop_compose_down_behavior(make_env: Any, delete: bool) -> None:
     client = FakeClient()
     env = make_env[0](client, docker=True)
+    env._docker_image, env._overlay_count = "ubuntu:24.04", 2
     asyncio.run(env.stop(delete=delete))
     assert client.log["stop"] == ["sb_1"] and env._sandbox_id is None and not env._docker_active
+    assert env._compose_project == "" and env._docker_image == "" and env._overlay_count == 0
     assert (client.log["exec"] == []) if delete else (len(client.log["exec"]) == 1 and "down --remove-orphans" in client.log["exec"][0])
 
 
