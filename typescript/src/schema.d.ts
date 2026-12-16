@@ -80,7 +80,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Long-poll for a sandbox lifecycle state change */
+        /**
+         * Wait for a sandbox to start or leave a lifecycle state
+         * @description Choose exactly one of while_state and until_state. Both return the current snapshot on terminal state or timeout.
+         */
         get: operations["waitSandbox"];
         put?: never;
         post?: never;
@@ -152,6 +155,26 @@ export interface paths {
         put?: never;
         /** Permanently stop a sandbox and discard its disk */
         post: operations["stopSandbox"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/compute/v1/sandboxes/{sandbox_id}/quiesce": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stop managed commands and containers in a running Linux VM and verify GPU idleness
+         * @description The VM retains its disk and accelerator assignments. This does not reset the filesystem or create a new trust boundary. Retry an uncertain result with the same idempotency key.
+         */
+        post: operations["quiesceSandbox"];
         delete?: never;
         options?: never;
         head?: never;
@@ -650,9 +673,14 @@ export interface components {
             user?: string;
             timeout_s?: number;
         };
+        /** @description When present, consume the inline output page before resuming the output endpoint with both next_since cursors. */
         ExecCreatedResponse: {
             exec_id: string;
             run_id: string;
+            exec?: components["schemas"]["ExecResponse"];
+            stdout?: components["schemas"]["LogPage"];
+            stderr?: components["schemas"]["LogPage"];
+            output_complete?: boolean;
         };
         /**
          * @description Execution lifecycle state; pending is the only non-terminal state.
@@ -1114,8 +1142,9 @@ export interface operations {
     };
     waitSandbox: {
         parameters: {
-            query: {
-                while_state: string;
+            query?: {
+                while_state?: string;
+                until_state?: "running";
                 wait_s?: number;
             };
             header?: {
@@ -1260,9 +1289,47 @@ export interface operations {
             404: components["responses"]["ComputeError"];
         };
     };
-    execSandbox: {
+    quiesceSandbox: {
         parameters: {
             query?: never;
+            header?: {
+                /** @description RSIBox project slug. Defaults to the key's bound project or "default". */
+                "X-Breadboard-Project"?: components["parameters"]["ProjectHeader"];
+                /** @description Durable project-scoped idempotency key (^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$). */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                sandbox_id: components["parameters"]["SandboxID"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The guest confirmed that its managed workload group was empty and its accelerators idle. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExecResponse"];
+                };
+            };
+            400: components["responses"]["ComputeError"];
+            401: components["responses"]["ComputeError"];
+            403: components["responses"]["ComputeError"];
+            404: components["responses"]["ComputeError"];
+            409: components["responses"]["ComputeError"];
+            500: components["responses"]["ComputeError"];
+            502: components["responses"]["ComputeError"];
+            504: components["responses"]["ComputeError"];
+        };
+    };
+    execSandbox: {
+        parameters: {
+            query?: {
+                /** @description A positive value waits up to this many seconds and requests the first output page, even on timeout. Retries with the original idempotency key may change this interval. */
+                wait_s?: number;
+            };
             header?: {
                 /** @description RSIBox project slug. Defaults to the key's bound project or "default". */
                 "X-Breadboard-Project"?: components["parameters"]["ProjectHeader"];

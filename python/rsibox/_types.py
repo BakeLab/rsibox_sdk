@@ -232,6 +232,10 @@ class ExecSandboxRequest(TypedDict):
 class ExecCreatedResponse(TypedDict):
     exec_id: str
     run_id: str
+    exec: NotRequired[ExecResponse]
+    stdout: NotRequired[LogPage]
+    stderr: NotRequired[LogPage]
+    output_complete: NotRequired[bool]
 
 
 class ExecState(StrEnum):

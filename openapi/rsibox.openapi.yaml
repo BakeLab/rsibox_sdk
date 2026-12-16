@@ -186,15 +186,22 @@ paths:
     get:
       operationId: waitSandbox
       tags: [compute]
-      summary: Long-poll for a sandbox lifecycle state change
+      summary: Wait for a sandbox to start or leave a lifecycle state
+      description: Choose exactly one of while_state and until_state. Both return the current snapshot on terminal state or timeout.
       parameters:
         - $ref: '#/components/parameters/ProjectHeader'
         - $ref: '#/components/parameters/SandboxID'
         - name: while_state
           in: query
-          required: true
           schema:
             type: string
+            minLength: 1
+            x-go-type-skip-optional-pointer: true
+        - name: until_state
+          in: query
+          schema:
+            type: string
+            enum: [running]
         - name: wait_s
           in: query
           schema:
@@ -323,6 +330,43 @@ paths:
         '404':
           $ref: '#/components/responses/ComputeError'
 
+  /compute/v1/sandboxes/{sandbox_id}/quiesce:
+    post:
+      operationId: quiesceSandbox
+      tags: [compute]
+      summary: Stop managed commands and containers in a running Linux VM and verify GPU idleness
+      description: >-
+        The VM retains its disk and accelerator assignments. This does not reset
+        the filesystem or create a new trust boundary. Retry an uncertain result
+        with the same idempotency key.
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - $ref: '#/components/parameters/SandboxID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: The guest confirmed that its managed workload group was empty and its accelerators idle.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecResponse'
+        '400':
+          $ref: '#/components/responses/ComputeError'
+        '401':
+          $ref: '#/components/responses/ComputeError'
+        '403':
+          $ref: '#/components/responses/ComputeError'
+        '404':
+          $ref: '#/components/responses/ComputeError'
+        '409':
+          $ref: '#/components/responses/ComputeError'
+        '500':
+          $ref: '#/components/responses/ComputeError'
+        '502':
+          $ref: '#/components/responses/ComputeError'
+        '504':
+          $ref: '#/components/responses/ComputeError'
+
   /compute/v1/sandboxes/{sandbox_id}/exec:
     post:
       operationId: execSandbox
@@ -332,6 +376,14 @@ paths:
         - $ref: '#/components/parameters/ProjectHeader'
         - $ref: '#/components/parameters/SandboxID'
         - $ref: '#/components/parameters/IdempotencyKey'
+        - name: wait_s
+          in: query
+          description: A positive value waits up to this many seconds and requests the first output page, even on timeout. Retries with the original idempotency key may change this interval.
+          schema:
+            type: number
+            minimum: 0
+            maximum: 25
+            default: 0
       requestBody:
         required: true
         content:
@@ -1379,6 +1431,7 @@ components:
           minimum: 1
 
     ExecCreatedResponse:
+      description: When present, consume the inline output page before resuming the output endpoint with both next_since cursors.
       type: object
       required: [exec_id, run_id]
       properties:
@@ -1386,6 +1439,14 @@ components:
           type: string
         run_id:
           type: string
+        exec:
+          $ref: '#/components/schemas/ExecResponse'
+        stdout:
+          $ref: '#/components/schemas/LogPage'
+        stderr:
+          $ref: '#/components/schemas/LogPage'
+        output_complete:
+          type: boolean
 
     ExecState:
       type: string

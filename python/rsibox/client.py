@@ -16,7 +16,7 @@ import urllib.error
 import urllib.parse
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, BinaryIO, Literal, NoReturn, Self, TypeVar
+from typing import Any, BinaryIO, Literal, NoReturn, Self, TypeVar, cast
 from weakref import WeakSet, finalize
 
 import httpx
@@ -131,6 +131,74 @@ class RunResult:
     oom_killed: bool | None
     stdout: str
     stderr: str
+
+
+_Stream = Literal["stdout", "stderr"]
+_STREAMS: tuple[_Stream, ...] = ("stdout", "stderr")
+_INLINE_OUTPUT_FIELDS = frozenset({"exec", "stdout", "stderr", "output_complete"})
+
+
+class _ExecOutput:
+    """Drain inline and subsequent output pages with uniform identity and cursor checks."""
+
+    __slots__ = ("sandbox_id", "exec_id", "run_id", "cursors", "parts", "result", "inline")
+
+    def __init__(self, sandbox_id: str, created: ExecCreatedResponse) -> None:
+        self.sandbox_id = sandbox_id
+        if not all(isinstance(created.get(k), str) and created[k] for k in ("exec_id", "run_id")):
+            raise RuntimeError("server returned invalid execution IDs")
+        self.exec_id, self.run_id = created["exec_id"], created["run_id"]
+        self.cursors: dict[_Stream, int] = dict.fromkeys(_STREAMS, 0)
+        self.parts: dict[_Stream, list[str]] = {s: [] for s in _STREAMS}
+        self.result: RunResult | None = None
+        self.inline: ExecOutputResponse | None = None
+        if _INLINE_OUTPUT_FIELDS.intersection(created):
+            if not _INLINE_OUTPUT_FIELDS.issubset(created):
+                raise RuntimeError("server returned a partial inline output page")
+            self.inline = cast(ExecOutputResponse, created)
+
+    def fetch(self, client: RsiboxClient, wait_s: float) -> ExecOutputResponse:
+        return client.get_exec_output(
+            self.exec_id, stdout_since=self.cursors["stdout"], stderr_since=self.cursors["stderr"], wait_s=wait_s
+        )
+
+    def consume(self, page: ExecOutputResponse) -> list[tuple[_Stream, str]]:
+        self.inline = None
+        execution = page["exec"]
+        if (
+            not isinstance(execution, dict)
+            or execution.get("exec_id") != self.exec_id
+            or execution.get("run_id") != self.run_id
+            or execution.get("sandbox_id") != self.sandbox_id
+        ):
+            raise RuntimeError("server returned output for a different execution")
+        try:
+            state = ExecState(execution.get("state"))
+        except ValueError as exc:
+            raise RuntimeError("server returned an unknown execution state") from exc
+        complete = page["output_complete"]
+        if not isinstance(complete, bool):
+            raise RuntimeError("invalid output completion flag")
+        if complete and not state.terminal:
+            raise RuntimeError("server marked a non-terminal execution's output complete")
+
+        chunks: list[tuple[_Stream, str]] = []
+        for stream in _STREAMS:
+            logs = page[stream]
+            since, cursor = self.cursors[stream], logs["next_since"]
+            if type(cursor) is not int or cursor < since or (logs["segments"] and cursor == since):
+                raise RuntimeError(f"{stream} log cursor did not advance")
+            for seg in logs["segments"]:
+                self.parts[stream].append(seg["data"])
+                chunks.append((stream, seg["data"]))
+            self.cursors[stream] = cursor
+        if complete:
+            self.result = RunResult(
+                exec_id=self.exec_id, run_id=self.run_id, state=execution["state"],
+                exit_code=execution["exit_code"], oom_killed=execution["oom_killed"],
+                stdout="".join(self.parts["stdout"]), stderr="".join(self.parts["stderr"]),
+            )
+        return chunks
 
 
 def _normalize_guest_path(path: str) -> str:
@@ -377,8 +445,9 @@ class RsiboxClient:
     def _send_upload_stream(
         self, method: str, url: str, source: BinaryIO, *,
         headers: Mapping[str, str], timeout: float, preamble: bytes = b"", epilogue: bytes = b"",
+        retry: bool = True,
     ) -> FilePutResponse:
-        start_pos = _seekable_pos(source)
+        start_pos = _seekable_pos(source) if retry else None
         holder: list[_UploadStream] = []
 
         def _do() -> httpx.Response:
@@ -386,6 +455,8 @@ class RsiboxClient:
             return self._get_http_client().request(method, url, headers=headers, content=holder[0], timeout=timeout)
 
         def _rewind() -> bool:
+            if not retry:
+                return False
             if holder[0].sent_bytes == 0:
                 return True
             if start_pos is None:
@@ -485,7 +556,7 @@ class RsiboxClient:
                 continue
             raise err
 
-    # ── Compute (/compute/*) — 16 operations ──────────────────────────────────
+    # ── Compute (/compute/*) ──────────────────────────────────────────────────
 
     def compute_health(self) -> ComputeHealthResponse:
         return self._request_json("GET", "/compute/healthz", compute=True)
@@ -549,15 +620,18 @@ class RsiboxClient:
     def wait_sandbox(
         self,
         sandbox_id: str,
-        while_state: str,
+        while_state: str | None = None,
         *,
+        until_state: Literal["running"] | None = None,
         wait_s: float = 25.0,
     ) -> SandboxResponse:
+        if (while_state is None) == (until_state is None) or until_state not in (None, "running"):
+            raise ValueError("specify either while_state or until_state='running'")
         sid = urllib.parse.quote(sandbox_id, safe="")
         return self._request_json(
             "GET",
             f"/compute/v1/sandboxes/{sid}/wait",
-            query={"while_state": while_state, "wait_s": wait_s},
+            query={"while_state": while_state, "until_state": until_state, "wait_s": wait_s},
             compute=True,
             timeout_s=max(self.timeout_s, wait_s + 15.0),
         )
@@ -614,6 +688,38 @@ class RsiboxClient:
             compute=True,
         )
 
+    def quiesce_sandbox(
+        self, sandbox_id: str, *, idempotency_key: str | None = None
+    ) -> ExecResponse:
+        """Stop managed commands and containers, keeping the VM and its disk.
+
+        Reuse the same idempotency_key when retrying an uncertain result.
+        """
+        key = _validate_idempotency_key(idempotency_key)
+        sid = urllib.parse.quote(sandbox_id, safe="")
+        try:
+            execution: ExecResponse = self._request_json(
+                "POST", f"/compute/v1/sandboxes/{sid}/quiesce", compute=True, idempotency_key=key
+            )
+            if (
+                not isinstance(execution, dict)
+                or execution.get("sandbox_id") != sandbox_id
+                or not all(isinstance(execution.get(k), str) and execution[k] for k in ("exec_id", "run_id"))
+                or "oom_killed" not in execution
+                or not isinstance(execution["oom_killed"], bool | None)
+            ):
+                raise RuntimeError("Invalid execution returned for sandbox quiesce")
+            if (
+                execution.get("state") != ExecState.done
+                or type(execution.get("exit_code")) is not int
+                or execution["exit_code"] != 0
+            ):
+                raise RuntimeError("Sandbox quiesce did not complete successfully")
+        except (OSError, ValueError, RuntimeError) as error:
+            error.idempotency_key = key  # type: ignore[attr-defined]
+            raise
+        return execution
+
     def exec_sandbox(
         self,
         sandbox_id: str,
@@ -624,7 +730,11 @@ class RsiboxClient:
         user: str | int | None = None,
         timeout_s: int | None = None,
         idempotency_key: str | None = None,
+        wait_s: float = 0.0,
     ) -> ExecCreatedResponse:
+        """Submit once. A positive wait requests the first output page alongside the IDs."""
+        if isinstance(wait_s, bool) or not 0 <= wait_s <= 25:
+            raise ValueError("wait_s must be between 0 and 25")
         key = _validate_idempotency_key(idempotency_key)
         sid = urllib.parse.quote(sandbox_id, safe="")
         body: dict[str, Any] = {"cmd": list(cmd)}
@@ -639,6 +749,8 @@ class RsiboxClient:
         return self._request_json(
             "POST",
             f"/compute/v1/sandboxes/{sid}/exec",
+            query={"wait_s": wait_s} if wait_s else None,
+            timeout_s=max(self.timeout_s, wait_s + 15.0) if wait_s else None,
             body=body,
             compute=True,
             idempotency_key=key,
@@ -798,7 +910,10 @@ class RsiboxClient:
             headers["X-BB-File-SHA256"] = sha256.lower()
 
         eff_timeout = timeout_s if timeout_s is not None else max(self.timeout_s, 120.0)
-        return self._send_upload_stream("PUT", url, source, headers=headers, timeout=eff_timeout)
+        # Single-use node tickets may be consumed before the first byte is sent.
+        return self._send_upload_stream(
+            "PUT", url, source, headers=headers, timeout=eff_timeout, retry=False
+        )
 
     def upload_file(
         self,
@@ -897,27 +1012,26 @@ class RsiboxClient:
         guest_path = _normalize_guest_path(path)
         eff_timeout = timeout_s if timeout_s is not None else max(self.timeout_s, 120.0)
 
-        direct = self._try_direct_file_transfer(sandbox_id, "get", guest_path)
-        if direct is not None:
-            parsed, ticket_token = direct
-            url = urllib.parse.urlunsplit(parsed)
-            # Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
-            headers = {
-                "Authorization": f"Bearer {ticket_token}",
-                "User-Agent": "rsibox-python/1.4.0",
-                "Accept": "multipart/mixed",
-            }
-        else:
-            sid = urllib.parse.quote(sandbox_id, safe="")
-            target = self._encode_path(f"/compute/v1/sandboxes/{sid}/files", {"path": guest_path})
-            url = f"{self.base_url}{target}"
-            headers = self._build_headers(compute=True, extra={"Accept": "multipart/mixed"})
-
         headers_received = False
 
         def _download() -> FileDownloadReceipt:
             nonlocal headers_received
-            headers_received = False
+            # Reacquire a fresh single-use ticket on a pre-header transport retry.
+            direct = self._try_direct_file_transfer(sandbox_id, "get", guest_path)
+            if direct is not None:
+                parsed, ticket_token = direct
+                url = urllib.parse.urlunsplit(parsed)
+                # Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
+                headers = {
+                    "Authorization": f"Bearer {ticket_token}",
+                    "User-Agent": "rsibox-python/1.4.0",
+                    "Accept": "multipart/mixed",
+                }
+            else:
+                sid = urllib.parse.quote(sandbox_id, safe="")
+                target = self._encode_path(f"/compute/v1/sandboxes/{sid}/files", {"path": guest_path})
+                url = f"{self.base_url}{target}"
+                headers = self._build_headers(compute=True, extra={"Accept": "multipart/mixed"})
             with self._get_http_client().stream("GET", url, headers=headers, timeout=eff_timeout) as resp:
                 headers_received = True
                 if not (200 <= resp.status_code < 300):
@@ -1029,14 +1143,12 @@ class RsiboxClient:
     ) -> SandboxResponse:
         """Wait until a sandbox enters 'running', raising on terminal state or timeout."""
         deadline = time.monotonic() + timeout_s
-        if initial_state is None:
-            sandbox: SandboxResponse | None = self.get_sandbox(sandbox_id)
-            state = sandbox["state"]
-        else:
-            sandbox, state = None, initial_state
+        sandbox = self.get_sandbox(sandbox_id) if initial_state == "running" else None
+        state = sandbox["state"] if sandbox else initial_state
+        legacy = False
         while True:
-            if state == "running":
-                return self.get_sandbox(sandbox_id) if sandbox is None else sandbox
+            if sandbox is not None and state == "running":
+                return sandbox
             if state in _TERMINAL_SANDBOX_STATES:
                 reason = " ".join(filter(None, (sandbox.get("state_reason_code"), sandbox.get("state_reason")))) if sandbox is not None else ""
                 msg = f"sandbox {sandbox_id} entered terminal state {state!r}"
@@ -1046,7 +1158,21 @@ class RsiboxClient:
                 raise TimeoutError(
                     f"sandbox {sandbox_id} did not reach running within {timeout_s}s (last state: {state})"
                 )
-            sandbox = self.wait_sandbox(sandbox_id, state, wait_s=min(25.0, remaining))
+            try:
+                sandbox = self.wait_sandbox(
+                    sandbox_id,
+                    while_state=state if legacy else None,
+                    until_state=None if legacy else "running",
+                    wait_s=min(25.0, remaining),
+                )
+            except RsiboxAPIError as exc:
+                if legacy or exc.status not in (400, 422):
+                    raise
+                legacy = True
+                if not state:
+                    sandbox = self.get_sandbox(sandbox_id)
+                    state = sandbox["state"]
+                continue
             state = sandbox["state"]
 
     def run(
@@ -1063,6 +1189,7 @@ class RsiboxClient:
         idempotency_key: str | None = None,
     ) -> RunResult:
         """Execute a command and drain both stdout/stderr cursors until output_complete."""
+        started = time.monotonic()
         created = self.exec_sandbox(
             sandbox_id,
             cmd,
@@ -1071,82 +1198,33 @@ class RsiboxClient:
             user=user,
             timeout_s=timeout_s,
             idempotency_key=idempotency_key,
+            wait_s=25.0 if on_stdout is None and on_stderr is None else 0.0,
         )
-        exec_id = created["exec_id"]
-        stdout_parts: list[str] = []
-        stderr_parts: list[str] = []
-        stdout_since = 0
-        stderr_since = 0
-        deadline = None if timeout_s is None else time.monotonic() + timeout_s + 30.0
-
-        while True:
-            wait_s = 25.0
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise ExecWaitTimeout(f"exec {exec_id} did not finish within {timeout_s}s")
-                wait_s = min(25.0, remaining)
-
+        output = _ExecOutput(sandbox_id, created)
+        deadline = None if timeout_s is None else started + timeout_s + 30.0
+        while output.result is None:
             began = time.monotonic()
-            try:
-                page = self.get_exec_output(
-                    exec_id,
-                    stdout_since=stdout_since,
-                    stderr_since=stderr_since,
-                    wait_s=wait_s,
-                )
-            except TimeoutError:
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise ExecWaitTimeout(f"exec {exec_id} did not finish within {timeout_s}s") from None
+            inline = output.inline
+            if inline is not None:
+                page = inline
+                wait_s = 0.0
+            else:
+                wait_s = 25.0 if deadline is None else min(25.0, deadline - began)
+                if wait_s <= 0:
+                    raise ExecWaitTimeout(f"exec {output.exec_id} did not finish within {timeout_s}s")
+                try:
+                    page = output.fetch(self, wait_s)
+                except TimeoutError:
+                    time.sleep(0.5)
+                    continue
+            chunks = output.consume(page)
+            for stream, chunk in chunks:
+                callback = on_stdout if stream == "stdout" else on_stderr
+                if callback is not None:
+                    callback(chunk)
+            if not chunks and inline is None and not output.result and time.monotonic() - began < wait_s / 2:
                 time.sleep(0.5)
-                continue
-
-            execution = page["exec"]
-            if execution["exec_id"] != exec_id:
-                raise RuntimeError("server returned output for a different execution")
-            if page["output_complete"] and not ExecState(execution["state"]).terminal:
-                raise RuntimeError("server marked a non-terminal execution's output complete")
-
-            out_page = page["stdout"]
-            err_page = page["stderr"]
-            if out_page["next_since"] < stdout_since or (
-                out_page["segments"] and out_page["next_since"] == stdout_since
-            ):
-                raise RuntimeError("stdout log cursor did not advance")
-            if err_page["next_since"] < stderr_since or (
-                err_page["segments"] and err_page["next_since"] == stderr_since
-            ):
-                raise RuntimeError("stderr log cursor did not advance")
-
-            for seg in out_page["segments"]:
-                stdout_parts.append(seg["data"])
-                if on_stdout is not None:
-                    on_stdout(seg["data"])
-            for seg in err_page["segments"]:
-                stderr_parts.append(seg["data"])
-                if on_stderr is not None:
-                    on_stderr(seg["data"])
-
-            stdout_since = out_page["next_since"]
-            stderr_since = err_page["next_since"]
-
-            if page["output_complete"]:
-                return RunResult(
-                    exec_id=execution["exec_id"],
-                    run_id=execution["run_id"],
-                    state=execution["state"],
-                    exit_code=execution["exit_code"],
-                    oom_killed=execution["oom_killed"],
-                    stdout="".join(stdout_parts),
-                    stderr="".join(stderr_parts),
-                )
-
-            if (
-                not out_page["segments"]
-                and not err_page["segments"]
-                and time.monotonic() - began < wait_s / 2
-            ):
-                time.sleep(0.5)
+        return output.result
 
     def package_set(
         self,
