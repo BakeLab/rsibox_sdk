@@ -360,6 +360,9 @@ async function parseMultipartDownload(
     }
     return { data, size: written, sha256: digest };
   } finally {
+    if (!eof) {
+      await reader.cancel().catch(() => {});
+    }
     reader.releaseLock();
   }
 }
@@ -399,7 +402,13 @@ export class RsiboxClient {
 
   private getConfig(): Promise<ResolvedConfig> {
     if (!this.configPromise) {
-      this.configPromise = resolveConfig(this.options);
+      const pending = resolveConfig(this.options).catch((err: unknown) => {
+        if (this.configPromise === pending) {
+          this.configPromise = null;
+        }
+        throw err;
+      });
+      this.configPromise = pending;
     }
     return this.configPromise;
   }
@@ -1043,12 +1052,16 @@ export class RsiboxClient {
       return this.runCommand(sandboxId, execReq, opts);
     }
 
-    const applyNetwork = async (network: SandboxNetworkMode, allowedHosts: string[]) => {
+    const applyNetwork = async (
+      network: SandboxNetworkMode,
+      allowedHosts: string[],
+      signal?: AbortSignal,
+    ) => {
       const applied = await this.setSandboxNetwork(
         sandboxId,
         { network, allowed_hosts: allowedHosts },
         25,
-        opts?.signal,
+        signal,
       );
       if (
         applied.network !== network ||
@@ -1059,11 +1072,25 @@ export class RsiboxClient {
     };
 
     const tempHosts = Array.from(new Set([...origHosts, ...required]));
-    await applyNetwork("gateway", tempHosts);
+    await applyNetwork("gateway", tempHosts, opts?.signal);
+    let failed = false;
     try {
       return await this.runCommand(sandboxId, execReq, opts);
+    } catch (err: unknown) {
+      failed = true;
+      throw err;
     } finally {
-      await applyNetwork(origNetwork, origNetwork === "gateway" ? origHosts : []);
+      try {
+        await applyNetwork(
+          origNetwork,
+          origNetwork === "gateway" ? origHosts : [],
+          AbortSignal.timeout(60_000),
+        );
+      } catch (restoreErr: unknown) {
+        if (!failed) {
+          throw restoreErr;
+        }
+      }
     }
   }
 }

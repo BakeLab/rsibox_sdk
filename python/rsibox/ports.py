@@ -102,6 +102,7 @@ class SandboxPortConnection:
         self._renew_ticket = renew_ticket
         self._authority = authority
         self._timeout = connect_timeout_s
+        self._lock = threading.Lock()
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._serve, name="rsibox-port", daemon=True)
         self._server: asyncio.Server | None = None
@@ -114,26 +115,30 @@ class SandboxPortConnection:
 
     @property
     def url(self) -> str:
-        if not self._started or self._closed:
-            raise RuntimeError("Port connection context is not open")
-        return f"http://{self.host}:{self.port}"
+        with self._lock:
+            if not self._started or self._closed:
+                raise RuntimeError("Port connection context is not open")
+            return f"http://{self.host}:{self.port}"
 
     def check(self) -> None:
         """Raise the latest connection error, if any (no automatic stream replay)."""
-        if self._error is not None:
-            raise self._error
+        with self._lock:
+            error = self._error
+        if error is not None:
+            raise error
 
     def __enter__(self) -> Self:
-        if self._started or self._closed:
-            raise RuntimeError("Port connection contexts cannot be reused")
-        self._started = True
-        self._thread.start()
-        try:
-            asyncio.run_coroutine_threadsafe(self._start(), self._loop).result(self._timeout)
-        except BaseException:
-            self.close()
-            raise
-        return self
+        with self._lock:
+            if self._started or self._closed:
+                raise RuntimeError("Port connection contexts cannot be reused")
+            try:
+                self._thread.start()
+                self._started = True
+                asyncio.run_coroutine_threadsafe(self._start(), self._loop).result(self._timeout)
+            except BaseException:
+                self._close_locked()
+                raise
+            return self
 
     def __exit__(self, *_: object) -> None:
         self.close()
@@ -325,16 +330,26 @@ class SandboxPortConnection:
         await asyncio.gather(*tasks, return_exceptions=True)
 
     def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def _close_locked(self) -> None:
         if self._closed:
             return
         self._closed = True
         if not self._started:
-            self._loop.close()
+            if not self._loop.is_closed():
+                self._loop.close()
             return
         try:
-            asyncio.run_coroutine_threadsafe(self._shutdown(), self._loop).result(self._timeout + 2)
+            if not self._loop.is_closed():
+                asyncio.run_coroutine_threadsafe(self._shutdown(), self._loop).result(
+                    self._timeout + 2
+                )
         finally:
-            self._loop.call_soon_threadsafe(self._loop.stop)
+            if not self._loop.is_closed():
+                with suppress(RuntimeError):
+                    self._loop.call_soon_threadsafe(self._loop.stop)
             self._thread.join(self._timeout + 2)
         if self._thread.is_alive():
             raise RuntimeError("Port connection cleanup exceeded its deadline")

@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.parse
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, BinaryIO, Literal, NoReturn, Self, TypeVar, cast
 from weakref import WeakSet, finalize
 
@@ -67,9 +67,24 @@ _ARCH_X86_HOSTS = ("geo.mirror.pkgbuild.com", "archive.archlinux.org")
 _ARCH_ARM_HOSTS = ("mirror.archlinuxarm.org", "*.mirror.archlinuxarm.org")
 
 
-def _close_http_state(lock: threading.Lock, state: list[Any]) -> None:
+@dataclass(slots=True)
+class _ClientState:
+    http_client: httpx.Client | None = None
+    pid: int = field(default_factory=os.getpid)
+    closed: bool = False
+    port_connections: WeakSet[SandboxPortConnection] = field(default_factory=WeakSet)
+    direct_unavailable: dict[str, None] = field(default_factory=dict)
+
+
+def _close_client_state(lock: threading.Lock, state: _ClientState) -> None:
     with lock:
-        client, pid, state[0] = state[0], state[1], None
+        state.closed = True
+        connections = list(state.port_connections)
+        state.port_connections.clear()
+        client, pid, state.http_client = state.http_client, state.pid, None
+    for connection in connections:
+        with contextlib.suppress(Exception):
+            connection.close()
     if client is not None and os.getpid() == pid:
         with contextlib.suppress(Exception):
             client.close()
@@ -410,19 +425,30 @@ class RsiboxClient:
         self.project = cfg.project
         self.timeout_s = timeout_s
         self.max_retries = max_retries
-        self._port_connections: WeakSet[SandboxPortConnection] = WeakSet()
         self._parsed = urllib.parse.urlsplit(self.base_url)
-        self._http_lock = threading.Lock()
-        self._http_state: list[Any] = [None, os.getpid()]
-        self._direct_transfer_unavailable: dict[str, None] = {}
-        self._http_finalizer = finalize(self, _close_http_state, self._http_lock, self._http_state)
+        self._lock = threading.Lock()
+        self._state = _ClientState()
+        self._finalizer = finalize(self, _close_client_state, self._lock, self._state)
 
     def close(self) -> None:
         """Close active port contexts and the underlying HTTP client."""
-        for connection in list(self._port_connections):
-            connection.close()
-        self._port_connections.clear()
-        _close_http_state(self._http_lock, self._http_state)
+        with self._lock:
+            self._state.closed = True
+            connections = list(self._state.port_connections)
+            self._state.port_connections.clear()
+            client, pid, self._state.http_client = self._state.http_client, self._state.pid, None
+        first_error: Exception | None = None
+        for connection in connections:
+            try:
+                connection.close()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if client is not None and os.getpid() == pid:
+            with contextlib.suppress(Exception):
+                client.close()
+        if first_error is not None:
+            raise first_error
 
     def __enter__(self) -> Self:
         return self
@@ -432,15 +458,17 @@ class RsiboxClient:
 
     def _get_http_client(self) -> httpx.Client:
         pid = os.getpid()
-        with self._http_lock:
-            if self._http_state[0] is not None and self._http_state[1] != pid:
-                self._http_state[0] = None  # Forked child: drop without closing parent sockets.
-            if self._http_state[0] is None:
-                self._http_state[0] = httpx.Client(
+        with self._lock:
+            if self._state.closed:
+                raise RuntimeError("RsiboxClient is closed")
+            if self._state.http_client is not None and self._state.pid != pid:
+                self._state.http_client = None  # Forked child: drop without closing parent sockets.
+            if self._state.http_client is None:
+                self._state.http_client = httpx.Client(
                     http2=True, follow_redirects=False, timeout=self.timeout_s, limits=_HTTPX_LIMITS
                 )
-                self._http_state[1] = pid
-            return self._http_state[0]
+                self._state.pid = pid
+            return self._state.http_client
 
     def _send_upload_stream(
         self, method: str, url: str, source: BinaryIO, *,
@@ -679,8 +707,8 @@ class RsiboxClient:
 
     def stop_sandbox(self, sandbox_id: str) -> SandboxStopResponse:
         sid = urllib.parse.quote(sandbox_id, safe="")
-        with self._http_lock:
-            self._direct_transfer_unavailable.pop(sandbox_id, None)
+        with self._lock:
+            self._state.direct_unavailable.pop(sandbox_id, None)
         return self._request_json(
             "POST",
             f"/compute/v1/sandboxes/{sid}/stop",
@@ -815,15 +843,18 @@ class RsiboxClient:
             raise ValueError("port must be an integer from 1 to 65535")
         if not isinstance(sandbox_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", sandbox_id):
             raise ValueError("sandbox_id must be a canonical sandbox ID")
-        connection = SandboxPortConnection(
-            lambda: self.create_sandbox_port_connection(sandbox_id, port, timeout_s=connect_timeout_s),
-            f"{sandbox_id}:{port}", connect_timeout_s=connect_timeout_s,
-            renew_ticket=lambda previous: self.create_sandbox_port_connection(
-                sandbox_id, port, token=previous["renew_token"], timeout_s=connect_timeout_s,
-            ),
-        )
-        self._port_connections.add(connection)
-        return connection
+        with self._lock:
+            if self._state.closed:
+                raise RuntimeError("RsiboxClient is closed")
+            connection = SandboxPortConnection(
+                lambda: self.create_sandbox_port_connection(sandbox_id, port, timeout_s=connect_timeout_s),
+                f"{sandbox_id}:{port}", connect_timeout_s=connect_timeout_s,
+                renew_ticket=lambda previous: self.create_sandbox_port_connection(
+                    sandbox_id, port, token=previous["renew_token"], timeout_s=connect_timeout_s,
+                ),
+            )
+            self._state.port_connections.add(connection)
+            return connection
 
     def create_sandbox_direct_file_transfer(
         self,
@@ -853,8 +884,8 @@ class RsiboxClient:
         *,
         mode: int | None = None,
     ) -> tuple[urllib.parse.SplitResult, str] | None:
-        with self._http_lock:
-            if sandbox_id in self._direct_transfer_unavailable:
+        with self._lock:
+            if sandbox_id in self._state.direct_unavailable:
                 return None
 
         try:
@@ -867,8 +898,8 @@ class RsiboxClient:
             raise
 
         if not ticket.get("available"):
-            with self._http_lock:
-                cache = self._direct_transfer_unavailable
+            with self._lock:
+                cache = self._state.direct_unavailable
                 if sandbox_id not in cache and len(cache) >= _MAX_DIRECT_UNAVAILABLE_CACHE:
                     cache.pop(next(iter(cache)))
                 cache[sandbox_id] = None
@@ -1226,6 +1257,37 @@ class RsiboxClient:
                 time.sleep(0.5)
         return output.result
 
+    @contextlib.contextmanager
+    def _temporary_network_policy(
+        self,
+        sandbox_id: str,
+        *,
+        orig_network: str,
+        orig_hosts: Sequence[str],
+        temp_network: str,
+        temp_hosts: Sequence[str],
+    ) -> Iterator[None]:
+        def _apply(net: str, hosts: Sequence[str]) -> None:
+            applied = self.set_sandbox_network(sandbox_id, net, allowed_hosts=hosts, wait_s=25.0)
+            if applied["network"] != net or list(applied["allowed_hosts"]) != list(hosts):
+                raise RuntimeError("sandbox has not confirmed the requested network policy")
+
+        _apply(temp_network, temp_hosts)
+        restore_hosts = list(orig_hosts) if orig_network == "gateway" else []
+        primary_exc: BaseException | None = None
+        try:
+            yield
+        except BaseException as exc:
+            primary_exc = exc
+            raise
+        finally:
+            try:
+                _apply(orig_network, restore_hosts)
+            except Exception as restore_exc:
+                if primary_exc is None:
+                    raise
+                primary_exc.add_note(f"Failed to restore sandbox network policy: {restore_exc}")
+
     def package_set(
         self,
         sandbox_id: str,
@@ -1252,11 +1314,6 @@ class RsiboxClient:
             or all(host in orig_hosts for host in required)
         )
 
-        def _apply_network(net: str, hosts: Sequence[str]) -> None:
-            applied = self.set_sandbox_network(sandbox_id, net, allowed_hosts=hosts, wait_s=25.0)
-            if applied["network"] != net or list(applied["allowed_hosts"]) != list(hosts):
-                raise RuntimeError("sandbox has not confirmed the requested network policy")
-
         cmd = ["bb-guest-agent", "package-set", preset]
         if already_ok:
             return self.run(
@@ -1269,8 +1326,13 @@ class RsiboxClient:
             )
 
         temp_hosts = list(dict.fromkeys([*orig_hosts, *required]))
-        _apply_network("gateway", temp_hosts)
-        try:
+        with self._temporary_network_policy(
+            sandbox_id,
+            orig_network=orig_network,
+            orig_hosts=orig_hosts,
+            temp_network="gateway",
+            temp_hosts=temp_hosts,
+        ):
             return self.run(
                 sandbox_id,
                 cmd,
@@ -1279,8 +1341,6 @@ class RsiboxClient:
                 on_stdout=on_stdout,
                 on_stderr=on_stderr,
             )
-        finally:
-            _apply_network(orig_network, orig_hosts if orig_network == "gateway" else [])
 
 
 def upload_local_file(

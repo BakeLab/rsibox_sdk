@@ -577,21 +577,11 @@ func (c *Client) UploadFile(ctx context.Context, sandboxID, guestPath string, sr
 	mw := multipart.NewWriter(pipeW)
 	contentType := mw.FormDataContentType()
 
-	go func() {
-		part, pErr := mw.CreateFormFile("file", filename)
-		if pErr == nil {
-			sentBytes, pErr = io.Copy(io.MultiWriter(part, hasher), src)
-		}
-		if closeErr := mw.Close(); pErr == nil {
-			pErr = closeErr
-		}
-		_ = pipeW.CloseWithError(pErr)
-	}()
-
 	target := c.baseURL + "/compute/v1/sandboxes/" + url.PathEscape(sandboxID) + "/files"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, pipeR)
 	if err != nil {
 		_ = pipeR.Close()
+		_ = pipeW.Close()
 		return gen.FilePutResponse{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
@@ -612,8 +602,22 @@ func (c *Client) UploadFile(ctx context.Context, sandboxID, guestPath string, sr
 		req.Header.Set("X-BB-File-SHA256", strings.ToLower(uo.sha256))
 	}
 
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		part, pErr := mw.CreateFormFile("file", filename)
+		if pErr == nil {
+			sentBytes, pErr = io.Copy(io.MultiWriter(part, hasher), src)
+		}
+		if closeErr := mw.Close(); pErr == nil {
+			pErr = closeErr
+		}
+		_ = pipeW.CloseWithError(pErr)
+	}()
+
 	res, err := c.streamHTTPClient().Do(req)
 	_ = pipeR.Close()
+	<-done
 	if err != nil {
 		return gen.FilePutResponse{}, err
 	}

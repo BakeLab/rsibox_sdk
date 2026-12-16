@@ -596,7 +596,7 @@ def test_session_and_project_file_discovery(
 
 def _transport_client(handle: Callable[[httpx.Request], httpx.Response]) -> RsiboxClient:
     client = RsiboxClient(base_url="https://gateway.invalid", api_key="rsi_test_token_1234567890", project="team")
-    client._http_state[0] = httpx.Client(transport=httpx.MockTransport(handle))
+    client._state.http_client = httpx.Client(transport=httpx.MockTransport(handle))
     return client
 
 
@@ -1085,19 +1085,21 @@ def test_httpx_config_keepalive_region_and_close(
     assert reqs[0]["query"]["until_state"] == ["running"] and "while_state" not in reqs[0]["query"]
     assert client.put_file("sb_1", "tmp/small.txt", b"hello keep-alive")["size"] == 16
     assert client.get_file("sb_1", "tmp/small.txt") == gateway.download_payload and gateway.connections_opened == 1
-    http_client = client._http_state[0]
+    http_client = client._state.http_client
+    assert http_client is not None
     assert captured["http2"] is True and captured["follow_redirects"] is False
     client.close()
-    assert http_client.is_closed and client._http_state[0] is None
+    assert http_client.is_closed and client._state.http_client is None
 
 
 def test_transport_retry_and_fork_safety(gateway: MockGateway, monkeypatch: pytest.MonkeyPatch) -> None:
     parent_pid = os.getpid()
     client = RsiboxClient(base_url=gateway.base_url, api_key="rsi_test_token_1234567890", project="default")
     assert client.compute_health()["ok"] is True
-    http_client = client._http_state[0]
+    http_client = client._state.http_client
+    assert http_client is not None
     real_req, real_stream, calls = http_client.request, http_client.stream, {"n": 0}
-    client._direct_transfer_unavailable["sb_1"] = None
+    client._state.direct_unavailable["sb_1"] = None
 
     def _flaky(fn: Any, *args: Any, **kwargs: Any) -> Any:
         calls["n"] += 1
@@ -1124,13 +1126,107 @@ def test_transport_retry_and_fork_safety(gateway: MockGateway, monkeypatch: pyte
         assert client.get_file("sb_1", "tmp/s.txt") == gateway.download_payload and calls["n"] == 2
         monkeypatch.setattr(os, "getpid", lambda: parent_pid + 9999)
         assert client.compute_health()["ok"] is True
-        child_http = client._http_state[0]
-        assert child_http is not http_client and client._http_state[1] == parent_pid + 9999 and not http_client.is_closed
+        child_http = client._state.http_client
+        assert child_http is not None and child_http is not http_client and client._state.pid == parent_pid + 9999 and not http_client.is_closed
         client.close()
         assert child_http.is_closed and not http_client.is_closed
-        client._http_state[:] = [http_client, parent_pid]
+        client._state.http_client = http_client
+        client._state.pid = parent_pid
         client.close()
-        assert not http_client.is_closed and client._http_state[0] is None
+        assert not http_client.is_closed and client._state.http_client is None
     finally:
         monkeypatch.undo()
         http_client.close()
+
+
+def test_closed_client_rejects_requests_and_ports_without_resurrection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created = 0
+    real_cls = httpx.Client
+
+    def _spy(*args: Any, **kwargs: Any) -> httpx.Client:
+        nonlocal created
+        created += 1
+        return real_cls(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", _spy)
+    client = RsiboxClient(base_url="http://127.0.0.1:1", api_key="rsi_test_token_1234567890")
+    client.close()
+    assert client._state.closed is True and client._state.http_client is None
+    with pytest.raises(RuntimeError, match="closed"):
+        client.compute_health()
+    with pytest.raises(RuntimeError, match="closed"):
+        client.connect_sandbox_port("sb_1", 8080)
+    assert created == 0 and client._state.http_client is None
+
+
+def test_concurrent_connect_sandbox_port_and_close_no_weakset_race() -> None:
+    for _ in range(15):
+        client = RsiboxClient(base_url="http://127.0.0.1:1", api_key="rsi_test_token_1234567890")
+        barrier = threading.Barrier(4)
+        created: list[Any] = []
+        created_lock = threading.Lock()
+        errors: list[BaseException] = []
+
+        def _connect(c: RsiboxClient = client, b: threading.Barrier = barrier, out: list[Any] = created, lock: threading.Lock = created_lock, errs: list[BaseException] = errors) -> None:
+            b.wait()
+            for _ in range(20):
+                try:
+                    conn = c.connect_sandbox_port("sb_1", 8080)
+                except RuntimeError as exc:
+                    if "closed" not in str(exc):
+                        errs.append(exc)
+                    return
+                except BaseException as exc:
+                    errs.append(exc)
+                    return
+                with lock:
+                    out.append(conn)
+
+        def _close(c: RsiboxClient = client, b: threading.Barrier = barrier, errs: list[BaseException] = errors) -> None:
+            b.wait()
+            try:
+                c.close()
+            except BaseException as exc:
+                errs.append(exc)
+
+        threads = [
+            threading.Thread(target=_connect),
+            threading.Thread(target=_connect),
+            threading.Thread(target=_connect),
+            threading.Thread(target=_close),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+            assert not t.is_alive()
+        assert errors == []
+        assert all(conn._closed for conn in created)
+
+
+def test_package_set_restore_error_does_not_mask_primary_error() -> None:
+    net_calls = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal net_calls
+        if request.method == "GET" and request.url.path == "/compute/v1/sandboxes/sb_1":
+            return httpx.Response(200, json=_sample_sandbox("sb_1", state="running", network="none"))
+        if request.method == "POST" and request.url.path == "/compute/v1/sandboxes/sb_1/network":
+            net_calls += 1
+            body = json.loads(request.content.decode("utf-8"))
+            if net_calls == 1:
+                return httpx.Response(200, json={"sandbox_id": "sb_1", "network": body["network"], "allowed_hosts": body["allowed_hosts"]})
+            return httpx.Response(500, json={"error": {"code": "internal", "detail": "restore failed"}})
+        if request.method == "POST" and request.url.path == "/compute/v1/sandboxes/sb_1/exec":
+            return httpx.Response(409, json={"error": {"code": "sandbox_not_live", "detail": "primary exec failed"}})
+        return httpx.Response(404)
+
+    with _transport_client(handle) as client:
+        with pytest.raises(RsiboxAPIError) as exc_info:
+            client.package_set("sb_1", "docker")
+        assert exc_info.value.status == 409
+        assert exc_info.value.code == "sandbox_not_live"
+        assert net_calls == 2
+        assert any("restore sandbox network policy" in note for note in getattr(exc_info.value, "__notes__", []))

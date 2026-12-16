@@ -577,4 +577,122 @@ describe("RsiboxClient (TypeScript)", () => {
       await new Promise<void>((resolve) => nodeServer.close(() => resolve()));
     }
   });
+
+  it("clears cached configPromise on rejection so subsequent calls can recover", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rsibox-ts-cfg-"));
+    const prevXdg = process.env.XDG_CONFIG_HOME;
+    const prevKey = process.env.RSIBOX_API_KEY;
+    const prevUrl = process.env.RSIBOX_API_URL;
+    try {
+      process.env.XDG_CONFIG_HOME = tmp;
+      delete process.env.RSIBOX_API_KEY;
+      delete process.env.RSIBOX_API_URL;
+
+      const client = new RsiboxClient({ baseUrl });
+      await assert.rejects(() => client.computeHealth());
+
+      process.env.RSIBOX_API_KEY = "rsi_test_token_typescript_123";
+      assert.equal((await client.computeHealth()).ok, true);
+    } finally {
+      if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = prevXdg;
+      if (prevKey === undefined) delete process.env.RSIBOX_API_KEY;
+      else process.env.RSIBOX_API_KEY = prevKey;
+      if (prevUrl === undefined) delete process.env.RSIBOX_API_URL;
+      else process.env.RSIBOX_API_URL = prevUrl;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("restores network policy with a fresh signal when packageSet is aborted", async () => {
+    const controller = new AbortController();
+    let netCalls = 0;
+    let restored = false;
+
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const pathname = new URL(url).pathname;
+      if (init?.method === "GET" && pathname === "/compute/v1/sandboxes/sb_1") {
+        return new Response(JSON.stringify(sampleSandbox("sb_1", "running", "none")), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (init?.method === "POST" && pathname === "/compute/v1/sandboxes/sb_1/network") {
+        netCalls++;
+        const body = JSON.parse(String(init.body ?? "{}")) as {
+          network: "gateway" | "none";
+          allowed_hosts: string[];
+        };
+        if (netCalls === 2) {
+          assert.equal(init.signal?.aborted, false);
+          assert.equal(body.network, "none");
+          restored = true;
+        }
+        return new Response(
+          JSON.stringify({ sandbox_id: "sb_1", network: body.network, allowed_hosts: body.allowed_hosts }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (init?.method === "POST" && pathname === "/compute/v1/sandboxes/sb_1/exec") {
+        controller.abort(new Error("caller aborted"));
+        throw controller.signal.reason;
+      }
+      return new Response(JSON.stringify({ error: { code: "not_found", detail: "not found" } }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const client = new RsiboxClient({
+      baseUrl: "http://127.0.0.1:1",
+      apiKey: "rsi_test_token_typescript_123",
+      fetch: mockFetch,
+    });
+    await assert.rejects(
+      () => client.packageSet("sb_1", "docker", { signal: controller.signal }),
+      /caller aborted/,
+    );
+    assert.equal(netCalls, 2);
+    assert.equal(restored, true);
+  });
+
+  it("cancels unread download stream on early multipart parse failure", async () => {
+    let cancelled = false;
+    let pulled = false;
+
+    const mockFetch: typeof globalThis.fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const pathname = new URL(url).pathname;
+      if (pathname.endsWith("/files/direct-transfer")) {
+        return new Response(JSON.stringify({ error: { code: "not_found", detail: "unsupported" } }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        pull(ctrl) {
+          if (!pulled) {
+            pulled = true;
+            ctrl.enqueue(new TextEncoder().encode("not-a-valid-opening-boundary\r\n"));
+          }
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": 'multipart/mixed; boundary="b1"' },
+      });
+    };
+
+    const client = new RsiboxClient({
+      baseUrl: "http://127.0.0.1:1",
+      apiKey: "rsi_test_token_typescript_123",
+      fetch: mockFetch,
+    });
+    await assert.rejects(() => client.downloadFile("sb_1", "tmp/bad.bin"), /missing opening multipart boundary/);
+    assert.equal(cancelled, true);
+  });
 });

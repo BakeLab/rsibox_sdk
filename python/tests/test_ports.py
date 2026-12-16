@@ -335,3 +335,48 @@ def test_cp_grant_without_node_ack_cannot_extend_lease(node, status):
         wait_error(connection)
         assert calls
         assert sum(first.startswith(b"CONNECT ") for first, _ in requests) == 1
+
+
+def test_concurrent_enter_close_and_double_close_no_loop_crash():
+    def dummy_mint():
+        raise AssertionError("not called")
+
+    for _ in range(20):
+        conn = SandboxPortConnection(dummy_mint, "sb_test:1234", connect_timeout_s=2)
+        barrier = threading.Barrier(3)
+        errors = []
+
+        def _enter(c=conn, b=barrier, errs=errors):
+            b.wait()
+            try:
+                with c:
+                    with suppress(RuntimeError):
+                        _ = c.url
+                    c.check()
+            except RuntimeError as exc:
+                if "reused" not in str(exc):
+                    errs.append(exc)
+            except BaseException as exc:
+                errs.append(exc)
+
+        def _close(c=conn, b=barrier, errs=errors):
+            b.wait()
+            try:
+                c.close()
+            except BaseException as exc:
+                errs.append(exc)
+
+        threads = [
+            threading.Thread(target=_enter),
+            threading.Thread(target=_close),
+            threading.Thread(target=_close),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+            assert not t.is_alive()
+        assert errors == []
+        assert conn._closed and not conn._thread.is_alive()
+        with pytest.raises(RuntimeError, match="not open"):
+            _ = conn.url
