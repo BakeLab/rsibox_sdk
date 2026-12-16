@@ -8,12 +8,15 @@ package names.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import math
+import posixpath
 import re
 import shlex
 import stat
 import sys
+import tarfile
 import time
 import tomllib
 import uuid
@@ -26,14 +29,16 @@ from harbor.environments.base import (
     MAIN_SERVICE_NAME,
     BaseEnvironment,
     ExecResult,
-    OutputStream,
     ServiceOperationsUnsupportedError,
 )
 from harbor.environments.capabilities import (
     EnvironmentCapabilities,
     EnvironmentResourceCapabilities,
 )
-from harbor.environments.definition import should_use_prebuilt_docker_image
+from harbor.environments.definition import (
+    should_upload_environment_dir,
+    should_use_prebuilt_docker_image,
+)
 from harbor.environments.docker import (
     COMPOSE_PREBUILT_PATH,
     ENV_COMPOSE_NAME,
@@ -54,8 +59,8 @@ from harbor.models.task.config import (
 from harbor.models.trial.config import ResourceMode
 from harbor.models.trial.paths import TrialPaths
 
-from ._types import ExecState, SandboxNetworkMode
-from .client import RsiboxClient
+from ._types import SandboxNetworkMode
+from .client import RsiboxClient, _ExecOutput
 from .errors import ExecWaitTimeout, RsiboxAPIError
 
 if sys.version_info >= (3, 12):
@@ -67,7 +72,7 @@ else:
 
 
 _DEFAULT_WORKDIR = "/workspace"
-_TERMINAL_SANDBOX_STATES = frozenset({"failed", "terminated"})
+_DOCKER_ROOT = "/var/lib/harbor-bb"
 _PACKAGE_NAME = re.compile(r"[a-z0-9][a-z0-9+@._-]*")
 _NETWORK_MODES = {
     NetworkMode.PUBLIC: SandboxNetworkMode.gateway,
@@ -76,7 +81,25 @@ _NETWORK_MODES = {
 }
 _NETWORK_SWITCH_WINDOW_SEC = 20.0
 _NETWORK_SWITCH_TIMEOUT_SEC = 60.0
-_OUTPUT_STREAMS: tuple[OutputStream, ...] = ("stdout", "stderr")
+
+
+def _safe_env_tar_filter(info: tarfile.TarInfo) -> tarfile.TarInfo:
+    name = info.name.lstrip("./")
+    if info.name.startswith("/") or ".." in PurePosixPath(info.name).parts:
+        raise ValueError(f"Unsafe tar member path in environment directory: {info.name!r}")
+    if info.isdev() or info.isfifo():
+        raise ValueError(f"Unsupported special file in environment directory: {info.name!r}")
+    if info.issym() or info.islnk():
+        target = info.linkname
+        if not target or target.startswith("/"):
+            raise ValueError(f"Unsafe link in environment directory: {info.name!r} -> {target!r}")
+        base = posixpath.dirname(name) if info.issym() else ""
+        resolved = posixpath.normpath(posixpath.join(base, target))
+        if resolved != "environment" and not resolved.startswith("environment/"):
+            raise ValueError(f"Link escapes environment directory: {info.name!r} -> {target!r}")
+    info.uid = info.gid = 0
+    info.uname = info.gname = ""
+    return info
 
 
 def _remote_file_path(path: str) -> str:
@@ -146,11 +169,12 @@ class RsiboxEnvironment(BaseEnvironment):
         )
         self._sandbox_id: str | None = None
         self._docker_active = False
+        self._main_container_id: str | None = None
         self._compose_project = ""
-        self._compose_dir = "/var/lib/harbor-bb/compose"
-        self._environment_guest_dir = "/var/lib/harbor-bb/environment"
+        self._compose_dir = f"{_DOCKER_ROOT}/compose"
+        self._environment_guest_dir = f"{_DOCKER_ROOT}/environment"
         self._docker_image = ""
-        self._mounts_file = f"{self._compose_dir}/mounts.json"
+        self._overlay_count = 0
         super().__init__(
             environment_dir,
             environment_name,
@@ -326,48 +350,49 @@ class RsiboxEnvironment(BaseEnvironment):
 
     async def _prepare_sandbox(self, force_build: bool, *, initial_state: str | None = None) -> None:
         sandbox_id = self._require_sandbox_id()
-        await asyncio.to_thread(
-            self._client.wait_until_running,
-            sandbox_id,
-            timeout_s=self.task_env_config.build_timeout_sec,
-            initial_state=initial_state,
-        )
+        if initial_state != "running":
+            # Operator clients may predate the initial_state hint.
+            hint = {"initial_state": initial_state} if isinstance(self._client, RsiboxClient) else {}
+            await asyncio.to_thread(
+                self._client.wait_until_running,
+                sandbox_id,
+                timeout_s=self.task_env_config.build_timeout_sec,
+                **hint,
+            )
 
         docker = bool(
             self.task_env_config.docker_image
             or (self.environment_dir / "Dockerfile").is_file()
             or self._compose_files()
         )
+        setup = ["set -e"]
         if docker:
-            await self._setup_command("bb-guest-agent package-set docker")
+            setup.append("bb-guest-agent package-set docker")
         elif self._effective_gpus > 0:
-            await self._setup_command("bb-guest-agent package-set accelerator")
+            setup.append("bb-guest-agent package-set accelerator")
         if self._system_packages:
-            await self._setup_command(
-                "pacman -S --needed --noconfirm -- " + shlex.join(self._system_packages)
-            )
+            setup.append("pacman -S --needed --noconfirm -- " + shlex.join(self._system_packages))
         workdir = self.task_env_config.workdir or _DEFAULT_WORKDIR
-        await self._setup_command(f"mkdir -p {shlex.quote(workdir)}")
-        await self.ensure_dirs(self._mount_targets(writable_only=True))
-        if self.environment_dir.is_dir() and any(self.environment_dir.iterdir()):
-            await self.upload_dir(
-                self.environment_dir, self._environment_guest_dir if docker else workdir
-            )
+        setup.append(shlex.join(["mkdir", "-p", "--", workdir]))
+        if mounts := self._mount_targets(writable_only=True):
+            setup.append(f"({self._ensure_dirs_command(mounts, chmod=True)})")
         if docker:
-            await self._start_docker_environment(force_build=force_build)
+            await self._start_docker_environment(setup, force_build=force_build)
+        else:
+            result = await self._exec_guest("\n".join(setup))
+            if result.return_code:
+                raise RuntimeError(f"RSIBox setup failed: {result.stderr or result.stdout}")
+            if self.environment_dir.is_dir() and any(self.environment_dir.iterdir()):
+                await self.upload_dir(self.environment_dir, workdir)
         if self.network_policy.network_mode != NetworkMode.PUBLIC:
             await self._apply_network_policy(self.network_policy)
-
-    async def _setup_command(self, command: str) -> None:
-        result = await self._exec_guest(command, cwd="/", user="root")
-        if result.return_code:
-            raise RuntimeError(f"RSIBox setup failed: {result.stderr or result.stdout}")
 
     @override
     async def stop(self, delete: bool) -> None:
         if self._sandbox_id is None:
             return
         sandbox_id = self._sandbox_id
+        self._main_container_id = None
         if not delete:
             self.logger.debug("RSIBox cannot detach sandboxes; stopping despite delete=False.")
         try:
@@ -381,6 +406,7 @@ class RsiboxEnvironment(BaseEnvironment):
             await asyncio.to_thread(self._client.stop_sandbox, sandbox_id)
             self._sandbox_id = None
             self._docker_active = False
+            self._main_container_id = None
 
     @override
     async def exec(
@@ -391,115 +417,62 @@ class RsiboxEnvironment(BaseEnvironment):
         timeout_sec: int | None = None,
         user: str | int | None = None,
     ) -> ExecResult:
-        if self._docker_active:
-            parts = ["exec", "-T"]
-            if bool(cwd):
-                parts.extend(["-w", cwd])
-            for key, value in (self._merge_env(env) or {}).items():
-                parts.extend(["-e", f"{key}={value}"])
-            resolved_user = self._resolve_user(user)
-            if resolved_user is not None:
-                parts.extend(["-u", str(resolved_user)])
-            parts.extend([MAIN_SERVICE_NAME, "bash", "-lc", command])
-            return await self._compose(parts, timeout_sec)
-        return await self._exec_guest(command, cwd, env, timeout_sec, user)
+        return await self.service_exec(command, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user)
 
     async def _exec_guest(
         self,
         command: str,
-        cwd: str | None = None,
+        cwd: str = "/",
         env: dict[str, str] | None = None,
         timeout_sec: float | None = None,
-        user: str | int | None = None,
+        user: str | int | None = "root",
     ) -> ExecResult:
         sandbox_id = self._require_sandbox_id()
         timeout = math.ceil(
             timeout_sec if timeout_sec is not None else self.task_env_config.build_timeout_sec
         )
+        callback = self._output_callback()
+        deadline = time.monotonic() + timeout + 30
         created = await asyncio.to_thread(
             self._client.exec_sandbox,
             sandbox_id,
             ["/bin/bash", "-c", command],
-            cwd=cwd or self.task_env_config.workdir or _DEFAULT_WORKDIR,
-            env=self._merge_env(env),
-            user=self._resolve_user(user),
+            cwd=cwd,
+            env=env,
+            user=user,
             timeout_s=timeout,
+            wait_s=25.0 if callback is None else 0.0,
         )
-        exec_id = created["exec_id"]
-        callback = self._output_callback()
-        output: dict[OutputStream, list[str]] = {stream: [] for stream in _OUTPUT_STREAMS}
-        cursors = dict.fromkeys(_OUTPUT_STREAMS, 0)
-        deadline = time.monotonic() + timeout + 30
-        if callback is None:
-            while True:
-                remaining = deadline - time.monotonic()
+        output = _ExecOutput(sandbox_id, created)
+        while output.result is None:
+            began = time.monotonic()
+            inline = output.inline
+            if inline is not None:
+                page, wait_s = inline, 0.0
+            else:
+                remaining = deadline - began
                 if remaining <= 0:
-                    raise ExecWaitTimeout(f"RSIBox exec {exec_id} did not finish in {timeout}s")
-                began, wait_s = time.monotonic(), min(25.0, remaining)
+                    raise ExecWaitTimeout(f"RSIBox exec {output.exec_id} did not finish in {timeout}s")
+                wait_s = min(25.0, remaining)
                 try:
                     async with asyncio.timeout(remaining):
-                        execution = await asyncio.to_thread(self._client.get_exec, exec_id, wait_s=wait_s)
+                        page = await asyncio.to_thread(output.fetch, self._client, wait_s)
                 except TimeoutError:
                     await asyncio.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
                     continue
-                if execution["exec_id"] != exec_id:
-                    raise RuntimeError("RSIBox returned status for a different execution")
-                if ExecState(execution["state"]).terminal:
-                    break
-                if time.monotonic() - began < wait_s / 2:
-                    await asyncio.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
-
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ExecWaitTimeout(f"RSIBox exec {exec_id} did not finish in {timeout}s")
-            began = time.monotonic()
-            wait_s = 0.0 if callback is None else min(25.0, remaining)
-            try:
-                async with asyncio.timeout(remaining):
-                    page = await asyncio.to_thread(
-                        self._client.get_exec_output,
-                        exec_id,
-                        stdout_since=cursors["stdout"],
-                        stderr_since=cursors["stderr"],
-                        wait_s=wait_s,
-                    )
-            except TimeoutError:
+            chunks = output.consume(page)
+            if callback is not None:
+                for stream, chunk in chunks:
+                    await callback(chunk, stream)
+            if not chunks and inline is None and not output.result and time.monotonic() - began < wait_s / 2:
                 await asyncio.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
-                continue
 
-            execution = page["exec"]
-            if execution["exec_id"] != exec_id:
-                raise RuntimeError("RSIBox returned output for a different execution")
-            if page["output_complete"] and not ExecState(execution["state"]).terminal:
-                raise RuntimeError("RSIBox marked a pending execution's output complete")
-
-            for stream in _OUTPUT_STREAMS:
-                logs = page[stream]
-                since = cursors[stream]
-                next_since = logs["next_since"]
-                segments = logs["segments"]
-                if next_since < since or (segments and next_since == since):
-                    raise RuntimeError("RSIBox log cursor did not advance")
-                for segment in segments:
-                    output[stream].append(segment["data"])
-                    if callback is not None:
-                        await callback(segment["data"], stream)
-                cursors[stream] = next_since
-
-            if page["output_complete"]:
-                exit_code = execution["exit_code"]
-                return ExecResult(
-                    stdout="".join(output["stdout"]),
-                    stderr="".join(output["stderr"]),
-                    return_code=exit_code if exit_code is not None else -1,
-                )
-            if (
-                not page["stdout"]["segments"]
-                and not page["stderr"]["segments"]
-                and (wait_s == 0.0 or time.monotonic() - began < wait_s / 2)
-            ):
-                await asyncio.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+        result = output.result
+        return ExecResult(
+            stdout=result.stdout,
+            stderr=result.stderr,
+            return_code=result.exit_code if result.exit_code is not None else -1,
+        )
 
     def _compose_files(self) -> list[Path]:
         files = [
@@ -507,7 +480,36 @@ class RsiboxEnvironment(BaseEnvironment):
         ]
         return [path for path in files if path.is_file()] + self.extra_docker_compose_paths
 
-    async def _start_docker_environment(self, *, force_build: bool = False) -> None:
+    def _docker_archive(self, overlays: list[Path], startup_env: dict[str, str]) -> bytes:
+        mounts = [
+            self_bind_mount(mount) if mount.get("type") == "bind" else mount
+            for mount in self._mounts
+        ]
+        # Compose resolves bare keys from process env; keep values out of the archive.
+        main: dict[str, Any] = {"environment": list(startup_env), "volumes": mounts}
+        if self.task_env_config.workdir:
+            main["working_dir"] = self.task_env_config.workdir
+        files = {"base.yaml": COMPOSE_PREBUILT_PATH.read_bytes()}
+        files.update({f"overlay-{i}.yaml": path.read_bytes() for i, path in enumerate(overlays)})
+        if self._effective_gpus > 0:
+            device = {"driver": "nvidia", "count": self._effective_gpus, "capabilities": ["gpu"]}
+            deploy = {"resources": {"reservations": {"devices": [device]}}}
+            files["nvidia.json"] = json.dumps({"services": {MAIN_SERVICE_NAME: {**main, "deploy": deploy}}}).encode()
+            main["devices"] = ["breadboard.dev/gpu=all"]
+        files[ENV_COMPOSE_NAME] = json.dumps({"services": {MAIN_SERVICE_NAME: main}}).encode()
+
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w:gz", compresslevel=3) as tar:
+            if self.environment_dir.is_dir():
+                tar.add(self.environment_dir.resolve(), arcname="environment", filter=_safe_env_tar_filter)
+            for name, data in files.items():
+                member = tarfile.TarInfo(f"compose/{name}")
+                member.size, member.mode = len(data), 0o600
+                tar.addfile(member, io.BytesIO(data))
+        return archive.getvalue()
+
+    async def _start_docker_environment(self, setup: list[str], *, force_build: bool) -> None:
+        self._main_container_id = None
         use_prebuilt = should_use_prebuilt_docker_image(
             self.environment_dir,
             docker_image=self.task_env_config.docker_image,
@@ -517,105 +519,77 @@ class RsiboxEnvironment(BaseEnvironment):
             "bb-"
             + "".join(c.lower() if c.isalnum() else "-" for c in self.session_id).strip("-")[:48]
         )
+        overlays = self._compose_files()
+        self._overlay_count = len(overlays)
+        remote = f"{_guest_temp_path('start')}.tar.gz"
+        startup_env = self._startup_env()
+        archive = await asyncio.to_thread(self._docker_archive, overlays, startup_env)
+        await asyncio.to_thread(
+            self._client.put_file,
+            self._require_sandbox_id(),
+            _remote_file_path(remote),
+            archive,
+            0o600,
+            timeout_s=self.task_env_config.build_timeout_sec,
+        )
+        setup.extend([
+            shlex.join(["rm", "-rf", "--", self._compose_dir, self._environment_guest_dir]),
+            shlex.join(["mkdir", "-p", "--", self._compose_dir, self._environment_guest_dir]),
+            shlex.join(["tar", "--no-same-owner", "-xzf", remote, "-C", _DOCKER_ROOT]),
+        ])
+        if self._effective_gpus > 0:
+            select_gpu = shlex.join(["mv", f"{self._compose_dir}/nvidia.json", f"{self._compose_dir}/{ENV_COMPOSE_NAME}"])
+            setup.append(f"if test -c /dev/nvidiactl; then {select_gpu}; fi")
+
         self._docker_image = self.task_env_config.docker_image or ""
         if not use_prebuilt:
             self._docker_image = f"rsibox-harbor:{self._compose_project}"
             command = ["docker", "build", "--progress=plain", "--pull"]
             if force_build:
                 command.append("--no-cache")
-            command.extend(
-                [
-                    "--tag",
-                    self._docker_image,
-                    "--file",
-                    f"{self._environment_guest_dir}/Dockerfile",
-                    self._environment_guest_dir,
-                ]
-            )
-            result = await self._exec_guest(shlex.join(command), cwd="/", user="root")
-            if result.return_code:
-                raise RuntimeError(f"Docker image build failed: {result.stderr or result.stdout}")
-        await self._setup_command(
-            shlex.join(["mkdir", "-p", self._compose_dir, self._environment_guest_dir])
-        )
-        await self.upload_file(COMPOSE_PREBUILT_PATH, f"{self._compose_dir}/base.yaml")
-        for index, path in enumerate(self._compose_files()):
-            await self.upload_file(path, f"{self._compose_dir}/overlay-{index}.yaml")
-        mounts = [
-            self_bind_mount(mount) if mount.get("type") == "bind" else mount
-            for mount in self._mounts
-        ]
-        await asyncio.to_thread(
-            self._client.put_file,
-            self._require_sandbox_id(),
-            _remote_file_path(self._mounts_file),
-            json.dumps({"services": {MAIN_SERVICE_NAME: {"volumes": mounts}}}).encode(),
-            0o600,
-            timeout_s=self.task_env_config.build_timeout_sec,
-        )
-        env_path = f"{self._compose_dir}/{ENV_COMPOSE_NAME}"
-        main_service: dict[str, Any] = {"environment": self._startup_env()}
-        if self._effective_gpus > 0:
-            gpu = await self._exec_guest("test -c /dev/nvidiactl", cwd="/", user="root")
-            if gpu.return_code == 0:
-                main_service["deploy"] = {
-                    "resources": {
-                        "reservations": {
-                            "devices": [
-                                {
-                                    "driver": "nvidia",
-                                    "count": self._effective_gpus,
-                                    "capabilities": ["gpu"],
-                                }
-                            ]
-                        }
-                    }
-                }
-            elif gpu.return_code == 1:
-                main_service["devices"] = ["breadboard.dev/gpu=all"]
+            command.extend([
+                "--tag", self._docker_image,
+                "--file", f"{self._environment_guest_dir}/Dockerfile",
+                self._environment_guest_dir,
+            ])
+            setup.append(shlex.join(command))
+        pull = "always" if use_prebuilt and force_build else "missing"
+        setup.append(self._compose_command(["up", "--detach", "--wait", "--pull", pull, "--no-build"]))
+        if self._enable_environment_dir_upload and should_upload_environment_dir(
+            self.environment_dir, docker_image=self.task_env_config.docker_image
+        ):
+            cp = self._compose_command(["cp", f"{self._environment_guest_dir}/."])
+            if workdir := self.task_env_config.workdir:
+                setup.append(f"{cp} {shlex.quote(f'{MAIN_SERVICE_NAME}:{workdir}')}")
             else:
-                raise RuntimeError(
-                    f"Failed to detect guest GPU devices: {gpu.stderr or gpu.stdout}"
-                )
-        if self.task_env_config.workdir:
-            main_service["working_dir"] = self.task_env_config.workdir
-        env_compose = json.dumps(
-            {"services": {MAIN_SERVICE_NAME: main_service}},
-            indent=2,
-        ).encode()
-        await asyncio.to_thread(
-            self._client.put_file,
-            self._require_sandbox_id(),
-            _remote_file_path(env_path),
-            env_compose,
-            0o600,
-            timeout_s=self.task_env_config.build_timeout_sec,
-        )
-        self._docker_active = True
-        result = await self._compose(
-            [
-                "up",
-                "--detach",
-                "--wait",
-                "--pull",
-                "always" if use_prebuilt and force_build else "missing",
-                "--no-build",
-            ],
-            self.task_env_config.build_timeout_sec,
+                pwd = self._compose_command(["exec", "-T", MAIN_SERVICE_NAME, "bash", "-lc", "pwd"])
+                setup.append(f"workdir=$({pwd})")
+                setup.append(f'{cp} "{MAIN_SERVICE_NAME}:${{workdir:-/}}"')
+
+        cleanup = shlex.join(["rm", "-f", "--", remote])
+        identify = self._compose_command(["ps", "-q", MAIN_SERVICE_NAME])
+        script = [
+            f"trap {shlex.quote(cleanup)} EXIT",
+            "{",
+            *setup,
+            "} >&2",
+            f'if cid=$({identify}); then printf "%s\\n" "$cid"; fi',
+        ]
+        result = await self._exec_guest(
+            "\n".join(script), env={**startup_env, "PREBUILT_IMAGE_NAME": self._docker_image}
         )
         if result.return_code:
-            self._docker_active = False
-            raise RuntimeError(
-                f"Docker Compose failed to start Harbor environment: {result.stderr or result.stdout}"
-            )
-        await self._upload_environment_dir_after_start()
+            detail = (result.stderr or result.stdout or "").strip()
+            msg = f"Docker setup failed (exit {result.return_code})"
+            raise RuntimeError(f"{msg}: {detail}" if detail else msg)
+        # Keep using docker compose when a custom DOCKER_* endpoint is configured.
+        cid = (result.stdout or "").strip()
+        if re.fullmatch(r"[a-f0-9]{64}", cid) and not any(k.startswith("DOCKER_") for k in startup_env):
+            self._main_container_id = cid
+        self._docker_active = True
 
     def _compose_command(self, args: list[str]) -> str:
-        files = [f"{self._compose_dir}/base.yaml"]
-        files.extend(
-            f"{self._compose_dir}/overlay-{i}.yaml" for i, _ in enumerate(self._compose_files())
-        )
-        files.extend([self._mounts_file, f"{self._compose_dir}/{ENV_COMPOSE_NAME}"])
+        files = ["base.yaml", *(f"overlay-{i}.yaml" for i in range(self._overlay_count)), ENV_COMPOSE_NAME]
         command_parts = [
             "docker",
             "compose",
@@ -625,7 +599,7 @@ class RsiboxEnvironment(BaseEnvironment):
             self._environment_guest_dir,
         ]
         for compose_file in files:
-            command_parts.extend(["-f", compose_file])
+            command_parts.extend(["-f", f"{self._compose_dir}/{compose_file}"])
         command_parts.extend(args)
         return shlex.join(command_parts)
 
@@ -637,7 +611,7 @@ class RsiboxEnvironment(BaseEnvironment):
         if cleanup_file is not None:
             cleanup = shlex.join(["rm", "-f", "--", cleanup_file])
             command = f"trap {shlex.quote(cleanup)} EXIT; {command}"
-        return await self._exec_guest(command, cwd="/", env=self._compose_env(), timeout_sec=timeout_sec)
+        return await self._exec_guest(command, env=self._compose_env(), timeout_sec=timeout_sec)
 
     def _require_compose_service(self, service: str | None) -> None:
         if not self._docker_active:
@@ -658,21 +632,50 @@ class RsiboxEnvironment(BaseEnvironment):
         user: str | int | None = None,
     ) -> ExecResult:
         if self.is_main_service(service):
-            return await self.exec(command, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user)
-        self._require_compose_service(service)
-        parts = ["exec", "-T"]
-        if bool(cwd):
-            parts.extend(["-w", cwd])
-        for key, value in (env or {}).items():
-            parts.extend(["-e", f"{key}={value}"])
-        if user is not None:
-            parts.extend(["-u", str(user)])
-        parts.extend([service or "", "sh", "-c", command])
-        return await self._compose(parts, timeout_sec)
+            user = self._resolve_user(user)
+            env = self._merge_env(env)
+            if not self._docker_active:
+                workdir = cwd or self.task_env_config.workdir or _DEFAULT_WORKDIR
+                return await self._exec_guest(command, workdir, env, timeout_sec, user)
+            service = MAIN_SERVICE_NAME
+            shell = ["bash", "-lc"]
+        else:
+            self._require_compose_service(service)
+            shell = ["sh", "-c"]
+
+        for attempt in range(2):
+            cid = self._main_container_id if service == MAIN_SERVICE_NAME else None
+            parts = ["docker", "exec", "-i"] if cid else ["exec", "-T"]
+            if cwd:
+                parts.extend(["-w", cwd])
+            if user is not None:
+                parts.extend(["-u", str(user)])
+            guest_env = {} if cid else self._compose_env()
+            args = [shlex.join(parts) if cid else self._compose_command(parts)]
+            # Keep exec env values out of the shell command and isolate CLI vars like DOCKER_HOST.
+            for index, (key, value) in enumerate((env or {}).items()):
+                if not key or "=" in key or "\0" in key:
+                    raise ValueError("Invalid container environment variable name")
+                alias = f"RSIBOX_EXEC_{index}"
+                while alias in guest_env:
+                    alias = f"_{alias}"
+                guest_env[alias] = value
+                args.append(f'-e {shlex.quote(key)}="${{{alias}}}"')
+            args.append(shlex.join([cid or service or "", *shell, command]))
+            result = await self._exec_guest(" ".join(args), env=guest_env, timeout_sec=timeout_sec)
+            err = result.stderr or ""
+            if cid and result.return_code and "Error response from daemon:" in err and (cid in err or cid[:12] in err):
+                self._main_container_id = None
+                if attempt == 0 and "No such container" in err:
+                    continue
+            return result
+        raise AssertionError("unreachable")  # pragma: no cover
 
     @override
     async def stop_service(self, service: str) -> None:
         self._require_compose_service(service)
+        if self.is_main_service(service):
+            self._main_container_id = None
         result = await self._compose(["stop", service], 60)
         if result.return_code:
             raise RuntimeError(
@@ -802,7 +805,7 @@ class RsiboxEnvironment(BaseEnvironment):
 
     async def _remove_transfer_file(self, path: str) -> None:
         try:
-            result = await self._exec_guest(f"rm -f {shlex.quote(path)}", cwd="/")
+            result = await self._exec_guest(shlex.join(["rm", "-f", "--", path]), cwd="/")
         except Exception as error:
             self.logger.warning(f"Failed to remove transfer file {path!r}: {error}")
             return
@@ -829,7 +832,7 @@ class RsiboxEnvironment(BaseEnvironment):
             compose_cp = self._compose_command(["cp", f"{staging}/.", f"{MAIN_SERVICE_NAME}:{target_dir}"])
             command = (
                 f"trap {shlex.quote(cleanup)} EXIT; mkdir -p {shlex.quote(staging)} "
-                f"&& tar -xzf {shlex.quote(remote_tar)} -C {shlex.quote(staging)} && {compose_cp}"
+                f"&& tar --no-same-owner -xzf {shlex.quote(remote_tar)} -C {shlex.quote(staging)} && {compose_cp}"
             )
             try:
                 result = await self._exec_guest(command, cwd="/", env=self._compose_env(), timeout_sec=120)

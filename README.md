@@ -2,7 +2,7 @@
 
 Official OpenAPI contract and client SDKs for the public RSIBox API (`https://rsibox.ai`):
 
-- **OpenAPI specification**: [`openapi/rsibox.openapi.yaml`](openapi/rsibox.openapi.yaml) (26 public operations across `/compute/*`, `/v1/*`, and `/v1/nodes*`)
+- **OpenAPI specification**: [`openapi/rsibox.openapi.yaml`](openapi/rsibox.openapi.yaml) (public operations across `/compute/*`, `/v1/*`, and `/v1/nodes*`)
 - **Go SDK**: [`go/`](go/) (`github.com/BakeLab/inf_rsibox_sdk/go`, Go 1.24+, stdlib only)
 - **Go CLI**: [`cli/`](cli/) (`github.com/BakeLab/inf_rsibox_sdk/cli`, builds the `rsibox` / `rsi` binary on top of `go/`)
 - **Python SDK & PyPI package**: [`python/`](python/) (`rsibox`, Python 3.11+, bundles the native `rsibox`/`rsi` CLI and HTTP/2-enabled Python SDK powered by `httpx[http2]`, optional `harbor` extra)

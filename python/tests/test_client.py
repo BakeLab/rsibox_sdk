@@ -11,6 +11,7 @@ import time
 import types
 import urllib.error
 import urllib.parse
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -73,7 +74,7 @@ def _multipart_mixed_bytes(boundary: str, payload: bytes, receipt: dict[str, Any
 
 
 class MockGateway:
-    """Thread-safe local HTTP server mocking all 25 RSIBox public endpoints."""
+    """Thread-safe local HTTP server mocking RSIBox public endpoints."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -190,6 +191,9 @@ class MockGateway:
                     self._send_json(200, _sample_sandbox("sb_boot", state="queued"))
                     return
                 if method == "GET" and path == "/compute/v1/sandboxes/sb_boot/wait":
+                    if "until_state" in query:
+                        self._send_json(200, _sample_sandbox("sb_boot", state="running"))
+                        return
                     gw.wait_polls += 1
                     state = "starting" if gw.wait_polls == 1 else "running"
                     self._send_json(200, _sample_sandbox("sb_boot", state=state))
@@ -516,7 +520,7 @@ def gateway() -> Any:
         gw.close()
 
 
-def test_all_25_operations(gateway: MockGateway) -> None:
+def test_public_operations(gateway: MockGateway) -> None:
     with RsiboxClient(
         base_url=gateway.base_url,
         api_key="rsi_test_token_1234567890",
@@ -590,6 +594,63 @@ def test_session_and_project_file_discovery(
     assert req["headers"]["x-breadboard-project"] == "team-alpha"
 
 
+def _transport_client(handle: Callable[[httpx.Request], httpx.Response]) -> RsiboxClient:
+    client = RsiboxClient(base_url="https://gateway.invalid", api_key="rsi_test_token_1234567890", project="team")
+    client._http_state[0] = httpx.Client(transport=httpx.MockTransport(handle))
+    return client
+
+
+@pytest.mark.parametrize("key", [None, "verify-1"])
+def test_quiesce_retries_with_one_key(key: str | None) -> None:
+    keys: list[str] = []
+    execution = {"sandbox_id": "sb/1", "exec_id": "exec_1", "run_id": "run_1", "state": "done", "exit_code": 0, "oom_killed": None}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST" and request.url.raw_path == b"/compute/v1/sandboxes/sb%2F1/quiesce"
+        assert request.content == b"" and request.headers["x-breadboard-project"] == "team"
+        keys.append(request.headers["idempotency-key"])
+        if len(keys) == 1:
+            raise httpx.RemoteProtocolError("lost reply")
+        return httpx.Response(503, headers={"Retry-After": "0"}) if len(keys) == 2 else httpx.Response(200, json=execution)
+
+    with _transport_client(handle) as client:
+        with pytest.raises(ValueError, match="Idempotency-Key"):
+            client.quiesce_sandbox("sb/1", idempotency_key="")
+        assert not keys and client.quiesce_sandbox("sb/1", idempotency_key=key) == execution
+        assert len(keys) == 3 and keys[0] and len(set(keys)) == 1 and (key is None or keys[0] == key)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"sandbox_id": "other"}, {"exec_id": ""}, {"state": "pending"}, {"state": "failed"}, {"exit_code": 1}, {"exit_code": None}, {"exit_code": False}],
+)
+def test_quiesce_rejects_unconfirmed_result(changes: dict[str, Any]) -> None:
+    body = {"sandbox_id": "sb_1", "exec_id": "exec_1", "run_id": "run_1", "state": "done", "exit_code": 0, "oom_killed": False, **changes}
+    with _transport_client(lambda _: httpx.Response(200, json=body)) as client:
+        with pytest.raises(RuntimeError, match="quiesce") as err:
+            client.quiesce_sandbox("sb_1", idempotency_key="verify-1")
+        assert err.value.idempotency_key == "verify-1"  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("legacy_status", [400, 422])
+def test_wait_until_running_legacy_fallback(legacy_status: int) -> None:
+    seen: list[tuple[str, dict[str, str]]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        seen.append((request.url.path, params))
+        if "until_state" in params:
+            return httpx.Response(legacy_status, json={"error": {"code": "invalid_request"}})
+        if request.url.path.endswith("/sb_boot"):
+            return httpx.Response(200, json=_sample_sandbox("sb_boot", state="queued"))
+        return httpx.Response(200, json=_sample_sandbox("sb_boot", state="starting" if params["while_state"] == "queued" else "running"))
+
+    with _transport_client(handle) as client:
+        assert client.wait_until_running("sb_boot", timeout_s=10)["state"] == "running"
+    assert [p for p, _ in seen] == ["/compute/v1/sandboxes/sb_boot/wait", "/compute/v1/sandboxes/sb_boot", "/compute/v1/sandboxes/sb_boot/wait", "/compute/v1/sandboxes/sb_boot/wait"]
+    assert [q.get("while_state") for _, q in seen[2:]] == ["queued", "starting"]
+
+
 def test_retry_only_when_retry_after_present(gateway: MockGateway) -> None:
     client = RsiboxClient(base_url=gateway.base_url, api_key="rsi_test_token_1234567890")
     gateway.retry_once_remaining = 1
@@ -633,6 +694,7 @@ def test_helpers_wait_run_and_package_set(gateway: MockGateway) -> None:
 
     chunks: list[str] = []
     res = client.run("sb_1", ["echo", "hello"], on_stdout=chunks.append)
+    assert not next(r for r in gateway.requests if r["path"].endswith("/exec"))["query"]
     assert res.exit_code == 0
     assert res.stdout == "hello world\n"
     assert res.stderr == "warn\n"
@@ -899,6 +961,80 @@ def test_direct_file_transfer_and_fallbacks(gateway: MockGateway) -> None:
         node.close()
 
 
+def test_direct_transfer_single_use_tickets() -> None:
+    tickets, transfers = iter(["put", "get-1", "get-2"]), []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "gateway.invalid":
+            token = next(tickets)
+            return httpx.Response(200, json={"available": True, "url": f"https://{token}.invalid/f", "token": token})
+        transfers.append((request.method, request.headers["authorization"]))
+        assert "x-breadboard-project" not in request.headers
+        if request.url.host != "get-2.invalid":
+            raise httpx.RemoteProtocolError("lost response")
+        return httpx.Response(200, headers={"content-type": "multipart/mixed; boundary=b"}, content=_multipart_mixed_bytes("b", b"ok"))
+
+    with _transport_client(handle) as client:
+        with pytest.raises(urllib.error.URLError, match="lost response"):
+            client.put_file("sb_1", "tmp/f", b"x" * 65536)
+        assert client.get_file("sb_1", "tmp/f") == b"ok"
+    assert transfers == [("PUT", "Bearer put"), ("GET", "Bearer get-1"), ("GET", "Bearer get-2")]
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_run_inline_output_and_cursor_resume(complete: bool) -> None:
+    reqs: list[httpx.Request] = []
+    ids = {"exec_id": "exec_1", "run_id": "run_1"}
+    done_exec = {**ids, "sandbox_id": "sb_1", "state": "done", "exit_code": 0, "oom_killed": False}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        reqs.append(request)
+        if request.method == "POST":
+            assert request.url.params["wait_s"] == "25.0" and request.headers["idempotency-key"] == "once"
+            return httpx.Response(200, json={
+                **ids,
+                "exec": done_exec if complete else {**done_exec, "state": "pending", "exit_code": None},
+                "stdout": {"segments": [{"data": "first"}], "next_since": 1},
+                "stderr": {"segments": [{"data": "warn"}], "next_since": 3},
+                "output_complete": complete,
+            })
+        assert request.url.path == "/compute/v1/execs/exec_1/output"
+        assert request.url.params["stdout_since"] == "1" and request.url.params["stderr_since"] == "3"
+        return httpx.Response(200, json={"exec": done_exec, "stdout": {"segments": [{"data": " last"}], "next_since": 2}, "stderr": {"segments": [], "next_since": 3}, "output_complete": True})
+
+    with _transport_client(handle) as client:
+        res = client.run("sb_1", ["cmd"], idempotency_key="once")
+    assert res.stdout == ("first" if complete else "first last") and res.stderr == "warn"
+    assert [r.method for r in reqs] == (["POST"] if complete else ["POST", "GET"])
+
+
+@pytest.mark.parametrize(
+    ("resp_body", "match"),
+    [
+        ({"exec_id": "exec_1", "run_id": "run_1", "exec": {"exec_id": "exec_1", "run_id": "run_1", "sandbox_id": "other"}, "stdout": {"segments": [], "next_since": 0}, "stderr": {"segments": [], "next_since": 0}, "output_complete": True}, "different execution"),
+        ({"exec_id": "exec_1", "run_id": "run_1", "exec": {"exec_id": "other", "run_id": "run_1", "sandbox_id": "sb_1"}, "stdout": {"segments": [], "next_since": 0}, "stderr": {"segments": [], "next_since": 0}, "output_complete": True}, "different execution"),
+        ({"exec_id": "exec_1", "run_id": "run_1", "exec": {"exec_id": "exec_1", "run_id": "other", "sandbox_id": "sb_1"}, "stdout": {"segments": [], "next_since": 0}, "stderr": {"segments": [], "next_since": 0}, "output_complete": True}, "different execution"),
+        ({"exec_id": "exec_1", "run_id": "run_1", "output_complete": True}, "partial inline"),
+    ],
+)
+def test_run_rejects_invalid_inline_output(resp_body: dict[str, Any], match: str) -> None:
+    with _transport_client(lambda _: httpx.Response(200, json=resp_body)) as client, pytest.raises(RuntimeError, match=match):
+        client.run("sb_1", ["cmd"])
+
+
+def test_run_never_resubmits_after_wait_rejection() -> None:
+    reqs: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        reqs.append(request)
+        return httpx.Response(400, json={"error": {"code": "invalid_request", "detail": "unknown wait_s"}})
+
+    with _transport_client(handle) as client:
+        with pytest.raises(RsiboxAPIError) as err:
+            client.run("sb_1", ["cmd"])
+        assert len(reqs) == 1 and err.value.idempotency_key == reqs[0].headers["idempotency-key"]
+
+
 @pytest.mark.parametrize(
     ("state", "exit_code"),
     [("done", 0), ("failed", -124), ("cancelled", None)],
@@ -945,7 +1081,8 @@ def test_httpx_config_keepalive_region_and_close(
     gateway.wait_polls, before = 0, len(gateway.requests)
     assert client.wait_until_running("sb_boot", timeout_s=10, initial_state="requested")["state"] == "running"
     reqs = gateway.requests[before:]
-    assert all(r["path"] != "/compute/v1/sandboxes/sb_boot" for r in reqs) and reqs[0]["query"]["while_state"] == ["requested"]
+    assert len(reqs) == 1 and reqs[0]["path"] == "/compute/v1/sandboxes/sb_boot/wait"
+    assert reqs[0]["query"]["until_state"] == ["running"] and "while_state" not in reqs[0]["query"]
     assert client.put_file("sb_1", "tmp/small.txt", b"hello keep-alive")["size"] == 16
     assert client.get_file("sb_1", "tmp/small.txt") == gateway.download_payload and gateway.connections_opened == 1
     http_client = client._http_state[0]
@@ -975,6 +1112,7 @@ def test_transport_retry_and_fork_safety(gateway: MockGateway, monkeypatch: pyte
         assert client.get_sandbox("sb_1")["id"] == "sb_1" and calls["n"] == 2
         calls["n"], payload = 0, b"seekable-upload-retry"
         assert client.put_file("sb_1", "tmp/s.txt", payload)["sha256"] == hashlib.sha256(payload).hexdigest() and calls["n"] == 2
+        assert gateway.requests[-1]["method"] == "POST" and gateway.requests[-1]["path"].endswith("/files")
         calls["n"] = 0
         nonseek = types.SimpleNamespace(seekable=lambda: False, read=io.BytesIO(b"nonseek").read)
         with pytest.raises(urllib.error.URLError, match="server disconnected"):

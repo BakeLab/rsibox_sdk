@@ -59,6 +59,11 @@ const (
 	SandboxVm SandboxRuntime = "sandbox-vm"
 )
 
+// Defines values for WaitSandboxParamsUntilState.
+const (
+	Running WaitSandboxParamsUntilState = "running"
+)
+
 // AcceleratorClass defines model for AcceleratorClass.
 type AcceleratorClass string
 
@@ -211,10 +216,14 @@ type EnrolledNodeListResponse struct {
 	Items []EnrolledNode `json:"items"`
 }
 
-// ExecCreatedResponse defines model for ExecCreatedResponse.
+// ExecCreatedResponse When present, consume the inline output page before resuming the output endpoint with both next_since cursors.
 type ExecCreatedResponse struct {
-	ExecId string `json:"exec_id"`
-	RunId  string `json:"run_id"`
+	Exec           *ExecResponse `json:"exec,omitempty"`
+	ExecId         string        `json:"exec_id"`
+	OutputComplete *bool         `json:"output_complete,omitempty"`
+	RunId          string        `json:"run_id"`
+	Stderr         *LogPage      `json:"stderr,omitempty"`
+	Stdout         *LogPage      `json:"stdout,omitempty"`
 }
 
 // ExecOutputResponse defines model for ExecOutputResponse.
@@ -700,6 +709,9 @@ type GetSandboxEventsParams struct {
 
 // ExecSandboxParams defines parameters for ExecSandbox.
 type ExecSandboxParams struct {
+	// WaitS A positive value waits up to this many seconds and requests the first output page, even on timeout. Retries with the original idempotency key may change this interval.
+	WaitS *float32 `form:"wait_s,omitempty" json:"wait_s,omitempty"`
+
 	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".
 	XBreadboardProject *ProjectHeader `json:"X-Breadboard-Project,omitempty"`
 
@@ -765,6 +777,15 @@ type CreateSandboxPortConnectionParams struct {
 	XBreadboardProject *ProjectHeader `json:"X-Breadboard-Project,omitempty"`
 }
 
+// QuiesceSandboxParams defines parameters for QuiesceSandbox.
+type QuiesceSandboxParams struct {
+	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".
+	XBreadboardProject *ProjectHeader `json:"X-Breadboard-Project,omitempty"`
+
+	// IdempotencyKey Durable project-scoped idempotency key (^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$).
+	IdempotencyKey *IdempotencyKey `json:"Idempotency-Key,omitempty"`
+}
+
 // StopSandboxParams defines parameters for StopSandbox.
 type StopSandboxParams struct {
 	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".
@@ -773,12 +794,16 @@ type StopSandboxParams struct {
 
 // WaitSandboxParams defines parameters for WaitSandbox.
 type WaitSandboxParams struct {
-	WhileState string   `form:"while_state" json:"while_state"`
-	WaitS      *float32 `form:"wait_s,omitempty" json:"wait_s,omitempty"`
+	WhileState string                       `form:"while_state,omitempty" json:"while_state,omitempty"`
+	UntilState *WaitSandboxParamsUntilState `form:"until_state,omitempty" json:"until_state,omitempty"`
+	WaitS      *float32                     `form:"wait_s,omitempty" json:"wait_s,omitempty"`
 
 	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".
 	XBreadboardProject *ProjectHeader `json:"X-Breadboard-Project,omitempty"`
 }
+
+// WaitSandboxParamsUntilState defines parameters for WaitSandbox.
+type WaitSandboxParamsUntilState string
 
 // ListHardwareParams defines parameters for ListHardware.
 type ListHardwareParams struct {
