@@ -47,6 +47,7 @@ func (c *Client) WaitUntilRunning(ctx context.Context, sandboxID string) (gen.Sa
 	legacy := false
 	for {
 		if box.State == "running" {
+			c.direct.forget(sandboxID)
 			return box, nil
 		}
 		if isTerminalSandboxState(box.State) {
@@ -370,35 +371,104 @@ func hostsSatisfied(allowed, required []string) bool {
 const (
 	directUploadMinBytes = 64 << 10
 	maxDirectUnavailable = 256
+	directUnavailableTTL = 60 * time.Second
 )
+
+func newDirectTransferCache() *directTransferCache {
+	return &directTransferCache{
+		unavailable: make(map[string]time.Time),
+		now:         time.Now,
+		ttl:         directUnavailableTTL,
+	}
+}
+
+func isCacheableDirectUnavailableReason(reason string) bool {
+	switch reason {
+	case "node_no_direct_file", "invalid_tunnel_domain":
+		return true
+	default:
+		return false
+	}
+}
+
+func (d *directTransferCache) nowLocked() time.Time {
+	if d.now != nil {
+		return d.now()
+	}
+	return time.Now()
+}
+
+func (d *directTransferCache) ttlLocked() time.Duration {
+	if d.ttl > 0 {
+		return d.ttl
+	}
+	return directUnavailableTTL
+}
+
+func (d *directTransferCache) removeOrderLocked(sandboxID string) {
+	if i := slices.Index(d.order, sandboxID); i >= 0 {
+		copy(d.order[i:], d.order[i+1:])
+		d.order[len(d.order)-1] = ""
+		d.order = d.order[:len(d.order)-1]
+	}
+}
+
+func (d *directTransferCache) pruneExpiredLocked(now time.Time) {
+	if len(d.order) == 0 {
+		return
+	}
+	kept := d.order[:0]
+	for _, sid := range d.order {
+		if exp, ok := d.unavailable[sid]; ok && now.Before(exp) {
+			kept = append(kept, sid)
+		} else {
+			delete(d.unavailable, sid)
+		}
+	}
+	clear(d.order[len(kept):])
+	d.order = kept
+}
 
 func (d *directTransferCache) disabled(sandboxID string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return slices.Contains(d.unavailable, sandboxID)
+	exp, ok := d.unavailable[sandboxID]
+	if !ok {
+		return false
+	}
+	if !d.nowLocked().Before(exp) {
+		delete(d.unavailable, sandboxID)
+		d.removeOrderLocked(sandboxID)
+		return false
+	}
+	return true
 }
 
 func (d *directTransferCache) disable(sandboxID string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if slices.Contains(d.unavailable, sandboxID) {
-		return
+	if d.unavailable == nil {
+		d.unavailable = make(map[string]time.Time)
 	}
-	if len(d.unavailable) == maxDirectUnavailable {
-		copy(d.unavailable, d.unavailable[1:])
-		d.unavailable[maxDirectUnavailable-1] = sandboxID
-		return
+	now := d.nowLocked()
+	d.pruneExpiredLocked(now)
+	if _, exists := d.unavailable[sandboxID]; exists {
+		d.removeOrderLocked(sandboxID)
+	} else if len(d.order) >= maxDirectUnavailable {
+		oldest := d.order[0]
+		delete(d.unavailable, oldest)
+		d.removeOrderLocked(oldest)
 	}
-	d.unavailable = append(d.unavailable, sandboxID)
+	d.unavailable[sandboxID] = now.Add(d.ttlLocked())
+	d.order = append(d.order, sandboxID)
 }
 
 func (d *directTransferCache) forget(sandboxID string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if i := slices.Index(d.unavailable, sandboxID); i >= 0 {
-		copy(d.unavailable[i:], d.unavailable[i+1:])
-		d.unavailable[len(d.unavailable)-1] = ""
-		d.unavailable = d.unavailable[:len(d.unavailable)-1]
+	if _, ok := d.unavailable[sandboxID]; ok {
+		delete(d.unavailable, sandboxID)
+		d.removeOrderLocked(sandboxID)
 	}
 }
 

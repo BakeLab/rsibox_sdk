@@ -1099,7 +1099,7 @@ def test_transport_retry_and_fork_safety(gateway: MockGateway, monkeypatch: pyte
     http_client = client._state.http_client
     assert http_client is not None
     real_req, real_stream, calls = http_client.request, http_client.stream, {"n": 0}
-    client._state.direct_unavailable["sb_1"] = None
+    client._disable_direct_transfer("sb_1")
 
     def _flaky(fn: Any, *args: Any, **kwargs: Any) -> Any:
         calls["n"] += 1
@@ -1413,6 +1413,83 @@ def test_direct_transfer_transient_unavailability_not_cached() -> None:
                     assert client.wait_sandbox(sid, while_state="starting", wait_s=5)["state"] == "running"
 
                 assert client.put_file(sid, "tmp/c3.bin", payload)["size"] == len(payload)
+                assert ticket_probes.get(sid, 0) == 2
+                assert cp_uploads.get(sid, 0) == 2
+                assert len(node.requests) == before_node + 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        node.close()
+
+
+def test_direct_transfer_capability_cache_ttl_expires_with_injectable_clock() -> None:
+    api_key = "rsi_test_python_secret_ttl"
+    put_token = "py_direct_put_ticket_ttl"
+    get_token = "py_direct_get_ticket_ttl"
+    node = MockDirectNode(put_token, get_token, api_key)
+
+    lock = threading.Lock()
+    ticket_replies: dict[str, list[dict[str, Any]]] = {}
+    ticket_probes: dict[str, int] = {}
+    cp_uploads: dict[str, int] = {}
+
+    def handle(method: str, raw_path: str, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], Any]:
+        parsed = urllib.parse.urlsplit(raw_path)
+        parts = parsed.path.strip("/").split("/")
+        if len(parts) >= 4 and parts[:3] == ["compute", "v1", "sandboxes"]:
+            sid = parts[3]
+            tail = "/" + "/".join(parts[4:])
+            if method == "POST" and tail == "/files/direct-transfer":
+                with lock:
+                    ticket_probes[sid] = ticket_probes.get(sid, 0) + 1
+                    queue = ticket_replies.get(sid, [])
+                    if queue:
+                        return 200, {}, queue.pop(0)
+                return 200, {}, {
+                    "available": True,
+                    "url": node.url,
+                    "method": "PUT",
+                    "token": put_token,
+                    "max_bytes": 1073741824,
+                }
+            if method == "POST" and tail == "/files":
+                with lock:
+                    cp_uploads[sid] = cp_uploads.get(sid, 0) + 1
+                ct = headers.get("content-type", "")
+                boundary = ct.split("boundary=", 1)[1].strip().strip('"').encode("ascii")
+                sep = b"\r\n\r\n"
+                start = body.index(sep) + len(sep)
+                end = body.rindex(b"\r\n--" + boundary)
+                file_bytes = body[start:end]
+                return 200, {}, {"size": len(file_bytes), "sha256": hashlib.sha256(file_bytes).hexdigest()}
+        return 404, {}, {"error": {"code": "not_found", "detail": "not found"}}
+
+    server, thread, base_url = _make_scripted_http_server(handle)
+    payload = b"x" * (64 * 1024)
+    now = [100.0]
+    try:
+        with RsiboxClient(base_url=base_url, api_key=api_key, project="team-ttl") as client:
+            client._clock = lambda: now[0]
+            for sid, reason in (
+                ("sb_ttl_no_direct", "node_no_direct_file"),
+                ("sb_ttl_bad_domain", "invalid_tunnel_domain"),
+            ):
+                with lock:
+                    ticket_replies[sid] = [{"available": False, "reason": reason}]
+                before_node = len(node.requests)
+                # Cached at t=now[0].
+                assert client.put_file(sid, "tmp/1.bin", payload)["size"] == len(payload)
+                assert ticket_probes.get(sid, 0) == 1
+                assert cp_uploads.get(sid, 0) == 1
+                # Still cached at t+59s (no new direct-transfer probe).
+                now[0] += 59.0
+                assert client.put_file(sid, "tmp/2.bin", payload)["size"] == len(payload)
+                assert ticket_probes.get(sid, 0) == 1
+                assert cp_uploads.get(sid, 0) == 2
+                # Expired at t+60s -> re-probes and uploads directly to node.
+                now[0] += 1.0
+                assert client.put_file(sid, "tmp/3.bin", payload)["size"] == len(payload)
                 assert ticket_probes.get(sid, 0) == 2
                 assert cp_uploads.get(sid, 0) == 2
                 assert len(node.requests) == before_node + 1

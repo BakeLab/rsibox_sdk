@@ -46,6 +46,7 @@ export interface RsiboxClientOptions extends AuthOptions {
   timeoutMs?: number;
   maxRetries?: number;
   fetch?: typeof globalThis.fetch;
+  now?: () => number;
 }
 
 export interface RunCommandResult {
@@ -69,6 +70,11 @@ const TERMINAL_EXEC_STATES = new Set<components["schemas"]["ExecState"]>(["done"
 const MAX_RETRY_WAIT_MS = 25_000;
 const DIRECT_UPLOAD_MIN_BYTES = 64 * 1024;
 const MAX_DIRECT_UNAVAILABLE = 256;
+const DIRECT_UNAVAILABLE_TTL_MS = 60_000;
+const CACHEABLE_DIRECT_UNAVAILABLE_REASONS = new Set([
+  "node_no_direct_file",
+  "invalid_tunnel_domain",
+]);
 const ARCH_X86_HOSTS = ["geo.mirror.pkgbuild.com", "archive.archlinux.org"];
 const ARCH_ARM_HOSTS = ["mirror.archlinuxarm.org", "*.mirror.archlinuxarm.org"];
 
@@ -422,7 +428,8 @@ export class RsiboxClient {
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
-  private readonly directUnavailable = new Set<string>();
+  private readonly now: () => number;
+  private readonly directUnavailable = new Map<string, number>();
   private configPromise: Promise<ResolvedConfig> | null = null;
 
   constructor(options: RsiboxClientOptions = {}) {
@@ -430,6 +437,7 @@ export class RsiboxClient {
     this.fetchImpl = options.fetch ?? globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.maxRetries = options.maxRetries ?? 5;
+    this.now = options.now ?? Date.now;
   }
 
   private getConfig(): Promise<ResolvedConfig> {
@@ -527,17 +535,19 @@ export class RsiboxClient {
     return this.requestJson("GET", "/compute/healthz", { compute: true, signal });
   }
 
-  createSandbox(
+  async createSandbox(
     req: CreateSandboxRequest,
     opts?: { idempotencyKey?: string; signal?: AbortSignal },
   ): Promise<SandboxResponse> {
     const idempotencyKey = validateIdempotencyKey(opts?.idempotencyKey);
-    return this.requestJson("POST", "/compute/v1/sandboxes", {
+    const box = await this.requestJson<SandboxResponse>("POST", "/compute/v1/sandboxes", {
       compute: true,
       body: req,
       idempotencyKey,
       signal: opts?.signal,
     });
+    if (box?.id) this.forgetDirectUnavailable(box.id);
+    return box;
   }
 
   getSandboxByCreateKey(key: string, signal?: AbortSignal): Promise<SandboxResponse> {
@@ -571,7 +581,7 @@ export class RsiboxClient {
     });
   }
 
-  waitSandbox(
+  async waitSandbox(
     sandboxId: string,
     state: string | { untilState: "running" },
     waitS = 25,
@@ -580,14 +590,20 @@ export class RsiboxClient {
     if (typeof state === "string" ? !state : state?.untilState !== "running") {
       throw new Error("specify a non-empty while_state or { untilState: 'running' }");
     }
-    return this.requestJson("GET", `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/wait`, {
-      compute: true,
-      query: typeof state === "string"
-        ? { while_state: state, wait_s: waitS }
-        : { until_state: state.untilState, wait_s: waitS },
-      timeoutMs: Math.max(this.timeoutMs, (waitS + 15) * 1000),
-      signal,
-    });
+    const box = await this.requestJson<SandboxResponse>(
+      "GET",
+      `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/wait`,
+      {
+        compute: true,
+        query: typeof state === "string"
+          ? { while_state: state, wait_s: waitS }
+          : { until_state: state.untilState, wait_s: waitS },
+        timeoutMs: Math.max(this.timeoutMs, (waitS + 15) * 1000),
+        signal,
+      },
+    );
+    this.forgetDirectUnavailable(sandboxId);
+    return box;
   }
 
   getSandboxGPUStatus(sandboxId: string, signal?: AbortSignal): Promise<SandboxGPUStatus> {
@@ -627,7 +643,7 @@ export class RsiboxClient {
   }
 
   stopSandbox(sandboxId: string, signal?: AbortSignal): Promise<SandboxStopResponse> {
-    this.directUnavailable.delete(sandboxId);
+    this.forgetDirectUnavailable(sandboxId);
     return this.requestJson("POST", `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/stop`, {
       compute: true,
       body: {},
@@ -727,13 +743,40 @@ export class RsiboxClient {
     );
   }
 
+  private isDirectUnavailable(sandboxId: string): boolean {
+    const expiresAt = this.directUnavailable.get(sandboxId);
+    if (expiresAt === undefined) return false;
+    if (this.now() >= expiresAt) {
+      this.directUnavailable.delete(sandboxId);
+      return false;
+    }
+    return true;
+  }
+
+  private disableDirectTransfer(sandboxId: string): void {
+    const now = this.now();
+    for (const [sid, exp] of this.directUnavailable) {
+      if (now >= exp) this.directUnavailable.delete(sid);
+    }
+    this.directUnavailable.delete(sandboxId);
+    if (this.directUnavailable.size >= MAX_DIRECT_UNAVAILABLE) {
+      const oldest = this.directUnavailable.keys().next().value;
+      if (oldest !== undefined) this.directUnavailable.delete(oldest);
+    }
+    this.directUnavailable.set(sandboxId, now + DIRECT_UNAVAILABLE_TTL_MS);
+  }
+
+  private forgetDirectUnavailable(sandboxId: string): void {
+    this.directUnavailable.delete(sandboxId);
+  }
+
   private async tryDirectFileTransfer(
     sandboxId: string,
     req: DirectFileTransferRequest,
     baseUrl: string,
     signal?: AbortSignal,
   ): Promise<{ url: string; token: string } | null> {
-    if (this.directUnavailable.has(sandboxId)) return null;
+    if (this.isDirectUnavailable(sandboxId)) return null;
     let ticket: DirectFileTransferResponse;
     try {
       ticket = await this.createSandboxDirectFileTransfer(sandboxId, req, signal);
@@ -748,16 +791,18 @@ export class RsiboxClient {
     }
 
     if (ticket.available === false) {
-      this.directUnavailable.add(sandboxId);
-      if (this.directUnavailable.size > MAX_DIRECT_UNAVAILABLE) {
-        const oldest = this.directUnavailable.values().next().value;
-        if (oldest !== undefined) this.directUnavailable.delete(oldest);
+      if (
+        typeof ticket.reason === "string" &&
+        CACHEABLE_DIRECT_UNAVAILABLE_REASONS.has(ticket.reason)
+      ) {
+        this.disableDirectTransfer(sandboxId);
       }
       return null;
     }
     if (ticket.available !== true || !ticket.url || !ticket.token) {
       return null;
     }
+    this.forgetDirectUnavailable(sandboxId);
     if (!isValidToken(ticket.token)) {
       return null;
     }
@@ -994,7 +1039,10 @@ export class RsiboxClient {
     let sandbox = opts?.initialState === "running" ? await this.getSandbox(sandboxId, opts.signal) : undefined;
     let legacy = false;
     while (true) {
-      if (sandbox?.state === "running") return sandbox;
+      if (sandbox?.state === "running") {
+        this.forgetDirectUnavailable(sandboxId);
+        return sandbox;
+      }
       const state = sandbox?.state ?? opts?.initialState;
       if (state && TERMINAL_SANDBOX_STATES.has(state)) {
         const detail = [sandbox?.state_reason_code, sandbox?.state_reason].filter(Boolean).join(" ");

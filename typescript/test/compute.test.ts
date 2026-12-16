@@ -168,19 +168,22 @@ it("evicts direct-transfer unavailability cache when stopSandbox is called", asy
   const payload = Buffer.alloc(64 * 1024, 0xcd);
   const sha = crypto.createHash("sha256").update(payload).digest("hex");
   const { client, requests } = await gateway(t,
-    { body: { available: false } },
+    { body: { available: false, reason: "node_no_direct_file" } },
+    { body: { size: payload.length, sha256: sha } },
     { body: { size: payload.length, sha256: sha } },
     { body: { sandbox_id: "sb_1", state: "terminating" } },
-    { body: { available: false } },
+    { body: { available: false, reason: "node_no_direct_file" } },
     { body: { size: payload.length, sha256: sha } },
   );
   await client.uploadFile("sb_1", "tmp/a.bin", payload);
+  await client.uploadFile("sb_1", "tmp/a2.bin", payload);
   await client.stopSandbox("sb_1");
-  await client.uploadFile("sb_1", "tmp/a.bin", payload);
+  await client.uploadFile("sb_1", "tmp/b.bin", payload);
   assert.deepEqual(
     requests.map((r) => `${r.method} ${r.url}`),
     [
       `POST ${box}/files/direct-transfer`,
+      `POST ${box}/files`,
       `POST ${box}/files`,
       `POST ${box}/stop`,
       `POST ${box}/files/direct-transfer`,
@@ -346,6 +349,116 @@ it("does not permanently cache transient direct-transfer unavailability and inva
     }
 
     assert.equal((await client.uploadFile(sid, "tmp/c3.bin", payload)).size, payload.length);
+    assert.equal(ticketProbes.get(sid) ?? 0, 2);
+    assert.equal(cpUploads.get(sid) ?? 0, 2);
+    assert.equal(nodeUploads, beforeNode + 1);
+  }
+});
+
+it("expires capability direct-transfer negative cache after bounded TTL using injectable clock", async (t) => {
+  const putToken = "ts_direct_put_ticket_ttl";
+  let nodeUploads = 0;
+
+  const nodeServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method !== "PUT" || req.url !== "/v1/direct-file" || req.headers.authorization !== `Bearer ${putToken}`) {
+        res.writeHead(401);
+        res.end();
+        return;
+      }
+      const raw = Buffer.concat(chunks);
+      nodeUploads++;
+      const sha256 = crypto.createHash("sha256").update(raw).digest("hex");
+      const out = Buffer.from(JSON.stringify({ size: raw.length, sha256 }), "utf8");
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": String(out.length) });
+      res.end(out);
+    });
+  });
+  const nodeUrl = `${await listen(nodeServer)}/v1/direct-file`;
+  t.after(() => closeServer(nodeServer));
+
+  const ticketReplies = new Map<string, unknown[]>();
+  const ticketProbes = new Map<string, number>();
+  const cpUploads = new Map<string, number>();
+
+  const gwServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks);
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      const sendJson = (status: number, body: unknown) => {
+        const buf = Buffer.from(JSON.stringify(body), "utf8");
+        res.writeHead(status, { "Content-Type": "application/json", "Content-Length": String(buf.length) });
+        res.end(buf);
+      };
+      const m = /^\/compute\/v1\/sandboxes\/([^/]+)(\/.*)$/.exec(u.pathname);
+      if (!m?.[1] || !m[2]) return sendJson(404, { error: { code: "not_found", detail: "not found" } });
+      const sid = decodeURIComponent(m[1]);
+      const tail = m[2];
+      if (req.method === "POST" && tail === "/files/direct-transfer") {
+        ticketProbes.set(sid, (ticketProbes.get(sid) ?? 0) + 1);
+        const queue = ticketReplies.get(sid);
+        if (queue && queue.length > 0) {
+          return sendJson(200, queue.shift());
+        }
+        return sendJson(200, {
+          available: true,
+          url: nodeUrl,
+          method: "PUT",
+          token: putToken,
+          max_bytes: 1073741824,
+        });
+      }
+      if (req.method === "POST" && tail === "/files") {
+        cpUploads.set(sid, (cpUploads.get(sid) ?? 0) + 1);
+        const ct = String(req.headers["content-type"] ?? "");
+        const boundary = ct.split("boundary=")[1]?.trim().replace(/^"|"$/g, "") ?? "";
+        const sep = Buffer.from("\r\n\r\n");
+        const start = rawBody.indexOf(sep) + sep.length;
+        const end = rawBody.lastIndexOf(Buffer.from(`\r\n--${boundary}`));
+        const fileBytes = rawBody.subarray(start, end);
+        const sha256 = crypto.createHash("sha256").update(fileBytes).digest("hex");
+        return sendJson(200, { size: fileBytes.length, sha256 });
+      }
+      return sendJson(404, { error: { code: "not_found", detail: "not found" } });
+    });
+  });
+  const baseUrl = await listen(gwServer);
+  t.after(() => closeServer(gwServer));
+
+  let fakeNow = 1_000_000;
+  const client = new RsiboxClient({
+    baseUrl,
+    apiKey: "rsi_test_token_typescript_123",
+    project: "team-ttl",
+    now: () => fakeNow,
+  });
+  const payload = Buffer.alloc(64 * 1024, 0xaa);
+
+  for (const [sid, reason] of [
+    ["sb_ttl_no_direct", "node_no_direct_file"],
+    ["sb_ttl_bad_domain", "invalid_tunnel_domain"],
+  ] as const) {
+    ticketReplies.set(sid, [{ available: false, reason }]);
+    const beforeNode = nodeUploads;
+
+    // Cached at t=fakeNow.
+    assert.equal((await client.uploadFile(sid, "tmp/1.bin", payload)).size, payload.length);
+    assert.equal(ticketProbes.get(sid) ?? 0, 1);
+    assert.equal(cpUploads.get(sid) ?? 0, 1);
+
+    // Still cached at t+59s.
+    fakeNow += 59_000;
+    assert.equal((await client.uploadFile(sid, "tmp/2.bin", payload)).size, payload.length);
+    assert.equal(ticketProbes.get(sid) ?? 0, 1);
+    assert.equal(cpUploads.get(sid) ?? 0, 2);
+
+    // Expired at t+60s -> re-probes and uploads directly to node.
+    fakeNow += 1_000;
+    assert.equal((await client.uploadFile(sid, "tmp/3.bin", payload)).size, payload.length);
     assert.equal(ticketProbes.get(sid) ?? 0, 2);
     assert.equal(cpUploads.get(sid) ?? 0, 2);
     assert.equal(nodeUploads, beforeNode + 1);

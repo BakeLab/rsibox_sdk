@@ -59,6 +59,11 @@ _CHUNK_SIZE = 65536
 _T = TypeVar("_T")
 _DIRECT_UPLOAD_MIN_BYTES = 64 * 1024
 _MAX_DIRECT_UNAVAILABLE_CACHE = 256
+_DIRECT_UNAVAILABLE_TTL_S = 60.0
+_CACHEABLE_DIRECT_UNAVAILABLE_REASONS = frozenset({
+    "node_no_direct_file",
+    "invalid_tunnel_domain",
+})
 _HTTPX_LIMITS = httpx.Limits(max_keepalive_connections=16, max_connections=64)
 _TRANSIENT_TRANSPORT_ERRORS = (
     httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.ConnectError, httpx.PoolTimeout, OSError,
@@ -73,7 +78,7 @@ class _ClientState:
     pid: int = field(default_factory=os.getpid)
     closed: bool = False
     port_connections: WeakSet[SandboxPortConnection] = field(default_factory=WeakSet)
-    direct_unavailable: dict[str, None] = field(default_factory=dict)
+    direct_unavailable: dict[str, float] = field(default_factory=dict)
 
 
 def _close_client_state(lock: threading.Lock, state: _ClientState) -> None:
@@ -428,6 +433,7 @@ class RsiboxClient:
         self._parsed = urllib.parse.urlsplit(self.base_url)
         self._lock = threading.Lock()
         self._state = _ClientState()
+        self._clock: Callable[[], float] = time.monotonic
         self._finalizer = finalize(self, _close_client_state, self._lock, self._state)
 
     def close(self) -> None:
@@ -605,13 +611,16 @@ class RsiboxClient:
             body["region"] = region
         if spec is not None:
             body["spec"] = dict(spec)
-        return self._request_json(
+        box: SandboxResponse = self._request_json(
             "POST",
             "/compute/v1/sandboxes",
             body=body,
             compute=True,
             idempotency_key=key,
         )
+        if isinstance(box, dict) and isinstance(box.get("id"), str) and box["id"]:
+            self._forget_direct_unavailable(box["id"])
+        return box
 
     def get_sandbox_by_create_key(self, key: str) -> SandboxResponse:
         return self._request_json(
@@ -656,13 +665,15 @@ class RsiboxClient:
         if (while_state is None) == (until_state is None) or until_state not in (None, "running"):
             raise ValueError("specify either while_state or until_state='running'")
         sid = urllib.parse.quote(sandbox_id, safe="")
-        return self._request_json(
+        box: SandboxResponse = self._request_json(
             "GET",
             f"/compute/v1/sandboxes/{sid}/wait",
             query={"while_state": while_state, "until_state": until_state, "wait_s": wait_s},
             compute=True,
             timeout_s=max(self.timeout_s, wait_s + 15.0),
         )
+        self._forget_direct_unavailable(sandbox_id)
+        return box
 
     def get_sandbox_gpu_status(self, sandbox_id: str) -> SandboxGPUStatus:
         sid = urllib.parse.quote(sandbox_id, safe="")
@@ -707,8 +718,7 @@ class RsiboxClient:
 
     def stop_sandbox(self, sandbox_id: str) -> SandboxStopResponse:
         sid = urllib.parse.quote(sandbox_id, safe="")
-        with self._lock:
-            self._state.direct_unavailable.pop(sandbox_id, None)
+        self._forget_direct_unavailable(sandbox_id)
         return self._request_json(
             "POST",
             f"/compute/v1/sandboxes/{sid}/stop",
@@ -741,6 +751,7 @@ class RsiboxClient:
                 execution.get("state") != ExecState.done
                 or type(execution.get("exit_code")) is not int
                 or execution["exit_code"] != 0
+                or execution["oom_killed"] is True
             ):
                 raise RuntimeError("Sandbox quiesce did not complete successfully")
         except (OSError, ValueError, RuntimeError) as error:
@@ -876,6 +887,34 @@ class RsiboxClient:
             compute=True,
         )
 
+    def _is_direct_unavailable(self, sandbox_id: str) -> bool:
+        now = self._clock()
+        with self._lock:
+            expires_at = self._state.direct_unavailable.get(sandbox_id)
+            if expires_at is None:
+                return False
+            if now >= expires_at:
+                self._state.direct_unavailable.pop(sandbox_id, None)
+                return False
+            return True
+
+    def _disable_direct_transfer(self, sandbox_id: str) -> None:
+        now = self._clock()
+        expires_at = now + _DIRECT_UNAVAILABLE_TTL_S
+        with self._lock:
+            cache = self._state.direct_unavailable
+            expired = [sid for sid, exp in cache.items() if now >= exp]
+            for sid in expired:
+                cache.pop(sid, None)
+            cache.pop(sandbox_id, None)
+            if len(cache) >= _MAX_DIRECT_UNAVAILABLE_CACHE:
+                cache.pop(next(iter(cache)))
+            cache[sandbox_id] = expires_at
+
+    def _forget_direct_unavailable(self, sandbox_id: str) -> None:
+        with self._lock:
+            self._state.direct_unavailable.pop(sandbox_id, None)
+
     def _try_direct_file_transfer(
         self,
         sandbox_id: str,
@@ -884,9 +923,8 @@ class RsiboxClient:
         *,
         mode: int | None = None,
     ) -> tuple[urllib.parse.SplitResult, str] | None:
-        with self._lock:
-            if sandbox_id in self._state.direct_unavailable:
-                return None
+        if self._is_direct_unavailable(sandbox_id):
+            return None
 
         try:
             ticket = self.create_sandbox_direct_file_transfer(
@@ -897,13 +935,17 @@ class RsiboxClient:
                 return None
             raise
 
-        if not ticket.get("available"):
-            with self._lock:
-                cache = self._state.direct_unavailable
-                if sandbox_id not in cache and len(cache) >= _MAX_DIRECT_UNAVAILABLE_CACHE:
-                    cache.pop(next(iter(cache)))
-                cache[sandbox_id] = None
+        if not isinstance(ticket, dict):
             return None
+        available = ticket.get("available")
+        if available is False:
+            reason = ticket.get("reason")
+            if isinstance(reason, str) and reason in _CACHEABLE_DIRECT_UNAVAILABLE_REASONS:
+                self._disable_direct_transfer(sandbox_id)
+            return None
+        if available is not True:
+            return None
+        self._forget_direct_unavailable(sandbox_id)
         raw_url = ticket.get("url")
         token = ticket.get("token")
         method = ticket.get("method")
@@ -1179,6 +1221,7 @@ class RsiboxClient:
         legacy = False
         while True:
             if sandbox is not None and state == "running":
+                self._forget_direct_unavailable(sandbox_id)
                 return sandbox
             if state in _TERMINAL_SANDBOX_STATES:
                 reason = " ".join(filter(None, (sandbox.get("state_reason_code"), sandbox.get("state_reason")))) if sandbox is not None else ""

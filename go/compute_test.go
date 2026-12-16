@@ -232,7 +232,7 @@ func TestConcurrentDirectTransferCache(t *testing.T) {
 		}
 		if strings.HasSuffix(r.URL.Path, "/direct-transfer") {
 			tickets.Add(1)
-			_, _ = io.WriteString(w, `{"available":false}`)
+			_, _ = io.WriteString(w, `{"available":false,"reason":"node_no_direct_file"}`)
 			return
 		}
 		part, _, err := r.FormFile("file")
