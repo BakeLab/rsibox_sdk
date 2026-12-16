@@ -548,14 +548,15 @@ func TestDirectFileTransferAndFallbacks(t *testing.T) {
 	const getTicket = "direct_get_ticket_token_02"
 
 	var (
-		nodeMu          sync.Mutex
-		nodeReqs        []recordedReq
-		nodeStored      = map[string][]byte{}
-		nodeCorruptGet  bool
-		gwMu            sync.Mutex
-		gwLegacyCalls   int
-		gwDirectMode    = "available" // "available" | "unavailable" | "404" | "409"
-		lastTicketReq   gen.DirectFileTransferRequest
+		nodeMu         sync.Mutex
+		nodeReqs       []recordedReq
+		nodeStored     = map[string][]byte{}
+		nodeCorruptGet bool
+		gwMu           sync.Mutex
+		gwLegacyCalls  int
+		gwTickets      int
+		gwDirectMode   = "available" // "available" | "unavailable" | "404" | "409"
+		lastTicketReq  gen.DirectFileTransferRequest
 	)
 
 	nodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -636,12 +637,13 @@ func TestDirectFileTransferAndFallbacks(t *testing.T) {
 		}
 
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes/sb_dir/files/direct-transfer":
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/files/direct-transfer"):
 			var req gen.DirectFileTransferRequest
 			_ = json.Unmarshal(body, &req)
 			gwMu.Lock()
 			mode := gwDirectMode
 			lastTicketReq = req
+			gwTickets++
 			gwMu.Unlock()
 
 			switch mode {
@@ -651,6 +653,8 @@ func TestDirectFileTransferAndFallbacks(t *testing.T) {
 				writeJSON(http.StatusConflict, map[string]any{"error": map[string]any{"code": "sandbox_not_live", "detail": "not running"}})
 			case "unavailable":
 				writeJSON(http.StatusOK, map[string]any{"available": false, "reason": "node_no_direct_file"})
+			case "unknown":
+				writeJSON(http.StatusOK, map[string]any{"available": nil})
 			default:
 				tok := putTicket
 				method := "PUT"
@@ -667,7 +671,7 @@ func TestDirectFileTransferAndFallbacks(t *testing.T) {
 				})
 			}
 
-		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes/sb_dir/files":
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/files"):
 			gwMu.Lock()
 			gwLegacyCalls++
 			gwMu.Unlock()
@@ -682,7 +686,7 @@ func TestDirectFileTransferAndFallbacks(t *testing.T) {
 			sum := sha256.Sum256(data)
 			writeJSON(200, map[string]any{"size": len(data), "sha256": hex.EncodeToString(sum[:])})
 
-		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/sandboxes/sb_dir/files":
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/files"):
 			gwMu.Lock()
 			gwLegacyCalls++
 			gwMu.Unlock()
@@ -720,7 +724,7 @@ func TestDirectFileTransferAndFallbacks(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Direct PUT with explicit size & sha256 + Direct GET against separate node server.
-	payload := bytes.Repeat([]byte("direct-to-node binary stream!\n"), 32)
+	payload := bytes.Repeat([]byte("d"), 64<<10)
 	sum := sha256.Sum256(payload)
 	sumHex := hex.EncodeToString(sum[:])
 	putRes, err := c.UploadFile(ctx, "sb_dir", "tmp/direct.bin", bytes.NewReader(payload),
@@ -744,7 +748,7 @@ func TestDirectFileTransferAndFallbacks(t *testing.T) {
 	if len(nodeReqs) != 1 || nodeReqs[0].method != http.MethodPut ||
 		nodeReqs[0].headers.Get("Authorization") != "Bearer "+putTicket ||
 		nodeReqs[0].headers.Get("Content-Type") != "application/octet-stream" ||
-		nodeReqs[0].headers.Get("X-BB-File-Size") != "960" ||
+		nodeReqs[0].headers.Get("X-BB-File-Size") != "65536" ||
 		nodeReqs[0].headers.Get("X-BB-File-SHA256") != sumHex ||
 		!bytes.Equal(nodeReqs[0].body, payload) {
 		t.Fatalf("unexpected direct PUT request to node: %+v", nodeReqs[0])
@@ -781,11 +785,33 @@ func TestDirectFileTransferAndFallbacks(t *testing.T) {
 	nodeCorruptGet = false
 	nodeMu.Unlock()
 
-	// 5. Fallback when available == false.
+	// Small, known-size uploads skip the ticket but do not disable direct transfers.
+	for _, size := range []int{0, (64 << 10) - 1} {
+		if _, err := c.UploadFile(ctx, "sb_dir", "tmp/small", bytes.NewReader(payload[:size])); err != nil {
+			t.Fatal(err)
+		}
+	}
 	gwMu.Lock()
+	if gwTickets != 4 || gwLegacyCalls != 2 {
+		t.Errorf("after small uploads: tickets=%d gateway=%d", gwTickets, gwLegacyCalls)
+	}
+	gwLegacyCalls = 0
+	gwDirectMode = "unknown"
+	gwMu.Unlock()
+	for range 2 {
+		if _, err := c.DownloadFile(ctx, "sb_unknown", "tmp/direct.bin", io.Discard); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gwMu.Lock()
+	if gwTickets != 6 || gwLegacyCalls != 2 {
+		t.Errorf("missing availability must not suppress the next ticket: tickets=%d gateway=%d", gwTickets, gwLegacyCalls)
+	}
+	gwLegacyCalls = 0
 	gwDirectMode = "unavailable"
 	gwMu.Unlock()
-	fbPayload := []byte("fallback when unavailable")
+	// 5. One negative ticket covers uploads and downloads for this sandbox.
+	fbPayload := payload
 	if res, err := c.UploadFile(ctx, "sb_dir", "tmp/fb.bin", bytes.NewReader(fbPayload)); err != nil || res.Size != int64(len(fbPayload)) {
 		t.Fatalf("unavailable fallback UploadFile: %+v, %v", res, err)
 	}
@@ -794,18 +820,18 @@ func TestDirectFileTransferAndFallbacks(t *testing.T) {
 		t.Fatalf("unavailable fallback DownloadFile: %q, %v", fbOut.String(), err)
 	}
 	gwMu.Lock()
-	if gwLegacyCalls != 2 {
-		t.Fatalf("expected 2 legacy calls after available=false fallback, got %d", gwLegacyCalls)
+	if gwLegacyCalls != 2 || gwTickets != 7 {
+		t.Errorf("after available=false: tickets=%d gateway=%d", gwTickets, gwLegacyCalls)
 	}
 	gwDirectMode = "404"
 	gwMu.Unlock()
 
 	// 6. Fallback when /files/direct-transfer returns 404.
-	if res, err := c.UploadFile(ctx, "sb_dir", "tmp/fb404.bin", bytes.NewReader(fbPayload)); err != nil || res.Size != int64(len(fbPayload)) {
+	if res, err := c.UploadFile(ctx, "sb_other", "tmp/fb404.bin", bytes.NewReader(fbPayload)); err != nil || res.Size != int64(len(fbPayload)) {
 		t.Fatalf("404 fallback UploadFile: %+v, %v", res, err)
 	}
 	fbOut.Reset()
-	if _, err := c.DownloadFile(ctx, "sb_dir", "tmp/fb404.bin", &fbOut); err != nil || fbOut.String() != "legacy fallback payload" {
+	if _, err := c.DownloadFile(ctx, "sb_other", "tmp/fb404.bin", &fbOut); err != nil || fbOut.String() != "legacy fallback payload" {
 		t.Fatalf("404 fallback DownloadFile: %q, %v", fbOut.String(), err)
 	}
 	gwMu.Lock()
@@ -816,7 +842,7 @@ func TestDirectFileTransferAndFallbacks(t *testing.T) {
 	gwMu.Unlock()
 
 	// 7. Non-fallback error (409) must be returned immediately without calling legacy /files.
-	_, err = c.DownloadFile(ctx, "sb_dir", "tmp/err.bin", io.Discard)
+	_, err = c.DownloadFile(ctx, "sb_other", "tmp/err.bin", io.Discard)
 	var apiErr *rsibox.APIError
 	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict {
 		t.Fatalf("expected 409 APIError, got %v", err)

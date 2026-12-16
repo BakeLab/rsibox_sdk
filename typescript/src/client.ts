@@ -6,7 +6,7 @@ import {
   type ResolvedConfig,
   resolveConfig,
 } from "./auth.js";
-import { ExecWaitTimeout, parseAPIError, RsiboxAPIError } from "./errors.js";
+import { ExecWaitTimeout, parseAPIError, QuiesceError, RsiboxAPIError } from "./errors.js";
 import type { components } from "./schema.js";
 
 export type ComputeHealthResponse = components["schemas"]["ComputeHealthResponse"];
@@ -67,6 +67,8 @@ export interface DownloadFileResult {
 const TERMINAL_SANDBOX_STATES = new Set(["failed", "terminated"]);
 const TERMINAL_EXEC_STATES = new Set<components["schemas"]["ExecState"]>(["done", "failed", "cancelled"]);
 const MAX_RETRY_WAIT_MS = 25_000;
+const DIRECT_UPLOAD_MIN_BYTES = 64 * 1024;
+const MAX_DIRECT_UNAVAILABLE = 256;
 const ARCH_X86_HOSTS = ["geo.mirror.pkgbuild.com", "archive.archlinux.org"];
 const ARCH_ARM_HOSTS = ["mirror.archlinuxarm.org", "*.mirror.archlinuxarm.org"];
 
@@ -80,6 +82,35 @@ function validateIdempotencyKey(key?: string): string {
   if (key === undefined) return `rsibox-${randomHex(16)}`;
   if (!IDEMPOTENCY_KEY_RE.test(key)) throw new Error("invalid Idempotency-Key");
   return key;
+}
+
+function validExecutionIds(value: ExecCreatedResponse): boolean {
+  return (
+    typeof value?.exec_id === "string" && value.exec_id.length > 0 &&
+    typeof value.run_id === "string" && value.run_id.length > 0
+  );
+}
+
+function inlineOutput(created: ExecCreatedResponse): ExecOutputResponse | undefined {
+  const { exec, stdout, stderr, output_complete } = created;
+  if ([exec, stdout, stderr, output_complete].every((v) => v === undefined)) return;
+  if (!exec || !stdout || !stderr || output_complete === undefined) {
+    throw new Error("server returned a partial inline output page");
+  }
+  return { exec, stdout, stderr, output_complete };
+}
+
+function validateLogPage(stream: "stdout" | "stderr", page: components["schemas"]["LogPage"], since: number) {
+  if (!Array.isArray(page?.segments) || page.segments.some((seg) => typeof seg?.data !== "string")) {
+    throw new Error(`invalid ${stream} log segments`);
+  }
+  if (
+    !Number.isSafeInteger(page.next_since) ||
+    page.next_since < since ||
+    (page.segments.length > 0 && page.next_since === since)
+  ) {
+    throw new Error(`${stream} log cursor did not advance`);
+  }
 }
 
 function validateDirectTransferUrl(rawUrl: string, baseUrl: string): string | null {
@@ -391,6 +422,7 @@ export class RsiboxClient {
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
+  private readonly directUnavailable = new Set<string>();
   private configPromise: Promise<ResolvedConfig> | null = null;
 
   constructor(options: RsiboxClientOptions = {}) {
@@ -433,7 +465,7 @@ export class RsiboxClient {
   }
 
   private combineSignals(timeoutMs: number, signal?: AbortSignal): AbortSignal {
-    const timeout = AbortSignal.timeout(timeoutMs);
+    const timeout = AbortSignal.timeout(Math.ceil(timeoutMs));
     return signal ? AbortSignal.any([signal, timeout]) : timeout;
   }
 
@@ -489,7 +521,7 @@ export class RsiboxClient {
     throw new Error("unreachable retry exhaustion");
   }
 
-  // ── Compute (/compute/*) — 16 operations ──────────────────────────────────
+  // ── Compute (/compute/*) ─────────────────────────────────────────────────
 
   computeHealth(signal?: AbortSignal): Promise<ComputeHealthResponse> {
     return this.requestJson("GET", "/compute/healthz", { compute: true, signal });
@@ -541,13 +573,18 @@ export class RsiboxClient {
 
   waitSandbox(
     sandboxId: string,
-    whileState: string,
+    state: string | { untilState: "running" },
     waitS = 25,
     signal?: AbortSignal,
   ): Promise<SandboxResponse> {
+    if (typeof state === "string" ? !state : state?.untilState !== "running") {
+      throw new Error("specify a non-empty while_state or { untilState: 'running' }");
+    }
     return this.requestJson("GET", `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/wait`, {
       compute: true,
-      query: { while_state: whileState, wait_s: waitS },
+      query: typeof state === "string"
+        ? { while_state: state, wait_s: waitS }
+        : { until_state: state.untilState, wait_s: waitS },
       timeoutMs: Math.max(this.timeoutMs, (waitS + 15) * 1000),
       signal,
     });
@@ -590,6 +627,7 @@ export class RsiboxClient {
   }
 
   stopSandbox(sandboxId: string, signal?: AbortSignal): Promise<SandboxStopResponse> {
+    this.directUnavailable.delete(sandboxId);
     return this.requestJson("POST", `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/stop`, {
       compute: true,
       body: {},
@@ -597,14 +635,49 @@ export class RsiboxClient {
     });
   }
 
+  /** Stop managed workloads without resetting the VM or its disk. Retry with the same key. */
+  async quiesceSandbox(
+    sandboxId: string,
+    opts?: { idempotencyKey?: string; signal?: AbortSignal },
+  ): Promise<ExecResponse> {
+    const idempotencyKey = validateIdempotencyKey(opts?.idempotencyKey);
+    let execution: ExecResponse;
+    try {
+      execution = await this.requestJson<ExecResponse>(
+        "POST",
+        `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/quiesce`,
+        { compute: true, idempotencyKey, signal: opts?.signal },
+      );
+    } catch (cause) {
+      if (cause instanceof RsiboxAPIError || opts?.signal?.aborted) throw cause;
+      throw new QuiesceError("sandbox quiesce outcome is unknown", idempotencyKey, { cause });
+    }
+    if (
+      !validExecutionIds(execution) ||
+      execution.sandbox_id !== sandboxId ||
+      execution.state !== "done" ||
+      execution.exit_code !== 0 ||
+      (execution.oom_killed !== false && execution.oom_killed !== null)
+    ) {
+      throw new QuiesceError("server did not confirm sandbox quiesce", idempotencyKey);
+    }
+    return execution;
+  }
+
   execSandbox(
     sandboxId: string,
     req: ExecSandboxRequest,
-    opts?: { idempotencyKey?: string; signal?: AbortSignal },
+    opts?: { idempotencyKey?: string; waitS?: number; signal?: AbortSignal },
   ): Promise<ExecCreatedResponse> {
+    const waitS = opts?.waitS ?? 0;
+    if (!Number.isFinite(waitS) || waitS < 0 || waitS > 25) {
+      throw new Error("waitS must be between 0 and 25");
+    }
     const idempotencyKey = validateIdempotencyKey(opts?.idempotencyKey);
     return this.requestJson("POST", `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/exec`, {
       compute: true,
+      query: waitS ? { wait_s: waitS } : undefined,
+      timeoutMs: waitS ? Math.max(this.timeoutMs, (waitS + 15) * 1000) : undefined,
       body: req,
       idempotencyKey,
       signal: opts?.signal,
@@ -660,6 +733,7 @@ export class RsiboxClient {
     baseUrl: string,
     signal?: AbortSignal,
   ): Promise<{ url: string; token: string } | null> {
+    if (this.directUnavailable.has(sandboxId)) return null;
     let ticket: DirectFileTransferResponse;
     try {
       ticket = await this.createSandboxDirectFileTransfer(sandboxId, req, signal);
@@ -673,7 +747,15 @@ export class RsiboxClient {
       throw err;
     }
 
-    if (!ticket.available || !ticket.url || !ticket.token) {
+    if (ticket.available === false) {
+      this.directUnavailable.add(sandboxId);
+      if (this.directUnavailable.size > MAX_DIRECT_UNAVAILABLE) {
+        const oldest = this.directUnavailable.values().next().value;
+        if (oldest !== undefined) this.directUnavailable.delete(oldest);
+      }
+      return null;
+    }
+    if (ticket.available !== true || !ticket.url || !ticket.token) {
       return null;
     }
     if (!isValidToken(ticket.token)) {
@@ -709,7 +791,9 @@ export class RsiboxClient {
 
     const directReq: DirectFileTransferRequest =
       opts?.mode !== undefined ? { op: "put", path, mode: opts.mode } : { op: "put", path };
-    const direct = await this.tryDirectFileTransfer(sandboxId, directReq, cfg.baseUrl, opts?.signal);
+    const direct = bytes.byteLength < DIRECT_UPLOAD_MIN_BYTES
+      ? null
+      : await this.tryDirectFileTransfer(sandboxId, directReq, cfg.baseUrl, opts?.signal);
     if (direct) {
       // Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
       const res = await this.fetchImpl(direct.url, {
@@ -903,30 +987,40 @@ export class RsiboxClient {
 
   async waitUntilRunning(
     sandboxId: string,
-    opts?: { timeoutMs?: number; signal?: AbortSignal },
+    opts?: { timeoutMs?: number; initialState?: string; signal?: AbortSignal },
   ): Promise<SandboxResponse> {
-    const deadline = Date.now() + (opts?.timeoutMs ?? 300_000);
-    let sandbox = await this.getSandbox(sandboxId, opts?.signal);
+    const timeoutMs = opts?.timeoutMs ?? 300_000;
+    const deadline = Date.now() + timeoutMs;
+    let sandbox = opts?.initialState === "running" ? await this.getSandbox(sandboxId, opts.signal) : undefined;
+    let legacy = false;
     while (true) {
-      if (sandbox.state === "running") return sandbox;
-      if (TERMINAL_SANDBOX_STATES.has(sandbox.state)) {
-        const detail = [sandbox.state_reason_code, sandbox.state_reason].filter(Boolean).join(" ");
+      if (sandbox?.state === "running") return sandbox;
+      const state = sandbox?.state ?? opts?.initialState;
+      if (state && TERMINAL_SANDBOX_STATES.has(state)) {
+        const detail = [sandbox?.state_reason_code, sandbox?.state_reason].filter(Boolean).join(" ");
         throw new Error(
-          `sandbox ${sandboxId} entered terminal state "${sandbox.state}"${detail ? `: ${detail}` : ""}`,
+          `sandbox ${sandboxId} entered terminal state "${state}"${detail ? `: ${detail}` : ""}`,
         );
       }
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) {
         throw new Error(
-          `sandbox ${sandboxId} did not reach running within ${opts?.timeoutMs ?? 300_000}ms (last state: ${sandbox.state})`,
+          `sandbox ${sandboxId} did not reach running within ${timeoutMs}ms (last state: ${state ?? "unknown"})`,
         );
       }
-      sandbox = await this.waitSandbox(
-        sandboxId,
-        sandbox.state,
-        Math.min(25, Math.max(0.1, remainingMs / 1000)),
-        opts?.signal,
-      );
+      const waitS = Math.min(25, remainingMs / 1000);
+      if (legacy) {
+        sandbox = state
+          ? await this.waitSandbox(sandboxId, state, waitS, opts?.signal)
+          : await this.getSandbox(sandboxId, opts?.signal);
+        continue;
+      }
+      try {
+        sandbox = await this.waitSandbox(sandboxId, { untilState: "running" }, waitS, opts?.signal);
+      } catch (error) {
+        if (!(error instanceof RsiboxAPIError) || (error.status !== 400 && error.status !== 422)) throw error;
+        legacy = true;
+      }
     }
   }
 
@@ -940,51 +1034,46 @@ export class RsiboxClient {
       signal?: AbortSignal;
     },
   ): Promise<RunCommandResult> {
+    const deadline = req.timeout_s ? Date.now() + (req.timeout_s + 30) * 1000 : Infinity;
     const created = await this.execSandbox(sandboxId, req, {
+      waitS: opts?.onStdout || opts?.onStderr ? 0 : 25,
       idempotencyKey: opts?.idempotencyKey,
       signal: opts?.signal,
     });
+    if (!validExecutionIds(created)) throw new Error("server returned invalid execution IDs");
+    let inline = inlineOutput(created);
     const execId = created.exec_id;
     const stdoutParts: string[] = [];
     const stderrParts: string[] = [];
     let stdoutSince = 0;
     let stderrSince = 0;
-    const deadline = req.timeout_s ? Date.now() + (req.timeout_s + 30) * 1000 : undefined;
 
     while (true) {
-      let waitS = 25;
-      if (deadline !== undefined) {
-        const remainingMs = deadline - Date.now();
-        if (remainingMs <= 0) {
-          throw new ExecWaitTimeout(`exec ${execId} did not finish within ${req.timeout_s}s`);
-        }
-        waitS = Math.min(25, Math.max(0.1, remainingMs / 1000));
-      }
-
       const began = Date.now();
-      const page = await this.getExecOutput(
+      const waitS = inline ? 0 : Math.min(25, (deadline - began) / 1000);
+      if (!inline && waitS <= 0) {
+        throw new ExecWaitTimeout(`exec ${execId} did not finish within ${req.timeout_s}s`);
+      }
+      const page = inline ?? await this.getExecOutput(
         execId,
         { stdoutSince, stderrSince, waitS },
         opts?.signal,
       );
-      if (page.exec.exec_id !== execId) {
+      inline = undefined;
+      if (
+        page?.exec?.exec_id !== execId ||
+        page.exec.run_id !== created.run_id ||
+        page.exec.sandbox_id !== sandboxId
+      ) {
         throw new Error("server returned output for a different execution");
       }
-      if (page.output_complete && !TERMINAL_EXEC_STATES.has(page.exec.state)) {
-        throw new Error("server marked a non-terminal execution's output complete");
+      if (typeof page.output_complete !== "boolean") throw new Error("invalid output completion flag");
+      if (!TERMINAL_EXEC_STATES.has(page.exec.state)) {
+        if (page.exec.state !== "pending") throw new Error("server returned an unknown execution state");
+        if (page.output_complete) throw new Error("server marked a non-terminal execution's output complete");
       }
-      if (
-        page.stdout.next_since < stdoutSince ||
-        (page.stdout.segments.length > 0 && page.stdout.next_since === stdoutSince)
-      ) {
-        throw new Error("stdout log cursor did not advance");
-      }
-      if (
-        page.stderr.next_since < stderrSince ||
-        (page.stderr.segments.length > 0 && page.stderr.next_since === stderrSince)
-      ) {
-        throw new Error("stderr log cursor did not advance");
-      }
+      validateLogPage("stdout", page.stdout, stdoutSince);
+      validateLogPage("stderr", page.stderr, stderrSince);
 
       for (const seg of page.stdout.segments) {
         stdoutParts.push(seg.data);
@@ -1095,4 +1184,4 @@ export class RsiboxClient {
   }
 }
 
-export { RsiboxAPIError, ExecWaitTimeout };
+export { RsiboxAPIError, ExecWaitTimeout, QuiesceError };

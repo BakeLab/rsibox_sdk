@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -876,7 +877,7 @@ func TestBoxDirectFileTransfer(t *testing.T) {
 	tmpDir := t.TempDir()
 	srcFile := filepath.Join(tmpDir, "direct.bin")
 	dstFile := filepath.Join(tmpDir, "downloaded.bin")
-	payload := []byte("cli direct-first payload bytes\n")
+	payload := bytes.Repeat([]byte("d"), 64<<10)
 	if err := os.WriteFile(srcFile, payload, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -897,5 +898,56 @@ func TestBoxDirectFileTransfer(t *testing.T) {
 	defer mu.Unlock()
 	if nodePutCalls != 1 || nodeGetCalls != 1 || gwLegacyCalls != 0 {
 		t.Fatalf("unexpected call counts: nodePut=%d nodeGet=%d gwLegacy=%d", nodePutCalls, nodeGetCalls, gwLegacyCalls)
+	}
+}
+
+func TestBoxWaitInlineAndQuiesce(t *testing.T) {
+	const done = `{"sandbox_id":"sb","exec_id":"ex","run_id":"run","state":"done","exit_code":0,"oom_killed":false}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.RequestURI() {
+		case "GET /compute/v1/sandboxes/sb/wait?until_state=running&wait_s=25":
+			_, _ = io.WriteString(w, `{"id":"sb","state":"running"}`)
+		case "POST /compute/v1/sandboxes/sb/exec?wait_s=25":
+			_, _ = io.WriteString(w, `{"exec_id":"ex","run_id":"run","exec":`+done+`,
+				"stdout":{"segments":[{"data":"inline"}],"next_since":1},
+				"stderr":{"segments":[],"next_since":0},"output_complete":true}`)
+		case "POST /compute/v1/sandboxes/sb/quiesce":
+			if r.Header.Get("Idempotency-Key") != "verify" {
+				t.Error("missing quiesce key")
+			}
+			_, _ = io.WriteString(w, done)
+		case "POST /compute/v1/sandboxes/sb/files":
+			_, _ = io.Copy(io.Discard, r.Body)
+			_, _ = fmt.Fprintf(w, `{"size":5,"sha256":"%x"}`, sha256.Sum256([]byte("small")))
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			w.WriteHeader(404)
+		}
+	}))
+	t.Cleanup(server.Close)
+	setupCLIEnv(t, server.URL, testAPIKey)
+	src := filepath.Join(t.TempDir(), "small")
+	if err := os.WriteFile(src, []byte("small"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"box", "wait", "sb", "--json"}, `"running"`},
+		{[]string{"box", "wait", "sb"}, "running"},
+		{[]string{"box", "exec", "--json", "sb", "--", "echo", "inline"}, `"inline"`},
+		{[]string{"box", "quiesce", "--idempotency-key", "verify", "--json", "sb"}, `"done"`},
+		{[]string{"box", "quiesce", "--idempotency-key", "verify", "sb"}, "sb\tdone"},
+		{[]string{"box", "upload", "sb", src, "tmp/small"}, "Uploaded 5 bytes"},
+	} {
+		out, _, err := runCLI(t, tc.args...)
+		if err != nil || !strings.Contains(out, tc.want) {
+			t.Errorf("%v returned %s, %v", tc.args, out, err)
+		}
+	}
+	if _, _, err := runCLI(t, "box", "quiesce", "--idempotency-key", "", "sb"); err == nil {
+		t.Fatal("expected error for explicit empty --idempotency-key")
 	}
 }
