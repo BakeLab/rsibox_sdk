@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	rsibox "github.com/BakeLab/inf_rsibox_sdk/go"
@@ -825,4 +826,79 @@ func TestDirectFileTransferAndFallbacks(t *testing.T) {
 		t.Fatalf("409 unexpectedly fell back to legacy /files (calls=%d)", gwLegacyCalls)
 	}
 	gwMu.Unlock()
+}
+
+type uploadRaceReader struct {
+	data        []byte
+	offset      int
+	returned    atomic.Bool
+	afterReturn atomic.Bool
+}
+
+func (r *uploadRaceReader) Read(p []byte) (int, error) {
+	if r.returned.Load() {
+		r.afterReturn.Store(true)
+	}
+	if r.offset >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := len(p)
+	if n > 1024 {
+		n = 1024
+	}
+	if rem := len(r.data) - r.offset; n > rem {
+		n = rem
+	}
+	copy(p[:n], r.data[r.offset:r.offset+n])
+	r.offset += n
+	return n, nil
+}
+
+func TestUploadFileEarlyResponseNoRaceOrLeak(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/compute/v1/sandboxes/sb_race/files/direct-transfer" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"not_found","detail":"unsupported"}}`))
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes/sb_race/files" {
+			// Read only a small prefix and respond 200 immediately while the client
+			// producer goroutine is still streaming the multipart body.
+			var prefix [16]byte
+			_, _ = io.ReadFull(r.Body, prefix[:])
+			body := []byte(`{"size":16,"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}`)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Connection", "close")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	c, err := rsibox.NewClient(
+		rsibox.WithBaseURL(srv.URL),
+		rsibox.WithAPIKey("rsi_test_go_token_123456"),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	payload := bytes.Repeat([]byte("r"), 512*1024)
+	for i := 0; i < 20; i++ {
+		reader := &uploadRaceReader{data: payload}
+		_, err := c.UploadFile(context.Background(), "sb_race", "tmp/race.bin", reader)
+		reader.returned.Store(true)
+		if err == nil {
+			t.Fatalf("iteration %d: expected upload error on early server response", i)
+		}
+		if reader.afterReturn.Load() {
+			t.Fatalf("iteration %d: upload producer goroutine kept reading after UploadFile returned", i)
+		}
+	}
 }

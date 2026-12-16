@@ -9,6 +9,8 @@ import logging
 import shlex
 import sys
 import tarfile
+import threading
+import time
 import types
 from enum import Enum
 from pathlib import Path
@@ -125,6 +127,31 @@ class FakeClient:
         return _page(eid, out_n=stdout_since, err_n=stderr_since)
 
 
+def _bind_state(
+    env: Any,
+    sandbox_id: str = "sb_1",
+    *,
+    docker: bool = False,
+    cid: str | None = None,
+    compose_project: str = "bb-test",
+    docker_image: str = "",
+    overlay_count: int = 0,
+) -> Any:
+    harbor_mod = sys.modules["rsibox.harbor"]
+    runtime = (
+        harbor_mod._DockerRuntime(
+            compose_project=compose_project,
+            docker_image=docker_image,
+            overlay_count=overlay_count,
+            main_container_id=cid,
+        )
+        if docker
+        else None
+    )
+    env._state = env._new_state(sandbox_id, docker=runtime)
+    return env._state
+
+
 @pytest.fixture
 def make_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
     env_cls, extracted = _install_stubs(monkeypatch, tmp_path)
@@ -134,7 +161,7 @@ def make_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
         cfg = types.SimpleNamespace(build_timeout_sec=60.0, docker_image=None, gpu_types=None, workdir=None, system_packages=None)
         env = env_cls(env_dir, "test-env", "sess_1", types.SimpleNamespace(), cfg, client=client, region=region)
         if docker:
-            env._sandbox_id, env._docker_active, env._compose_project = "sb_1", True, "bb-test"
+            _bind_state(env, "sb_1", docker=True)
         return env
 
     return _build, extracted
@@ -216,14 +243,12 @@ def test_shared_handoff_keeps_workspace_and_starts_only_original_main(
 ) -> None:
     trial, env, client, restore = shared_trial
     env.enable_shared_verifier_handoff(trial, restore=restore)
-    env._sandbox_id, env._docker_active = "sb_1", docker
     cid = "a" * 64
-    if docker:
-        env._main_container_id = cid
+    _bind_state(env, "sb_1", docker=docker, cid=cid if docker else None)
     hook = trial.add_hook.call_args.args[1]
     request = types.SimpleNamespace(trial_id=trial.id)
     asyncio.run(hook(request))
-    assert env._sandbox_id == "sb_1"
+    assert env._state is not None and env._state.sandbox_id == "sb_1"
     assert [call[0] for call in client.method_calls] == [
         "quiesce_sandbox",
         "set_sandbox_network",
@@ -235,7 +260,7 @@ def test_shared_handoff_keeps_workspace_and_starts_only_original_main(
         command = client.exec_sandbox.call_args.args[1][-1]
         assert f"docker start {cid}" in command and "ps -q main" in command
         assert "docker ps -q --no-trunc" in command and "up --detach" not in command
-        assert env._main_container_id == cid
+        assert env._state.docker is not None and env._state.docker.main_container_id == cid
     with pytest.raises(RuntimeError, match="already used"):
         asyncio.run(hook(request))
     restore.assert_not_awaited()
@@ -260,7 +285,7 @@ def test_handoff_failure_rebuilds_once_and_requires_restored_checkpoint(
 ) -> None:
     trial, env, client, restore = shared_trial
     env.enable_shared_verifier_handoff(trial, restore=restore)
-    env._sandbox_id = "sb_1"
+    _bind_state(env, "sb_1")
     if isinstance(quiesce_outcome, Exception):
         client.quiesce_sandbox.side_effect = quiesce_outcome
     else:
@@ -270,11 +295,11 @@ def test_handoff_failure_rebuilds_once_and_requires_restored_checkpoint(
     handoff = hook(types.SimpleNamespace(trial_id=trial.id))
     if confirmed:
         asyncio.run(handoff)
-        assert env._sandbox_id == "sb_2"
+        assert env._state is not None and env._state.sandbox_id == "sb_2"
     else:
         with pytest.raises(RuntimeError, match="restoration"):
             asyncio.run(handoff)
-        assert env._sandbox_id is None
+        assert env._state is None
     assert [call[0] for call in client.method_calls] == [
         "quiesce_sandbox",
         "stop_sandbox",
@@ -306,12 +331,24 @@ def test_handoff_docker_recovery_resets_state_and_rejects_custom_docker_env(shar
         return {"exec_id": f"ex_{calls}", "run_id": "r1", **page}
 
     client.exec_sandbox.side_effect = docker_exec
-    env._sandbox_id, env._docker_active, env._main_container_id = "sb_1", True, None
-    env._compose_project, env._docker_image, env._overlay_count = "bb-old", "old:img", 2
+    _bind_state(
+        env,
+        "sb_1",
+        docker=True,
+        cid=None,
+        compose_project="bb-old",
+        docker_image="old:img",
+        overlay_count=2,
+    )
     asyncio.run(trial.add_hook.call_args.args[1](types.SimpleNamespace(trial_id=trial.id)))
     client.quiesce_sandbox.assert_not_called()
-    assert env._sandbox_id == "sb_2" and env._main_container_id == cid2
-    assert env._compose_project == "bb-sess-1" and env._docker_image == "ubuntu:24.04" and env._overlay_count == 0
+    assert env._state is not None and env._state.sandbox_id == "sb_2"
+    assert env._state.docker is not None and env._state.docker.main_container_id == cid2
+    assert (
+        env._state.docker.compose_project == "bb-sess-1"
+        and env._state.docker.docker_image == "ubuntu:24.04"
+        and env._state.docker.overlay_count == 0
+    )
     assert any("stop --timeout 1" in c.args[1][-1] for c in client.exec_sandbox.call_args_list)
     assert f"docker start {cid2}" in client.exec_sandbox.call_args_list[-1].args[1][-1]
     restore.assert_awaited_once_with(env)
@@ -320,7 +357,7 @@ def test_handoff_docker_recovery_resets_state_and_rejects_custom_docker_env(shar
 def test_handoff_cancellation_stops_without_recreating(shared_trial: Any) -> None:
     trial, env, client, restore = shared_trial
     env.enable_shared_verifier_handoff(trial, restore=restore)
-    env._sandbox_id = "sb_1"
+    _bind_state(env, "sb_1")
     client.quiesce_sandbox.side_effect = asyncio.CancelledError()
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(trial.add_hook.call_args.args[1](types.SimpleNamespace(trial_id=trial.id)))
@@ -332,7 +369,7 @@ def test_handoff_cancellation_stops_without_recreating(shared_trial: Any) -> Non
 def test_handoff_requires_network_and_stop_confirmation_for_the_bound_vm(shared_trial: Any) -> None:
     trial, env, client, restore = shared_trial
     env.enable_shared_verifier_handoff(trial, restore=restore)
-    env._sandbox_id = "sb_1"
+    _bind_state(env, "sb_1")
     client.set_sandbox_network.side_effect = None
     client.set_sandbox_network.return_value = {
         "sandbox_id": "other",
@@ -345,7 +382,7 @@ def test_handoff_requires_network_and_stop_confirmation_for_the_bound_vm(shared_
         asyncio.run(trial.add_hook.call_args.args[1](types.SimpleNamespace(trial_id=trial.id)))
     client.stop_sandbox.assert_called_once_with("sb_1")
     client.create_sandbox.assert_not_called()
-    assert env._sandbox_id == "sb_1"
+    assert env._state is not None and env._state.sandbox_id == "sb_1"
     restore.assert_not_awaited()
 
 
@@ -374,14 +411,15 @@ def test_operator_wait_and_running_skip(make_env: Any, state: str) -> None:
 def test_exec_guest_non_streaming_and_streaming(make_env: Any) -> None:
     c1 = FakeClient([_page("ex_1", "a ", "early ", 1, 3, False), _page("ex_1", "b\n", "e\n", 2, 4)])
     env1 = make_env[0](c1)
-    env1._sandbox_id = "sb_1"
+    _bind_state(env1, "sb_1")
     res = asyncio.run(env1._exec_guest("echo ab"))
     assert (res.return_code, res.stdout, res.stderr) == (0, "a b\n", "early e\n")
     assert c1.log["options"][0]["wait_s"] == 25.0 and [(o, e) for o, e, _ in c1.log["out"]] == [(0, 0), (1, 3)]
     assert all(w > 0 for _, _, w in c1.log["out"])
     c2 = FakeClient([_page("ex_1", "hi\n", "", 1, 0)])
     env2 = make_env[0](c2)
-    env2._sandbox_id, seen = "sb_1", []
+    _bind_state(env2, "sb_1")
+    seen: list[tuple[str, str]] = []
 
     async def _cb(data: str, stream: str) -> None:
         seen.append((stream, data))
@@ -414,7 +452,7 @@ def test_docker_startup_archive_and_cid_caching(make_env: Any, custom_endpoint: 
     asyncio.run(env.exec("probe"))
     assert ("docker compose" in client.log["exec"][1] and cid not in client.log["exec"][1]) if custom_endpoint else (client.log["exec"][1] == f"docker exec -i {cid} bash -lc probe")
     asyncio.run(env.stop(delete=True))
-    assert env._main_container_id is None
+    assert env._state is None
 
 
 def test_docker_safety_diagnostics_and_cid_invalidation(make_env: Any) -> None:
@@ -434,22 +472,22 @@ def test_docker_safety_diagnostics_and_cid_invalidation(make_env: Any) -> None:
     # 3. Stale CID invalidates and falls back to docker compose exec on No such container.
     stale_client = FakeClient([_page("ex_1", err=f"Error response from daemon: No such container: {cid}\n", err_n=1, rc=1), _page("ex_2", out="recovered\n", out_n=1)])
     env_stale = make_env[0](stale_client, docker=True)
-    env_stale._main_container_id = cid
+    env_stale._state.docker.main_container_id = cid
     res = asyncio.run(env_stale.exec("probe"))
-    assert (res.return_code, res.stdout) == (0, "recovered\n") and env_stale._main_container_id is None
+    assert (res.return_code, res.stdout) == (0, "recovered\n") and env_stale._state.docker.main_container_id is None
     assert stale_client.log["exec"][0].startswith(f"docker exec -i {cid} ") and "docker compose" in stale_client.log["exec"][1]
     # 4. stop_service('main') clears cached CID.
-    env_stale._main_container_id = cid
+    env_stale._state.docker.main_container_id = cid
     stale_client.pages = None
     asyncio.run(env_stale.stop_service("main"))
-    assert env_stale._main_container_id is None
+    assert env_stale._state.docker.main_container_id is None
 
 
 @pytest.mark.parametrize("cid", [None, "b" * 64])
 def test_compose_separates_container_identity_and_env_from_guest(make_env: Any, cid: str | None) -> None:
     client = FakeClient()
     env = make_env[0](client, docker=True)
-    env._main_container_id, env.default_user = cid, "image-only-user"
+    env._state.docker.main_container_id, env.default_user = cid, "image-only-user"
     value = "sentinel with 'quotes' $HOME\nand newlines"
     asyncio.run(env.exec("run tests", cwd="/work dir", env={"DOCKER_HOST": value}))
     asyncio.run(env.service_exec("query", service="db", env={"DB_ENV": value}))
@@ -468,10 +506,9 @@ def test_compose_separates_container_identity_and_env_from_guest(make_env: Any, 
 def test_stop_compose_down_behavior(make_env: Any, delete: bool) -> None:
     client = FakeClient()
     env = make_env[0](client, docker=True)
-    env._docker_image, env._overlay_count = "ubuntu:24.04", 2
+    env._state.docker.docker_image, env._state.docker.overlay_count = "ubuntu:24.04", 2
     asyncio.run(env.stop(delete=delete))
-    assert client.log["stop"] == ["sb_1"] and env._sandbox_id is None and not env._docker_active
-    assert env._compose_project == "" and env._docker_image == "" and env._overlay_count == 0
+    assert client.log["stop"] == ["sb_1"] and env._state is None
     assert (client.log["exec"] == []) if delete else (len(client.log["exec"]) == 1 and "down --remove-orphans" in client.log["exec"][0])
 
 
@@ -486,3 +523,192 @@ def test_docker_dir_transfers_batched(make_env: Any, tmp_path: Path) -> None:
     asyncio.run(build_env(c_dn, docker=True).download_dir("/app", dst))
     assert len(c_dn.log["exec"]) == 2 and c_dn.log["exec"][1].startswith("rm -f ") and extracted == [(b"archive", dst)]
     assert all(t in c_dn.log["exec"][0] for t in ("trap ", "rm -rf", "mkdir -p", "docker compose", "main:/app/.", "tar -czf"))
+
+
+def test_concurrent_start_and_stop_are_serialized(make_env: Any) -> None:
+    entered_create, release_create = threading.Event(), threading.Event()
+    entered_stop, release_stop = threading.Event(), threading.Event()
+
+    class GatedClient(FakeClient):
+        def create_sandbox(self, spec: dict[str, Any], **kw: Any) -> dict[str, Any]:
+            entered_create.set()
+            assert release_create.wait(timeout=5)
+            return super().create_sandbox(spec, **kw)
+
+        def stop_sandbox(self, sid: str) -> dict[str, Any]:
+            entered_stop.set()
+            assert release_stop.wait(timeout=5)
+            return super().stop_sandbox(sid)
+
+    client = GatedClient(state="running")
+    env = make_env[0](client)
+
+    async def scenario() -> None:
+        first_start = asyncio.create_task(env.start(force_build=False))
+        await asyncio.to_thread(entered_create.wait, 5)
+        second_start = asyncio.create_task(env.start(force_build=False))
+        await asyncio.sleep(0)
+        release_create.set()
+        results = await asyncio.gather(first_start, second_start, return_exceptions=True)
+        assert results[0] is None and isinstance(results[1], RuntimeError)
+        assert len(client.log["create"]) == 1
+
+        first_stop = asyncio.create_task(env.stop(delete=True))
+        await asyncio.to_thread(entered_stop.wait, 5)
+        second_stop = asyncio.create_task(env.stop(delete=True))
+        await asyncio.sleep(0)
+        release_stop.set()
+        await asyncio.gather(first_stop, second_stop)
+        assert client.log["stop"] == ["sb_1"] and env._state is None
+
+    asyncio.run(scenario())
+
+
+def test_start_timeout_cleanup_is_bounded_for_wedged_allocation(make_env: Any) -> None:
+    release_create, stopped = threading.Event(), threading.Event()
+
+    class WedgedClient(FakeClient):
+        def create_sandbox(self, spec: dict[str, Any], **kw: Any) -> dict[str, Any]:
+            release_create.wait(timeout=5)
+            return super().create_sandbox(spec, **kw)
+
+        def stop_sandbox(self, sid: str) -> dict[str, Any]:
+            res = super().stop_sandbox(sid)
+            stopped.set()
+            return res
+
+    client = WedgedClient(state="running")
+    env = make_env[0](client)
+    env.task_env_config.build_timeout_sec = 0.05
+
+    async def scenario() -> None:
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            await env.start(force_build=False)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0 and env._state is None
+        release_create.set()
+        assert await asyncio.to_thread(stopped.wait, 5)
+        assert client.log["stop"] == ["sb_1"]
+
+    asyncio.run(scenario())
+
+
+def test_stale_service_exec_after_handoff_does_not_wipe_replacement_cid(shared_trial: Any) -> None:
+    trial, env, client, restore = shared_trial
+    env.enable_shared_verifier_handoff(trial, restore=restore)
+    env.task_env_config.docker_image = "ubuntu:24.04"
+    cid1, cid2 = "a" * 64, "b" * 64
+    _bind_state(env, "sb_1", docker=True, cid=cid1)
+    stale_started, release_stale = threading.Event(), threading.Event()
+    client.quiesce_sandbox.side_effect = RuntimeError("force rebuild")
+    sb2_calls = 0
+
+    def exec_side_effect(sid: str, cmd: list[str], **kwargs: Any) -> dict[str, Any]:
+        nonlocal sb2_calls
+        if sid == "sb_1":
+            stale_started.set()
+            assert release_stale.wait(timeout=5)
+            page = _page("ex_stale", err=f"Error response from daemon: No such container: {cid1}\n", err_n=1, rc=1)
+            page["exec"]["sandbox_id"] = "sb_1"
+            return {"exec_id": "ex_stale", "run_id": "r1", **page}
+        sb2_calls += 1
+        page = _page(f"ex_new_{sb2_calls}", out=f"{cid2}\n" if sb2_calls == 1 else "", out_n=1 if sb2_calls == 1 else 0)
+        page["exec"]["sandbox_id"] = "sb_2"
+        return {"exec_id": f"ex_new_{sb2_calls}", "run_id": "r1", **page}
+
+    client.exec_sandbox.side_effect = exec_side_effect
+    hook = trial.add_hook.call_args.args[1]
+
+    async def scenario() -> None:
+        stale_task = asyncio.create_task(env.service_exec("probe"))
+        await asyncio.to_thread(stale_started.wait, 5)
+        await hook(types.SimpleNamespace(trial_id=trial.id))
+        assert env._state is not None and env._state.sandbox_id == "sb_2"
+        assert env._state.docker is not None and env._state.docker.main_container_id == cid2
+        release_stale.set()
+        res = await stale_task
+        assert res.return_code == 1
+        assert env._state.sandbox_id == "sb_2" and env._state.docker.main_container_id == cid2
+
+    asyncio.run(scenario())
+
+
+def test_contextvar_scoping_isolates_concurrent_coroutines(make_env: Any) -> None:
+    client = FakeClient(state="running")
+    env = make_env[0](client)
+    _bind_state(env, "sb_1")
+    both_entered = asyncio.Event()
+    entered_count = 0
+
+    async def worker(user: str, role: str) -> None:
+        nonlocal entered_count
+        with env.with_default_user(user), env.scoped_exec_env({"ROLE": role}):
+            entered_count += 1
+            if entered_count == 2:
+                both_entered.set()
+            await both_entered.wait()
+            assert env.default_user == user
+            await env.exec(f"run-{role}", env={"BASE": "1"})
+
+    async def scenario() -> None:
+        await asyncio.gather(worker("alice", "agent"), worker("bob", "verifier"))
+
+    asyncio.run(scenario())
+    observed = {(cmd, opts["user"], opts["env"]["ROLE"], opts["env"]["BASE"]) for cmd, opts in zip(client.log["exec"], client.log["options"], strict=True)}
+    assert observed == {("run-agent", "alice", "agent", "1"), ("run-verifier", "bob", "verifier", "1")}
+    assert env.default_user is None and env._merge_env(None) is None
+
+
+def test_async_context_manager_cleanup_and_error_preservation(make_env: Any) -> None:
+    client = FakeClient(state="running")
+    env = make_env[0](client)
+
+    async def happy() -> None:
+        async with env as active:
+            assert active is env and env._state is not None and env._state.sandbox_id == "sb_1"
+        assert env._state is None and client.log["stop"] == ["sb_1"]
+
+    asyncio.run(happy())
+
+    class FailingStopClient(FakeClient):
+        def stop_sandbox(self, sid: str) -> dict[str, Any]:
+            super().stop_sandbox(sid)
+            raise RuntimeError("stop failed")
+
+    failing_client = FailingStopClient(state="running")
+    failing_env = make_env[0](failing_client)
+
+    async def body_fails() -> None:
+        with pytest.raises(ValueError, match="primary body error"):
+            async with failing_env:
+                raise ValueError("primary body error")
+
+    asyncio.run(body_fails())
+    assert failing_client.log["stop"] == ["sb_1"]
+
+
+@pytest.mark.parametrize("stop_concurrently", [True, False])
+@pytest.mark.parametrize("primary_error", [RuntimeError("cp failed"), asyncio.CancelledError()])
+def test_service_download_dir_cleanup_never_masks_primary_error(
+    make_env: Any, tmp_path: Path, primary_error: BaseException, stop_concurrently: bool
+) -> None:
+    client = FakeClient()
+    env = make_env[0](client, docker=True)
+    calls = 0
+
+    async def fake_exec_guest(_command: str, *_a: Any, **_kw: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return types.SimpleNamespace(return_code=0, stdout="", stderr="")
+        if calls == 2:
+            if stop_concurrently:
+                env._state = None
+            raise primary_error
+        raise RuntimeError("cleanup rm failed")
+
+    env._exec_guest = fake_exec_guest
+    with pytest.raises(type(primary_error)):
+        asyncio.run(env.service_download_dir("/data", tmp_path / "out", service="db"))
+    assert calls == (2 if stop_concurrently else 3)
