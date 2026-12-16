@@ -277,3 +277,231 @@ func TestConcurrentDirectTransferCache(t *testing.T) {
 		t.Fatalf("expected StopSandbox to evict cache entry; got %d probes, want 13", tickets.Load())
 	}
 }
+
+func TestQuiesceContractMatrix(t *testing.T) {
+	// Idempotent replay across 503 Retry-After: 0 with identical key and oom_killed=null.
+	var replayKeys []string
+	var mu sync.Mutex
+	replayClient := computeClient(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		replayKeys = append(replayKeys, r.Header.Get("Idempotency-Key"))
+		if len(replayKeys) == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":{"code":"service_busy","detail":"retry"}}`)
+			return
+		}
+		_, _ = io.WriteString(w, strings.Replace(done, `"oom_killed":false`, `"oom_killed":null`, 1))
+	})
+	res, err := replayClient.QuiesceSandbox(t.Context(), "sb", rsibox.WithIdempotencyKey("replay-1"))
+	if err != nil || res.OomKilled != nil {
+		t.Fatalf("idempotent replay with null oom_killed: %+v, %v", res, err)
+	}
+	if len(replayKeys) != 2 || replayKeys[0] != "replay-1" || replayKeys[1] != "replay-1" {
+		t.Fatalf("unexpected replay keys: %v", replayKeys)
+	}
+
+	// oom_killed=false succeeds.
+	okClient := scriptedClient(t, exchange{"POST /compute/v1/sandboxes/sb/quiesce", 200, done})
+	if res, err := okClient.QuiesceSandbox(t.Context(), "sb", rsibox.WithIdempotencyKey("ok-false")); err != nil || res.OomKilled == nil || *res.OomKilled {
+		t.Fatalf("oom_killed=false: %+v, %v", res, err)
+	}
+
+	// oom_killed=true, non-boolean ("true", 0), and missing must all be rejected.
+	for name, body := range map[string]string{
+		"oom_true":    strings.Replace(done, `"oom_killed":false`, `"oom_killed":true`, 1),
+		"oom_string":  strings.Replace(done, `"oom_killed":false`, `"oom_killed":"true"`, 1),
+		"oom_number":  strings.Replace(done, `"oom_killed":false`, `"oom_killed":0`, 1),
+		"oom_missing": strings.Replace(done, `,"oom_killed":false`, "", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := scriptedClient(t, exchange{"POST /compute/v1/sandboxes/sb/quiesce", 200, body})
+			_, err := c.QuiesceSandbox(t.Context(), "sb", rsibox.WithIdempotencyKey("rej-"+name))
+			var qErr *rsibox.QuiesceError
+			if !errors.As(err, &qErr) || qErr.IdempotencyKey != "rej-"+name {
+				t.Fatalf("expected QuiesceError with key %q, got %v", "rej-"+name, err)
+			}
+		})
+	}
+}
+
+func TestDirectTransferTransientUnavailabilityNotCached(t *testing.T) {
+	const putToken = "go_direct_put_ticket_transient"
+	var nodeUploads atomic.Int32
+	nodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.URL.Path != "/v1/direct-file" || r.Header.Get("Authorization") != "Bearer "+putToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		nodeUploads.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(gen.FilePutResponse{
+			Size:   int64(len(body)),
+			Sha256: fmt.Sprintf("%x", sha256.Sum256(body)),
+		})
+	}))
+	t.Cleanup(nodeSrv.Close)
+
+	var mu sync.Mutex
+	ticketReplies := map[string][]string{}
+	ticketProbes := map[string]int{}
+	cpUploads := map[string]int{}
+
+	c := computeClient(t, func(w http.ResponseWriter, r *http.Request) {
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		if len(parts) < 5 || parts[0] != "compute" || parts[1] != "v1" || parts[2] != "sandboxes" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		sid := parts[3]
+		tail := "/" + strings.Join(parts[4:], "/")
+		switch {
+		case r.Method == http.MethodPost && tail == "/files/direct-transfer":
+			mu.Lock()
+			ticketProbes[sid]++
+			var reply string
+			if q := ticketReplies[sid]; len(q) > 0 {
+				reply = q[0]
+				ticketReplies[sid] = q[1:]
+			}
+			mu.Unlock()
+			if reply != "" {
+				_, _ = io.WriteString(w, reply)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"available": true,
+				"url":       nodeSrv.URL + "/v1/direct-file",
+				"method":    "PUT",
+				"token":     putToken,
+				"max_bytes": 1073741824,
+			})
+		case r.Method == http.MethodPost && tail == "/files":
+			mu.Lock()
+			cpUploads[sid]++
+			mu.Unlock()
+			part, _, err := r.FormFile("file")
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			defer part.Close()
+			data, err := io.ReadAll(part)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(gen.FilePutResponse{
+				Size:   int64(len(data)),
+				Sha256: fmt.Sprintf("%x", sha256.Sum256(data)),
+			})
+		case r.Method == http.MethodGet && tail == "/wait":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": sid, "state": "running"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	payload := bytes.Repeat([]byte("t"), 64<<10)
+
+	transientCases := []struct {
+		sid   string
+		reply string
+	}{
+		{"sb_offline", `{"available":false,"reason":"node_offline"}`},
+		{"sb_creds", `{"available":false,"reason":"node_credentials_unavailable"}`},
+		{"sb_empty_reason", `{"available":false,"reason":""}`},
+		{"sb_unknown_reason", `{"available":false,"reason":"temporary_backend_error"}`},
+		{"sb_missing_avail", `{}`},
+		{"sb_null_avail", `{"available":null}`},
+	}
+	for _, tc := range transientCases {
+		t.Run(tc.sid, func(t *testing.T) {
+			mu.Lock()
+			ticketReplies[tc.sid] = []string{tc.reply}
+			mu.Unlock()
+			beforeNode := nodeUploads.Load()
+
+			if _, err := c.UploadFile(t.Context(), tc.sid, "tmp/a.bin", bytes.NewReader(payload)); err != nil {
+				t.Fatalf("first upload failed: %v", err)
+			}
+			if nodeUploads.Load() != beforeNode {
+				t.Fatalf("first upload unexpectedly hit direct node")
+			}
+
+			// After node recovers, second upload MUST retry direct transfer and hit direct node.
+			if _, err := c.UploadFile(t.Context(), tc.sid, "tmp/b.bin", bytes.NewReader(payload)); err != nil {
+				t.Fatalf("second upload failed: %v", err)
+			}
+			mu.Lock()
+			probes := ticketProbes[tc.sid]
+			cp := cpUploads[tc.sid]
+			mu.Unlock()
+			if probes != 2 || cp != 1 || nodeUploads.Load() != beforeNode+1 {
+				t.Fatalf("%s did not recover direct transfer: probes=%d cp=%d nodeDelta=%d",
+					tc.sid, probes, cp, nodeUploads.Load()-beforeNode)
+			}
+		})
+	}
+
+	// Capability reasons ARE cached across transfers and invalidated on recovery wait.
+	capCases := []struct {
+		sid          string
+		reason       string
+		useWaitUntil bool
+	}{
+		{"sb_no_direct", "node_no_direct_file", true},
+		{"sb_bad_domain", "invalid_tunnel_domain", false},
+	}
+	for _, tc := range capCases {
+		t.Run(tc.sid, func(t *testing.T) {
+			mu.Lock()
+			ticketReplies[tc.sid] = []string{fmt.Sprintf(`{"available":false,"reason":%q}`, tc.reason)}
+			mu.Unlock()
+			beforeNode := nodeUploads.Load()
+
+			if _, err := c.UploadFile(t.Context(), tc.sid, "tmp/c1.bin", bytes.NewReader(payload)); err != nil {
+				t.Fatalf("upload 1 failed: %v", err)
+			}
+			if _, err := c.UploadFile(t.Context(), tc.sid, "tmp/c2.bin", bytes.NewReader(payload)); err != nil {
+				t.Fatalf("upload 2 failed: %v", err)
+			}
+			mu.Lock()
+			probes := ticketProbes[tc.sid]
+			cp := cpUploads[tc.sid]
+			mu.Unlock()
+			if probes != 1 || cp != 2 || nodeUploads.Load() != beforeNode {
+				t.Fatalf("%s capability reason was not cached: probes=%d cp=%d nodeDelta=%d",
+					tc.sid, probes, cp, nodeUploads.Load()-beforeNode)
+			}
+
+			if tc.useWaitUntil {
+				if _, err := c.WaitUntilRunning(t.Context(), tc.sid); err != nil {
+					t.Fatalf("WaitUntilRunning: %v", err)
+				}
+			} else {
+				if _, err := c.WaitSandbox(t.Context(), tc.sid, "starting", 5); err != nil {
+					t.Fatalf("WaitSandbox: %v", err)
+				}
+			}
+
+			if _, err := c.UploadFile(t.Context(), tc.sid, "tmp/c3.bin", bytes.NewReader(payload)); err != nil {
+				t.Fatalf("upload 3 after recovery failed: %v", err)
+			}
+			mu.Lock()
+			probes = ticketProbes[tc.sid]
+			cp = cpUploads[tc.sid]
+			mu.Unlock()
+			if probes != 2 || cp != 2 || nodeUploads.Load() != beforeNode+1 {
+				t.Fatalf("%s cache was not invalidated by recovery wait: probes=%d cp=%d nodeDelta=%d",
+					tc.sid, probes, cp, nodeUploads.Load()-beforeNode)
+			}
+		})
+	}
+}
