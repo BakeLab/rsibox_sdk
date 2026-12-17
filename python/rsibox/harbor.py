@@ -571,7 +571,7 @@ class RsiboxEnvironment(BaseEnvironment):
         elif self._effective_gpus > 0:
             setup.append("bb-guest-agent package-set accelerator")
         if self._system_packages:
-            setup.append("pacman -S --needed --noconfirm -- " + shlex.join(self._system_packages))
+            setup.append("pacman -Syu --needed --noconfirm -- " + shlex.join(self._system_packages))
         workdir = self.task_env_config.workdir or _DEFAULT_WORKDIR
         setup.append(shlex.join(["mkdir", "-p", "--", workdir]))
         if mounts := self._mount_targets(writable_only=True):
