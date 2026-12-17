@@ -157,9 +157,24 @@ def make_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
     env_cls, extracted = _install_stubs(monkeypatch, tmp_path)
     env_dir = tmp_path / "env"
     env_dir.mkdir()
-    def _build(client: Any, *, region: str | None = None, docker: bool = False) -> Any:
+    def _build(
+        client: Any,
+        *,
+        region: str | None = None,
+        docker: bool = False,
+        system_packages: list[str] | None = None,
+    ) -> Any:
         cfg = types.SimpleNamespace(build_timeout_sec=60.0, docker_image=None, gpu_types=None, workdir=None, system_packages=None)
-        env = env_cls(env_dir, "test-env", "sess_1", types.SimpleNamespace(), cfg, client=client, region=region)
+        env = env_cls(
+            env_dir,
+            "test-env",
+            "sess_1",
+            types.SimpleNamespace(),
+            cfg,
+            client=client,
+            region=region,
+            system_packages=system_packages,
+        )
         if docker:
             _bind_state(env, "sb_1", docker=True)
         return env
@@ -712,3 +727,11 @@ def test_service_download_dir_cleanup_never_masks_primary_error(
     with pytest.raises(type(primary_error)):
         asyncio.run(env.service_download_dir("/data", tmp_path / "out", service="db"))
     assert calls == (2 if stop_concurrently else 3)
+
+
+def test_system_packages_install_uses_full_arch_upgrade(make_env: Any) -> None:
+    client = FakeClient(state="running")
+    env = make_env[0](client, system_packages=["jq", "ripgrep"])
+    asyncio.run(env.start(force_build=False))
+    assert len(client.log["exec"]) == 1
+    assert "pacman -Syu --needed --noconfirm -- jq ripgrep" in client.log["exec"][0]
