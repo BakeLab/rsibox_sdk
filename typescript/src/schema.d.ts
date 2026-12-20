@@ -917,6 +917,9 @@ export interface components {
             organization: string;
             project: string | null;
             projects: string[];
+            /** Format: int64 */
+            revision?: number;
+            region?: string | null;
             zone: string;
             online: boolean;
             /** Format: int64 */
@@ -933,13 +936,21 @@ export interface components {
         };
         EnrolledNodeListResponse: {
             items: components["schemas"]["EnrolledNode"][];
+            regions?: string[];
         };
         SetNodeProjectsRequest: {
             projects: string[];
+            /**
+             * Format: int64
+             * @description Use the revision from GET /v1/nodes to reject stale replacements with HTTP 409.
+             */
+            revision?: number;
         };
         SetNodeProjectsResponse: {
             node_id: string;
             projects: string[];
+            /** Format: int64 */
+            revision?: number;
         };
         UnenrollNodeResponse: {
             node_id: string;
@@ -1751,6 +1762,8 @@ export interface operations {
         parameters: {
             query?: {
                 org?: string;
+                /** @description Region of the selected node from GET /v1/nodes. */
+                region?: string;
             };
             header?: never;
             path: {
@@ -1777,6 +1790,7 @@ export interface operations {
             400: components["responses"]["AccountError"];
             403: components["responses"]["AccountError"];
             404: components["responses"]["AccountError"];
+            409: components["responses"]["AccountError"];
             502: components["responses"]["AccountError"];
         };
     };

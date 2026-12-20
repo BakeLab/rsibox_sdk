@@ -38,9 +38,17 @@ export type HardwareListResponse = components["schemas"]["HardwareListResponse"]
 export type CreditsResponse = components["schemas"]["CreditsResponse"];
 export type CreateNodeEnrollTicketRequest = components["schemas"]["CreateNodeEnrollTicketRequest"];
 export type NodeEnrollTicketResponse = components["schemas"]["NodeEnrollTicketResponse"];
+export type EnrolledNode = components["schemas"]["EnrolledNode"];
 export type EnrolledNodeListResponse = components["schemas"]["EnrolledNodeListResponse"];
+export type SetNodeProjectsRequest = components["schemas"]["SetNodeProjectsRequest"];
 export type SetNodeProjectsResponse = components["schemas"]["SetNodeProjectsResponse"];
 export type UnenrollNodeResponse = components["schemas"]["UnenrollNodeResponse"];
+
+export interface SetNodeProjectsOptions {
+  org?: string;
+  region?: string | null;
+  revision?: number;
+}
 
 export interface RsiboxClientOptions extends AuthOptions {
   timeoutMs?: number;
@@ -1006,16 +1014,25 @@ export class RsiboxClient {
     });
   }
 
-  setNodeProjects(
+  /** Pass the listed region and revision to reject stale replacements with HTTP 409. */
+  async setNodeProjects(
     node: string,
     projects: string[],
-    org?: string,
+    orgOrOptions?: string | SetNodeProjectsOptions,
     signal?: AbortSignal,
   ): Promise<SetNodeProjectsResponse> {
+    const { org, region, revision } =
+      typeof orgOrOptions === "string" ? { org: orgOrOptions } : (orgOrOptions ?? {});
+    if (region != null && (typeof region !== "string" || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(region))) {
+      throw new Error("invalid node region");
+    }
+    if (revision !== undefined && (!Number.isSafeInteger(revision) || revision < 0)) {
+      throw new Error("revision must be a non-negative safe integer");
+    }
     return this.requestJson("PUT", `/v1/nodes/${encodeURIComponent(node)}/projects`, {
       compute: false,
-      query: { org },
-      body: { projects },
+      query: { org, region: region ?? undefined },
+      body: { projects, revision } satisfies SetNodeProjectsRequest,
       signal,
     });
   }

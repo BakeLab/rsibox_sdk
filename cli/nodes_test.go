@@ -1,13 +1,87 @@
 package main
 
 import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/BakeLab/inf_rsibox_sdk/go/gen"
 )
+
+func TestNodesProjectsConditionalWrite(t *testing.T) {
+	const list = `{"items":[
+		{"node_id":"n1","name":"worker","region":"us-west-1","revision":0},
+		{"node_id":"n2","name":"worker","region":"sg","revision":7},
+		{"node_id":"n3","name":"old","region":null}
+	]}`
+	for _, tc := range []struct {
+		name, args, putURL string
+		revision           int64
+		gets               int32
+		wantErr            string
+	}{
+		{"region selects one", "worker ml --region us-west-1", "/v1/nodes/n1/projects?org=acme&region=us-west-1", 0, 1, ""},
+		{"stale lookup", "n1 ml", "/v1/nodes/n1/projects?org=acme&region=us-west-1", 0, 1, "nodes list"},
+		{"id infers region", "n2 ml", "/v1/nodes/n2/projects?org=acme&region=sg", 7, 1, ""},
+		{"ambiguous name", "worker ml", "", 0, 1, "--region"},
+		{"old server", "old ml", "", 0, 1, "revision"},
+		{"region mismatch", "n1 ml --region sg", "", 0, 1, "no enrolled node"},
+		{"empty region", "worker ml --region=", "", 0, 0, "--region"},
+		{"negative revision", "worker ml --revision=-1", "", 0, 0, "revision"},
+		{"explicit decimal", "n1 ml --revision 010", "/v1/nodes/n1/projects?org=acme", 10, 0, ""},
+		{"explicit zero", "worker ml --region sg --revision 0", "/v1/nodes/worker/projects?org=acme&region=sg", 0, 0, "nodes list"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gets, puts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == "GET" && r.URL.RequestURI() == "/v1/nodes?org=acme":
+					gets.Add(1)
+					_, _ = io.WriteString(w, list)
+				case r.Method == "PUT" && r.URL.RequestURI() == tc.putURL:
+					puts.Add(1)
+					var body gen.SetNodeProjectsRequest
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Revision == nil || *body.Revision != tc.revision || strings.Join(body.Projects, ",") != "ml" {
+						t.Errorf("unexpected write %+v, %v", body, err)
+					}
+					if tc.wantErr != "" {
+						w.Header().Set("Retry-After", "0")
+						w.WriteHeader(http.StatusConflict)
+						_, _ = io.WriteString(w, `{"error":"conflict","message":"stale revision"}`)
+						return
+					}
+					_, _ = io.WriteString(w, `{"node_id":"n1","projects":["ml"],"revision":8}`)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			setupCLIEnv(t, server.URL, testAPIKey)
+			args := append([]string{"--project", "unrelated", "nodes", "projects", "--org", "acme", "--json"}, strings.Fields(tc.args)...)
+			out, _, err := runCLI(t, args...)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("got %v, want %q", err, tc.wantErr)
+				}
+			} else if err != nil || !strings.Contains(out, `"revision"`) {
+				t.Fatalf("output %q, err %v", out, err)
+			}
+			if gets.Load() != tc.gets || (tc.putURL != "" && puts.Load() != 1) {
+				t.Errorf("got %d reads and %d writes", gets.Load(), puts.Load())
+			}
+		})
+	}
+}
 
 func TestEnrollmentBootstrap(t *testing.T) {
 	if runtime.GOOS == "windows" {

@@ -46,6 +46,7 @@ from ._types import (
     SandboxResponse,
     SandboxSpecRequest,
     SandboxStopResponse,
+    SetNodeProjectsRequest,
     SetNodeProjectsResponse,
     UnenrollNodeResponse,
 )
@@ -1186,13 +1187,25 @@ class RsiboxClient:
         projects: Sequence[str],
         *,
         org: str | None = None,
+        region: str | None = None,
+        revision: int | None = None,
     ) -> SetNodeProjectsResponse:
+        """Pass the listed region and revision to reject stale replacements with HTTP 409."""
+        if region is not None and (
+            not isinstance(region, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", region)
+        ):
+            raise ValueError("invalid node region")
+        body: SetNodeProjectsRequest = {"projects": list(projects)}
+        if revision is not None:
+            if type(revision) is not int or not 0 <= revision < 2**53:
+                raise ValueError("revision must be a non-negative safe integer")
+            body["revision"] = revision
         escaped = urllib.parse.quote(node, safe="")
         return self._request_json(
             "PUT",
             f"/v1/nodes/{escaped}/projects",
-            query={"org": org},
-            body={"projects": list(projects)},
+            query={"org": org, "region": region},
+            body=body,
             compute=False,
         )
 

@@ -464,6 +464,8 @@ class EnrolledNode(TypedDict):
     organization: str
     project: str | None
     projects: list[str]
+    revision: NotRequired[int]
+    region: NotRequired[str | None]
     zone: str
     online: bool
     last_seen_at_ms: int | None
@@ -478,15 +480,18 @@ class EnrolledNode(TypedDict):
 
 class EnrolledNodeListResponse(TypedDict):
     items: list[EnrolledNode]
+    regions: NotRequired[list[str]]
 
 
 class SetNodeProjectsRequest(TypedDict):
     projects: list[str]
+    revision: NotRequired[int]
 
 
 class SetNodeProjectsResponse(TypedDict):
     node_id: str
     projects: list[str]
+    revision: NotRequired[int]
 
 
 class UnenrollNodeResponse(TypedDict):

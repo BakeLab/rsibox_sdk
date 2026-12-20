@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { RsiboxAPIError, RsiboxClient } from "../src/index.js";
-import { closeServer, listen } from "./http.js";
+import { closeServer, gateway, listen } from "./http.js";
 
 function sampleSandbox(id = "sb_1", state = "running", network: "gateway" | "none" = "gateway") {
   return {
@@ -62,6 +62,35 @@ function buildMultipartMixed(
     Buffer.from(`\r\n--${boundary}--\r\n`, "ascii"),
   ]);
 }
+
+it("preserves node region and revision zero and surfaces stale project writes once", async (t) => {
+  const { client, requests } = await gateway(
+    t,
+    { body: { items: [{ node_id: "n1", region: "us-west-1", revision: 0 }], regions: ["us-west-1"] } },
+    { body: { node_id: "n1", projects: [], revision: 1 } },
+    { status: 409, headers: { "Retry-After": "0" }, body: { error: "conflict", message: "stale revision" } },
+    { body: { node_id: "n1", projects: ["default"] } },
+  );
+  const list = await client.listEnrolledNodes({ org: "acme" });
+  assert.deepEqual(list.regions, ["us-west-1"]);
+  const node = list.items[0]!;
+  const opts = { org: "acme", region: node.region, revision: node.revision };
+  assert.equal((await client.setNodeProjects(node.node_id, [], opts)).revision, 1);
+  assert.equal(requests[1]?.url, "/v1/nodes/n1/projects?org=acme&region=us-west-1");
+  assert.deepEqual(JSON.parse(requests[1]!.body), { projects: [], revision: 0 });
+  await assert.rejects(
+    client.setNodeProjects(node.node_id, [], opts),
+    (err: unknown) => err instanceof RsiboxAPIError && err.status === 409 && err.code === "conflict",
+  );
+  await client.setNodeProjects("n1", ["default"], "acme");
+  assert.equal(requests[3]?.url, "/v1/nodes/n1/projects?org=acme");
+  assert.deepEqual(JSON.parse(requests[3]!.body), { projects: ["default"] });
+  for (const revision of [-1, 1.5, 2 ** 53]) {
+    await assert.rejects(client.setNodeProjects("n1", [], { revision }), /revision/);
+  }
+  await assert.rejects(client.setNodeProjects("n1", [], { region: "us/west" }), /region/);
+  assert.equal(requests.length, 4);
+});
 
 describe("RsiboxClient (TypeScript)", () => {
   let server: http.Server;

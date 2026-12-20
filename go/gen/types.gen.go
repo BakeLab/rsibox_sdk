@@ -193,6 +193,8 @@ type EnrolledNode struct {
 	Organization      string            `json:"organization"`
 	Project           *string           `json:"project"`
 	Projects          []string          `json:"projects"`
+	Region            *string           `json:"region"`
+	Revision          *int64            `json:"revision,omitempty"`
 	Vcpus             int               `json:"vcpus"`
 	Zone              string            `json:"zone"`
 }
@@ -213,7 +215,8 @@ type EnrolledNodeGPU struct {
 
 // EnrolledNodeListResponse defines model for EnrolledNodeListResponse.
 type EnrolledNodeListResponse struct {
-	Items []EnrolledNode `json:"items"`
+	Items   []EnrolledNode `json:"items"`
+	Regions *[]string      `json:"regions,omitempty"`
 }
 
 // ExecCreatedResponse When present, consume the inline output page before resuming the output endpoint with both next_since cursors.
@@ -600,12 +603,16 @@ type SandboxTunnel struct {
 // SetNodeProjectsRequest defines model for SetNodeProjectsRequest.
 type SetNodeProjectsRequest struct {
 	Projects []string `json:"projects"`
+
+	// Revision Use the revision from GET /v1/nodes to reject stale replacements with HTTP 409.
+	Revision *int64 `json:"revision,omitempty"`
 }
 
 // SetNodeProjectsResponse defines model for SetNodeProjectsResponse.
 type SetNodeProjectsResponse struct {
 	NodeId   string   `json:"node_id"`
 	Projects []string `json:"projects"`
+	Revision *int64   `json:"revision,omitempty"`
 }
 
 // UnenrollNodeResponse defines model for UnenrollNodeResponse.
@@ -824,6 +831,9 @@ type UnenrollNodeParams struct {
 // SetNodeProjectsParams defines parameters for SetNodeProjects.
 type SetNodeProjectsParams struct {
 	Org *string `form:"org,omitempty" json:"org,omitempty"`
+
+	// Region Region of the selected node from GET /v1/nodes.
+	Region *string `form:"region,omitempty" json:"region,omitempty"`
 }
 
 // ListPricesParams defines parameters for ListPrices.

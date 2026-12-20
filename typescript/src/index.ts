@@ -17,6 +17,7 @@ export type {
   DirectFileTransferRequest,
   DirectFileTransferResponse,
   DownloadFileResult,
+  EnrolledNode,
   EnrolledNodeListResponse,
   ExecCreatedResponse,
   ExecOutputResponse,
@@ -43,6 +44,8 @@ export type {
   SandboxRuntime,
   SandboxSpecRequest,
   SandboxStopResponse,
+  SetNodeProjectsOptions,
+  SetNodeProjectsRequest,
   SetNodeProjectsResponse,
   UnenrollNodeResponse,
 } from "./client.js";

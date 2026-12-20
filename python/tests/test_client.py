@@ -432,10 +432,13 @@ class MockGateway:
                     self._send_json(
                         200,
                         {
+                            "regions": ["us-west-1"],
                             "items": [
                                 {
                                     "node_id": "node_1",
                                     "name": "worker-a",
+                                    "region": "us-west-1",
+                                    "revision": 0,
                                     "organization": "acme",
                                     "project": "default",
                                     "projects": ["default"],
@@ -456,7 +459,10 @@ class MockGateway:
                     return
                 if method == "PUT" and path == "/v1/nodes/worker-a/projects":
                     req = json.loads(raw_body.decode("utf-8"))
-                    self._send_json(200, {"node_id": "node_1", "projects": req["projects"]})
+                    if req.get("revision", 0) != 0:
+                        self._send_json(409, {"error": "conflict", "message": "stale revision"}, {"Retry-After": "0"})
+                        return
+                    self._send_json(200, {"node_id": "node_1", "projects": req["projects"], "revision": 1})
                     return
                 if method == "DELETE" and path == "/v1/nodes/worker-a":
                     self._send_json(200, {"node_id": "node_1", "name": "worker-a", "status": "unenrolled"})
@@ -565,7 +571,31 @@ def test_public_operations(gateway: MockGateway) -> None:
         assert tkt["node_id"] == "node_1"
         assert client.list_enrolled_nodes(org="acme")["items"][0]["online"] is True
         assert client.set_node_projects("worker-a", ["default"], org="acme")["projects"] == ["default"]
+        assert json.loads(gateway.requests[-1]["body"]) == {"projects": ["default"]}
+        assert gateway.requests[-1]["query"] == {"org": ["acme"]}
         assert client.unenroll_node("worker-a", org="acme")["status"] == "unenrolled"
+
+
+def test_set_node_projects_revision(gateway: MockGateway) -> None:
+    with RsiboxClient(base_url=gateway.base_url, api_key="rsi_test_token_1234567890") as client:
+        nodes = client.list_enrolled_nodes(org="acme")
+        node = nodes["items"][0]
+        assert nodes["regions"] == ["us-west-1"]
+        updated = client.set_node_projects(
+            node["name"], [], org="acme", region=node["region"], revision=node["revision"]
+        )
+        assert updated["revision"] == 1
+        assert gateway.requests[-1]["query"] == {"org": ["acme"], "region": ["us-west-1"]}
+        assert json.loads(gateway.requests[-1]["body"]) == {"projects": [], "revision": 0}
+        with pytest.raises(RsiboxAPIError) as conflict:
+            client.set_node_projects(node["name"], [], revision=2)
+        assert conflict.value.status == 409 and conflict.value.code == "conflict"
+        for revision in (-1, True, 1.5, 2**53):
+            with pytest.raises(ValueError, match="revision"):
+                client.set_node_projects(node["name"], [], revision=revision)
+        with pytest.raises(ValueError, match="region"):
+            client.set_node_projects(node["name"], [], region="us/west")
+        assert len(gateway.requests) == 3
 
 
 def test_session_and_project_file_discovery(
