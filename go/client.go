@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -599,18 +600,42 @@ func (c *Client) ListEnrolledNodes(ctx context.Context, opts *ListEnrolledNodesO
 	return out, err
 }
 
-// SetNodeProjects calls PUT /v1/nodes/{node}/projects.
+// SetNodeProjects replaces access without a revision check. To reject stale
+// edits, pass the listed node's region and revision to SetNodeProjectsWithOptions.
 func (c *Client) SetNodeProjects(ctx context.Context, node string, projects []string, org string) (gen.SetNodeProjectsResponse, error) {
+	return c.SetNodeProjectsWithOptions(ctx, node, projects, SetNodeProjectsOptions{Org: org})
+}
+
+type SetNodeProjectsOptions struct {
+	Org      string
+	Region   string
+	Revision *int64
+}
+
+var regionPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+
+// SetNodeProjectsWithOptions sends a conditional replacement when Revision is set.
+func (c *Client) SetNodeProjectsWithOptions(ctx context.Context, node string, projects []string, opts SetNodeProjectsOptions) (gen.SetNodeProjectsResponse, error) {
+	var out gen.SetNodeProjectsResponse
+	if opts.Revision != nil && (*opts.Revision < 0 || *opts.Revision > 1<<53-1) {
+		return out, errors.New("revision must be a non-negative safe integer")
+	}
 	q := url.Values{}
-	if org != "" {
-		q.Set("org", org)
+	if opts.Org != "" {
+		q.Set("org", opts.Org)
+	}
+	if opts.Region != "" {
+		if !regionPattern.MatchString(opts.Region) {
+			return out, errors.New("invalid node region")
+		}
+		q.Set("region", opts.Region)
 	}
 	if projects == nil {
 		projects = []string{}
 	}
-	var out gen.SetNodeProjectsResponse
 	path := "/v1/nodes/" + url.PathEscape(node) + "/projects"
-	err := c.doJSON(ctx, http.MethodPut, path, q, gen.SetNodeProjectsRequest{Projects: projects}, &out, false, "", 0)
+	body := gen.SetNodeProjectsRequest{Projects: projects, Revision: opts.Revision}
+	err := c.doJSON(ctx, http.MethodPut, path, q, body, &out, false, "", 0)
 	return out, err
 }
 

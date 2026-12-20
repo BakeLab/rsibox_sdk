@@ -278,6 +278,9 @@ func newMockGateway(t *testing.T) (*httptest.Server, *mockGateway) {
 		case r.Method == http.MethodPut && r.URL.Path == "/v1/nodes/worker-a/projects":
 			var req gen.SetNodeProjectsRequest
 			_ = json.Unmarshal(body, &req)
+			if bytes.Contains(body, []byte(`"revision"`)) || r.URL.Query().Has("region") {
+				t.Error("legacy SetNodeProjects must omit revision and region")
+			}
 			writeJSON(200, map[string]any{"node_id": "node_1", "projects": req.Projects})
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1/nodes/worker-a":
 			writeJSON(200, map[string]any{"node_id": "node_1", "name": "worker-a", "status": "unenrolled"})
@@ -400,6 +403,62 @@ func TestAll25Operations(t *testing.T) {
 	}
 	if unenrolled, err := c.UnenrollNode(ctx, "worker-a", "acme"); err != nil || unenrolled.Status != "unenrolled" {
 		t.Fatalf("UnenrollNode: %+v, %v", unenrolled, err)
+	}
+}
+
+func TestSetNodeProjectsWithOptions(t *testing.T) {
+	var writes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.RequestURI() {
+		case "GET /v1/nodes?org=acme":
+			_, _ = io.WriteString(w, `{"items":[{"node_id":"n1","region":"us-west-1","revision":0}],"regions":["us-west-1"]}`)
+		case "PUT /v1/nodes/n1/projects?org=acme&region=us-west-1":
+			var body gen.SetNodeProjectsRequest
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Projects == nil || len(body.Projects) != 0 || body.Revision == nil || *body.Revision != 0 {
+				t.Errorf("unexpected body %+v, %v", body, err)
+			}
+			if writes.Add(1) == 1 {
+				_, _ = io.WriteString(w, `{"node_id":"n1","projects":[],"revision":1}`)
+				return
+			}
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error":"conflict","message":"stale revision"}`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+	c, err := rsibox.NewClient(rsibox.WithBaseURL(srv.URL), rsibox.WithAPIKey("rsi_test_go_token_123456"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	list, err := c.ListEnrolledNodes(ctx, &rsibox.ListEnrolledNodesOptions{Org: "acme"})
+	if err != nil || len(list.Items) != 1 || list.Items[0].Region == nil || list.Regions == nil {
+		t.Fatalf("list = %+v, %v", list, err)
+	}
+	n := list.Items[0]
+	opts := rsibox.SetNodeProjectsOptions{Org: "acme", Region: *n.Region, Revision: n.Revision}
+	updated, err := c.SetNodeProjectsWithOptions(ctx, n.NodeId, nil, opts)
+	if err != nil || updated.Revision == nil || *updated.Revision != 1 {
+		t.Fatalf("update = %+v, %v", updated, err)
+	}
+	_, err = c.SetNodeProjectsWithOptions(ctx, n.NodeId, nil, opts)
+	var apiErr *rsibox.APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict || apiErr.Code != "conflict" || writes.Load() != 2 {
+		t.Fatalf("stale write = %v, total writes = %d", err, writes.Load())
+	}
+	for _, revision := range []int64{-1, 1 << 53} {
+		opts.Revision = &revision
+		if _, err := c.SetNodeProjectsWithOptions(ctx, n.NodeId, nil, opts); err == nil {
+			t.Fatalf("accepted invalid revision %d", revision)
+		}
+	}
+	if _, err := c.SetNodeProjectsWithOptions(ctx, n.NodeId, nil, rsibox.SetNodeProjectsOptions{Region: "us/west"}); err == nil {
+		t.Fatal("accepted invalid region")
 	}
 }
 

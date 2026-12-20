@@ -812,6 +812,12 @@ paths:
           in: query
           schema:
             type: string
+        - name: region
+          in: query
+          description: Region of the selected node from GET /v1/nodes.
+          schema:
+            type: string
+            pattern: '^[a-z0-9][a-z0-9-]{0,31}$'
       requestBody:
         required: true
         content:
@@ -830,6 +836,8 @@ paths:
         '403':
           $ref: '#/components/responses/AccountError'
         '404':
+          $ref: '#/components/responses/AccountError'
+        '409':
           $ref: '#/components/responses/AccountError'
         '502':
           $ref: '#/components/responses/AccountError'
@@ -1978,6 +1986,14 @@ components:
           type: array
           items:
             type: string
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9007199254740991
+        region:
+          type: string
+          nullable: true
         zone:
           type: string
         online:
@@ -2018,6 +2034,10 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/EnrolledNode'
+        regions:
+          type: array
+          items:
+            type: string
 
     SetNodeProjectsRequest:
       type: object
@@ -2027,6 +2047,12 @@ components:
           type: array
           items:
             type: string
+        revision:
+          description: Use the revision from GET /v1/nodes to reject stale replacements with HTTP 409.
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9007199254740991
 
     SetNodeProjectsResponse:
       type: object
@@ -2038,6 +2064,11 @@ components:
           type: array
           items:
             type: string
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9007199254740991
 
     UnenrollNodeResponse:
       type: object
