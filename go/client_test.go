@@ -1236,3 +1236,131 @@ func TestDatasetsAPI(t *testing.T) {
 		t.Fatalf("expected 403 APIError for public delete, got %v", err)
 	}
 }
+
+func TestGroupsEndpoints(t *testing.T) {
+	const apiKey = "rsi_test_groups_0123456789abcdef"
+	var gotProjectQuery, gotProjectHeader string
+	var gotCreateReq rsibox.CreateGroupRequest
+
+	sampleGroup := func() map[string]any {
+		return map[string]any{
+			"group_id":     "grp_01",
+			"project_id":   "proj_1",
+			"name":         "train-2n",
+			"fabric_group": "fg_sg_01",
+			"fail_fast":    true,
+			"created_ms":   1700000000000,
+			"world_size":   2,
+			"master_addr":  "198.51.100.10",
+			"master_port":  29500,
+			"peers": []map[string]any{
+				{"rank": 0, "role": "worker", "sandbox_id": "sb_g0", "fabric_ip": "198.51.100.10"},
+				{"rank": 1, "role": "worker", "sandbox_id": "sb_g1", "fabric_ip": "198.51.100.11"},
+			},
+			"members": []map[string]any{
+				{"id": "sb_g0", "name": "train-2n-0", "project_id": "proj_1", "state": "running"},
+				{"id": "sb_g1", "name": "train-2n-1", "project_id": "proj_1", "state": "running"},
+			},
+		}
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+apiKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if p := r.Header.Get("X-Breadboard-Project"); p != "" {
+			gotProjectHeader = p
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/groups":
+			if err := json.NewDecoder(r.Body).Decode(&gotCreateReq); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(sampleGroup())
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/groups":
+			gotProjectQuery = r.URL.Query().Get("project")
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []map[string]any{sampleGroup()}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/groups/grp_01":
+			_ = json.NewEncoder(w).Encode(sampleGroup())
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/groups/grp_01":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"group_id": "grp_01",
+				"results": []map[string]any{
+					{"sandbox_id": "sb_g0", "state": "terminating"},
+					{"sandbox_id": "sb_g1", "state": "terminating"},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	c, err := rsibox.NewClient(
+		rsibox.WithBaseURL(server.URL),
+		rsibox.WithAPIKey(apiKey),
+		rsibox.WithProject("ml-lab"),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	created, err := c.CreateGroup(context.Background(), rsibox.CreateGroupRequest{
+		Name:     "train-2n",
+		FailFast: rsibox.Ptr(true),
+		Roles: []rsibox.GroupRoleSpec{
+			{
+				Role:  "worker",
+				Count: 2,
+				Spec: gen.SandboxSpecRequest{
+					Accelerator: &gen.AcceleratorRequest{Model: rsibox.Ptr("rtx5080"), Count: rsibox.Ptr(1)},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	if created.GroupID != "grp_01" || created.FabricGroup != "fg_sg_01" || created.WorldSize != 2 || created.MasterPort != 29500 {
+		t.Fatalf("unexpected created group: %+v", created)
+	}
+	if created.MasterAddr == nil || *created.MasterAddr != "198.51.100.10" {
+		t.Fatalf("unexpected master_addr: %v", created.MasterAddr)
+	}
+	if len(created.Peers) != 2 || len(created.Members) != 2 {
+		t.Fatalf("unexpected peers/members lengths: %d / %d", len(created.Peers), len(created.Members))
+	}
+	if gotCreateReq.Name != "train-2n" || gotCreateReq.FailFast == nil || !*gotCreateReq.FailFast || len(gotCreateReq.Roles) != 1 || gotCreateReq.Roles[0].Count != 2 {
+		t.Fatalf("unexpected create request payload: %+v", gotCreateReq)
+	}
+	if gotProjectHeader != "ml-lab" {
+		t.Fatalf("X-Breadboard-Project = %q, want ml-lab", gotProjectHeader)
+	}
+
+	listed, err := c.ListGroups(context.Background(), "ml-lab")
+	if err != nil {
+		t.Fatalf("ListGroups: %v", err)
+	}
+	if gotProjectQuery != "ml-lab" || len(listed.Items) != 1 || listed.Items[0].GroupID != "grp_01" {
+		t.Fatalf("unexpected list response: query=%q items=%+v", gotProjectQuery, listed.Items)
+	}
+
+	got, err := c.GetGroup(context.Background(), "grp_01")
+	if err != nil {
+		t.Fatalf("GetGroup: %v", err)
+	}
+	if got.GroupID != "grp_01" || len(got.Peers) != 2 {
+		t.Fatalf("unexpected get response: %+v", got)
+	}
+
+	deleted, err := c.DeleteGroup(context.Background(), "grp_01")
+	if err != nil {
+		t.Fatalf("DeleteGroup: %v", err)
+	}
+	if deleted.GroupID != "grp_01" || len(deleted.Results) != 2 || deleted.Results[0].State != "terminating" {
+		t.Fatalf("unexpected delete response: %+v", deleted)
+	}
+}

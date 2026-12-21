@@ -42,13 +42,22 @@ type mockGateway struct {
 	execCalls         int
 	sandboxWaitDone   bool
 	availableGPUs     []map[string]any
+	lastGroupCreate   []byte
+	lastGroupsProject string
+	lastGroupDeleted  string
+	execSandboxes     map[string]string
+	execEnvsBySandbox map[string]map[string]string
+	execExitBySandbox map[string]int
 }
 
 func newMockGateway(t *testing.T) *mockGateway {
 	t.Helper()
 	mg := &mockGateway{
-		sandboxNetwork: "gateway",
-		uploadedFiles:  make(map[string][]byte),
+		sandboxNetwork:    "gateway",
+		uploadedFiles:     make(map[string][]byte),
+		execSandboxes:     make(map[string]string),
+		execEnvsBySandbox: make(map[string]map[string]string),
+		execExitBySandbox: make(map[string]int),
 	}
 	mg.server = httptest.NewServer(http.HandlerFunc(mg.handle))
 	t.Cleanup(mg.server.Close)
@@ -241,27 +250,52 @@ func (mg *mockGateway) handle(w http.ResponseWriter, r *http.Request) {
 
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/exec"):
 		var body struct {
-			Cmd      []string `json:"cmd"`
-			TimeoutS *int     `json:"timeout_s"`
+			Cmd      []string          `json:"cmd"`
+			TimeoutS *int              `json:"timeout_s"`
+			Env      map[string]string `json:"env"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		sandboxID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/compute/v1/sandboxes/"), "/exec")
 		mg.mu.Lock()
 		mg.execCalls++
+		callNum := mg.execCalls
 		mg.lastExecCmd = body.Cmd
 		mg.lastExecTimeoutS = body.TimeoutS
+		execID := "exec_1"
+		if sandboxID != "sb_123" {
+			execID = fmt.Sprintf("exec_%d", callNum)
+		}
+		mg.execSandboxes[execID] = sandboxID
+		if body.Env != nil {
+			envCopy := make(map[string]string, len(body.Env))
+			for k, v := range body.Env {
+				envCopy[k] = v
+			}
+			mg.execEnvsBySandbox[sandboxID] = envCopy
+		}
 		mg.mu.Unlock()
-		writeResp(http.StatusAccepted, map[string]any{"exec_id": "exec_1", "run_id": "run_1"})
+		writeResp(http.StatusAccepted, map[string]any{"exec_id": execID, "run_id": "run_1"})
 
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/compute/v1/execs/") && strings.HasSuffix(r.URL.Path, "/output"):
 		execID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/compute/v1/execs/"), "/output")
+		mg.mu.Lock()
+		sandboxID := mg.execSandboxes[execID]
+		if sandboxID == "" {
+			sandboxID = "sb_123"
+		}
+		exitCode := mg.execExitBySandbox[sandboxID]
+		mg.mu.Unlock()
 		stdoutData := "hello from sandbox\n"
+		if sandboxID != "sb_123" {
+			stdoutData = fmt.Sprintf("hello from %s\n", sandboxID)
+		}
 		writeResp(http.StatusOK, map[string]any{
 			"exec": map[string]any{
 				"exec_id":    execID,
 				"run_id":     "run_1",
-				"sandbox_id": "sb_123",
+				"sandbox_id": sandboxID,
 				"state":      "done",
-				"exit_code":  0,
+				"exit_code":  exitCode,
 				"oom_killed": false,
 			},
 			"output_complete": true,
@@ -379,6 +413,112 @@ func (mg *mockGateway) handle(w http.ResponseWriter, r *http.Request) {
 					"gpus":         []map[string]any{{"model": "rtx5080", "count": 4}},
 					"boxes":        []map[string]any{},
 				},
+			},
+		})
+
+	case r.Method == http.MethodPost && r.URL.Path == "/v1/groups":
+		body, _ := io.ReadAll(r.Body)
+		mg.mu.Lock()
+		mg.lastGroupCreate = body
+		mg.mu.Unlock()
+		var parsed struct {
+			Name     string `json:"name"`
+			FailFast bool   `json:"fail_fast"`
+			Roles    []struct {
+				Role  string `json:"role"`
+				Count int    `json:"count"`
+			} `json:"roles"`
+		}
+		_ = json.Unmarshal(body, &parsed)
+		peers := make([]map[string]any, 0)
+		members := make([]map[string]any, 0)
+		rank := 0
+		for _, role := range parsed.Roles {
+			for range role.Count {
+				sbID := fmt.Sprintf("sb_grp_%d", rank)
+				ip := fmt.Sprintf("198.51.100.%d", 10+rank)
+				peers = append(peers, map[string]any{
+					"rank":       rank,
+					"role":       role.Role,
+					"sandbox_id": sbID,
+					"fabric_ip":  ip,
+				})
+				members = append(members, sampleBox(sbID, "running", "gateway"))
+				rank++
+			}
+		}
+		writeResp(http.StatusOK, map[string]any{
+			"group_id":     "grp_123",
+			"project_id":   "proj_1",
+			"name":         parsed.Name,
+			"fabric_group": "fg_sg_01",
+			"fail_fast":    parsed.FailFast,
+			"created_ms":   1700000000000,
+			"world_size":   rank,
+			"master_addr":  "198.51.100.10",
+			"master_port":  29500,
+			"peers":        peers,
+			"members":      members,
+		})
+
+	case r.Method == http.MethodGet && r.URL.Path == "/v1/groups":
+		mg.mu.Lock()
+		mg.lastGroupsProject = r.URL.Query().Get("project")
+		mg.mu.Unlock()
+		writeResp(http.StatusOK, map[string]any{
+			"items": []map[string]any{
+				{
+					"group_id":     "grp_123",
+					"project_id":   "proj_1",
+					"name":         "train-2n",
+					"fabric_group": "fg_sg_01",
+					"fail_fast":    true,
+					"created_ms":   1700000000000,
+					"world_size":   2,
+					"master_addr":  "198.51.100.10",
+					"master_port":  29500,
+					"peers": []map[string]any{
+						{"rank": 0, "role": "head", "sandbox_id": "sb_grp_0", "fabric_ip": "198.51.100.10"},
+						{"rank": 1, "role": "worker", "sandbox_id": "sb_grp_1", "fabric_ip": "198.51.100.11"},
+					},
+					"members": []map[string]any{
+						sampleBox("sb_grp_0", "running", "gateway"),
+						sampleBox("sb_grp_1", "running", "gateway"),
+					},
+				},
+			},
+		})
+
+	case r.Method == http.MethodGet && r.URL.Path == "/v1/groups/grp_123":
+		writeResp(http.StatusOK, map[string]any{
+			"group_id":     "grp_123",
+			"project_id":   "proj_1",
+			"name":         "train-2n",
+			"fabric_group": "fg_sg_01",
+			"fail_fast":    true,
+			"created_ms":   1700000000000,
+			"world_size":   2,
+			"master_addr":  "198.51.100.10",
+			"master_port":  29500,
+			"peers": []map[string]any{
+				{"rank": 0, "role": "head", "sandbox_id": "sb_grp_0", "fabric_ip": "198.51.100.10"},
+				{"rank": 1, "role": "worker", "sandbox_id": "sb_grp_1", "fabric_ip": "198.51.100.11"},
+			},
+			"members": []map[string]any{
+				sampleBox("sb_grp_0", "running", "gateway"),
+				sampleBox("sb_grp_1", "running", "gateway"),
+			},
+		})
+
+	case r.Method == http.MethodDelete && r.URL.Path == "/v1/groups/grp_123":
+		mg.mu.Lock()
+		mg.lastGroupDeleted = "grp_123"
+		mg.mu.Unlock()
+		writeResp(http.StatusOK, map[string]any{
+			"group_id": "grp_123",
+			"results": []map[string]any{
+				{"sandbox_id": "sb_grp_0", "state": "terminating"},
+				{"sandbox_id": "sb_grp_1", "state": "terminating"},
 			},
 		})
 
@@ -1255,5 +1395,217 @@ func TestBoxCreateInteractiveGPUSelect(t *testing.T) {
 	mg.mu.Unlock()
 	if _, _, err := runCLIWithInput(t, "1\n1\n", "box", "create", "--gpu", "select", "--no-wait"); err == nil || !strings.Contains(err.Error(), "no GPUs currently available") {
 		t.Fatalf("expected no GPUs currently available error, got: %v", err)
+	}
+}
+
+func TestGroupCommands(t *testing.T) {
+	mg := newMockGateway(t)
+	setupCLIEnv(t, mg.server.URL, testAPIKey)
+
+	// 1. Homogeneous group create (human table output + request body verification).
+	out, _, err := runCLI(t, "group", "create",
+		"--name", "train-2n",
+		"--nodes", "2",
+		"--gpu", "rtx5080:2",
+		"--cores", "8",
+		"--memory", "32GiB",
+		"--disk", "100GiB",
+		"--life", "4h",
+		"--fail-fast",
+	)
+	if err != nil {
+		t.Fatalf("group create failed: %v", err)
+	}
+	for _, want := range []string{
+		"Group ID:", "grp_123",
+		"Fabric Group:", "fg_sg_01",
+		"World Size:", "2",
+		"Master:", "198.51.100.10:29500",
+		"RANK", "ROLE", "BOX ID", "FABRIC IP", "STATE",
+		"sb_grp_0", "198.51.100.10", "sb_grp_1", "198.51.100.11", "running",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("group create output missing %q:\n%s", want, out)
+		}
+	}
+	var createPayload struct {
+		Name     string `json:"name"`
+		FailFast *bool  `json:"fail_fast"`
+		Roles    []struct {
+			Role  string `json:"role"`
+			Count int    `json:"count"`
+			Spec  struct {
+				Accelerator *struct {
+					Model string `json:"model"`
+					Count int    `json:"count"`
+				} `json:"accelerator"`
+				Cpu *struct {
+					Vcpus    int   `json:"vcpus"`
+					MemoryMb int64 `json:"memory_mb"`
+				} `json:"cpu"`
+				DiskMb int64  `json:"disk_mb"`
+				Life   string `json:"life"`
+			} `json:"spec"`
+		} `json:"roles"`
+	}
+	mg.mu.Lock()
+	rawCreate := mg.lastGroupCreate
+	mg.mu.Unlock()
+	if err := json.Unmarshal(rawCreate, &createPayload); err != nil {
+		t.Fatalf("unmarshal group create body: %v (raw=%s)", err, rawCreate)
+	}
+	if createPayload.Name != "train-2n" || createPayload.FailFast == nil || !*createPayload.FailFast || len(createPayload.Roles) != 1 {
+		t.Fatalf("unexpected homogeneous create payload: %+v", createPayload)
+	}
+	r0 := createPayload.Roles[0]
+	if r0.Role != "worker" || r0.Count != 2 || r0.Spec.Accelerator == nil || r0.Spec.Accelerator.Model != "rtx5080" || r0.Spec.Accelerator.Count != 2 || r0.Spec.Cpu == nil || r0.Spec.Cpu.Vcpus != 8 || r0.Spec.Cpu.MemoryMb != 32768 || r0.Spec.DiskMb != 102400 || r0.Spec.Life != "4h" {
+		t.Fatalf("unexpected homogeneous role spec: %+v", r0)
+	}
+
+	// 2. Heterogeneous group create via --spec-file.
+	specPath := filepath.Join(t.TempDir(), "hetero.json")
+	specJSON := `{
+		"name": "rl-hetero",
+		"fail_fast": true,
+		"roles": [
+			{"role": "head", "count": 1, "spec": {"cpu": {"vcpus": 4, "memory_mb": 8192}}},
+			{"role": "worker", "count": 2, "spec": {"accelerator": {"model": "rtx5080", "count": 1}}}
+		]
+	}`
+	if err := os.WriteFile(specPath, []byte(specJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err = runCLI(t, "groups", "create", "--spec-file", specPath, "--json")
+	if err != nil {
+		t.Fatalf("group create --spec-file failed: %v", err)
+	}
+	if !strings.Contains(out, `"world_size": 3`) || !strings.Contains(out, `"head"`) || !strings.Contains(out, `"worker"`) {
+		t.Fatalf("unexpected heterogeneous group create JSON:\n%s", out)
+	}
+	mg.mu.Lock()
+	rawCreate = mg.lastGroupCreate
+	mg.mu.Unlock()
+	createPayload.Roles = nil
+	if err := json.Unmarshal(rawCreate, &createPayload); err != nil {
+		t.Fatalf("unmarshal heterogeneous create body: %v", err)
+	}
+	if len(createPayload.Roles) != 2 || createPayload.Roles[0].Role != "head" || createPayload.Roles[0].Count != 1 || createPayload.Roles[1].Role != "worker" || createPayload.Roles[1].Count != 2 {
+		t.Fatalf("unexpected heterogeneous roles payload: %+v", createPayload.Roles)
+	}
+
+	// Reject combining --spec-file with --nodes.
+	if _, _, err := runCLI(t, "group", "create", "--spec-file", specPath, "--nodes", "2"); err == nil {
+		t.Fatal("expected error when combining --spec-file and --nodes")
+	}
+
+	// 3. group ls (with --project and --json).
+	out, _, err = runCLI(t, "group", "ls", "--project", "ml-lab")
+	if err != nil {
+		t.Fatalf("group ls failed: %v", err)
+	}
+	for _, want := range []string{"GROUP ID", "grp_123", "train-2n", "fg_sg_01", "198.51.100.10:29500"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("group ls output missing %q:\n%s", want, out)
+		}
+	}
+	mg.mu.Lock()
+	gotProj := mg.lastGroupsProject
+	mg.mu.Unlock()
+	if gotProj != "ml-lab" {
+		t.Fatalf("group ls sent project=%q, want ml-lab", gotProj)
+	}
+	out, _, err = runCLI(t, "group", "ls", "--json")
+	if err != nil || !strings.Contains(out, `"grp_123"`) {
+		t.Fatalf("group ls --json failed: err=%v out=%s", err, out)
+	}
+
+	// 4. group get (human summary + --json).
+	out, _, err = runCLI(t, "group", "get", "grp_123")
+	if err != nil {
+		t.Fatalf("group get failed: %v", err)
+	}
+	for _, want := range []string{"Group ID:", "grp_123", "fg_sg_01", "198.51.100.10:29500", "head", "worker", "sb_grp_0", "sb_grp_1"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("group get output missing %q:\n%s", want, out)
+		}
+	}
+	out, _, err = runCLI(t, "group", "get", "grp_123", "--json")
+	if err != nil || !strings.HasPrefix(strings.TrimSpace(out), "{") || !strings.Contains(out, `"grp_123"`) {
+		t.Fatalf("group get --json failed: err=%v out=%s", err, out)
+	}
+
+	// 5. group exec --all (parallel execution + distributed env injection + [rank-N] prefixes).
+	out, _, err = runCLI(t, "group", "exec", "grp_123", "--all", "--", "python", "train.py")
+	if err != nil {
+		t.Fatalf("group exec --all failed: %v", err)
+	}
+	if !strings.Contains(out, "[rank-0] hello from sb_grp_0") || !strings.Contains(out, "[rank-1] hello from sb_grp_1") {
+		t.Fatalf("expected rank-prefixed output for both members, got:\n%s", out)
+	}
+	mg.mu.Lock()
+	env0 := mg.execEnvsBySandbox["sb_grp_0"]
+	env1 := mg.execEnvsBySandbox["sb_grp_1"]
+	mg.mu.Unlock()
+	for idx, tc := range []struct {
+		env  map[string]string
+		rank string
+		role string
+	}{
+		{env0, "0", "head"},
+		{env1, "1", "worker"},
+	} {
+		wantVars := map[string]string{
+			"RSIBOX_GROUP_ID":   "grp_123",
+			"RSIBOX_ROLE":       tc.role,
+			"RSIBOX_RANK":       tc.rank,
+			"RSIBOX_WORLD_SIZE": "2",
+			"MASTER_ADDR":       "198.51.100.10",
+			"MASTER_PORT":       "29500",
+		}
+		for k, want := range wantVars {
+			if tc.env[k] != want {
+				t.Fatalf("member %d env[%q] = %q, want %q (all=%+v)", idx, k, tc.env[k], want, tc.env)
+			}
+		}
+	}
+
+	// group exec --role filters to matching role only.
+	out, _, err = runCLI(t, "group", "exec", "grp_123", "--role", "worker", "--", "hostname")
+	if err != nil {
+		t.Fatalf("group exec --role failed: %v", err)
+	}
+	if strings.Contains(out, "[rank-0]") || !strings.Contains(out, "[rank-1] hello from sb_grp_1") {
+		t.Fatalf("group exec --role worker unexpected output:\n%s", out)
+	}
+
+	// group exec returns non-zero when any member fails.
+	mg.mu.Lock()
+	mg.execExitBySandbox["sb_grp_1"] = 42
+	mg.mu.Unlock()
+	_, _, err = runCLI(t, "group", "exec", "grp_123", "--all", "--", "false")
+	var ee *exitError
+	if !errors.As(err, &ee) || ee.code != 42 {
+		t.Fatalf("expected exitError code 42 when rank-1 fails, got: %v", err)
+	}
+
+	// 6. group stop calls DELETE /v1/groups/{id}.
+	out, _, err = runCLI(t, "group", "stop", "grp_123")
+	if err != nil {
+		t.Fatalf("group stop failed: %v", err)
+	}
+	for _, want := range []string{"BOX ID", "STATE", "sb_grp_0", "sb_grp_1", "terminating"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("group stop output missing %q:\n%s", want, out)
+		}
+	}
+	mg.mu.Lock()
+	deletedID := mg.lastGroupDeleted
+	mg.mu.Unlock()
+	if deletedID != "grp_123" {
+		t.Fatalf("deleted group ID = %q, want grp_123", deletedID)
+	}
+	out, _, err = runCLI(t, "group", "stop", "grp_123", "--json")
+	if err != nil || !strings.Contains(out, `"grp_123"`) || !strings.Contains(out, `"terminating"`) {
+		t.Fatalf("group stop --json failed: err=%v out=%s", err, out)
 	}
 }
