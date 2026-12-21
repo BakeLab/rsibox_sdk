@@ -1,15 +1,82 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
-	"github.com/BakeLab/inf_rsibox_sdk/go/gen"
+	rsibox "github.com/BakeLab/inf_rsibox_sdk/go"
 	"github.com/spf13/cobra"
 )
+
+func resolveProjectSlug(ctx context.Context, c *rsibox.Client, a *app, explicit string) (string, error) {
+	slug := strings.TrimSpace(explicit)
+	if slug == "" && a.project != "" {
+		slug = strings.TrimSpace(a.project)
+	}
+	if slug == "" {
+		if envProj := strings.TrimSpace(os.Getenv("RSIBOX_PROJECT")); envProj != "" {
+			slug = envProj
+		}
+	}
+	if slug == "" && c.Project() != "" {
+		slug = c.Project()
+	}
+	if slug == "" {
+		projects, err := c.ListProjects(ctx)
+		if err != nil {
+			return "", err
+		}
+		if len(projects.Items) == 0 {
+			return "", errors.New("no projects accessible to this credential")
+		}
+		slug = projects.Items[0].Slug
+		for _, p := range projects.Items {
+			if p.Slug == "default" {
+				slug = p.Slug
+				break
+			}
+		}
+	}
+	if !projectSlugRe.MatchString(slug) {
+		return "", fmt.Errorf("invalid project slug %q", slug)
+	}
+	return slug, nil
+}
+
+func gpusCommand(a *app) *cobra.Command {
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:     "gpus",
+		Aliases: []string{"gpu"},
+		Short:   "Show currently available GPUs and live capacity for a project",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			c, err := a.client()
+			if err != nil {
+				return err
+			}
+			slug, err := resolveProjectSlug(cmd.Context(), c, a, "")
+			if err != nil {
+				return err
+			}
+			offers, err := c.GetProjectOffersDetail(cmd.Context(), slug)
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return writeJSON(cmd.OutOrStdout(), offers)
+			}
+			return printAvailableGPUs(cmd.OutOrStdout(), offers)
+		},
+	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output GPU availability and offers as JSON")
+	return cmd
+}
 
 func projectCommand(a *app) *cobra.Command {
 	root := &cobra.Command{
@@ -102,36 +169,15 @@ func projectCommand(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			slug := ""
+			explicit := ""
 			if len(args) == 1 {
-				slug = strings.TrimSpace(args[0])
-			} else if a.project != "" {
-				slug = a.project
-			} else if envProj := strings.TrimSpace(os.Getenv("RSIBOX_PROJECT")); envProj != "" {
-				slug = envProj
-			} else if c.Project() != "" {
-				slug = c.Project()
+				explicit = args[0]
 			}
-			if slug == "" {
-				projects, err := c.ListProjects(cmd.Context())
-				if err != nil {
-					return err
-				}
-				if len(projects.Items) == 0 {
-					return errors.New("no projects accessible to this credential")
-				}
-				slug = projects.Items[0].Slug
-				for _, p := range projects.Items {
-					if p.Slug == "default" {
-						slug = p.Slug
-						break
-					}
-				}
+			slug, err := resolveProjectSlug(cmd.Context(), c, a, explicit)
+			if err != nil {
+				return err
 			}
-			if !projectSlugRe.MatchString(slug) {
-				return fmt.Errorf("invalid project slug %q", slug)
-			}
-			offers, err := c.GetProjectOffers(cmd.Context(), slug)
+			offers, err := c.GetProjectOffersDetail(cmd.Context(), slug)
 			if err != nil {
 				return err
 			}
@@ -147,11 +193,56 @@ func projectCommand(a *app) *cobra.Command {
 	return root
 }
 
-func printProjectOffers(w io.Writer, offers gen.ProjectOffersResponse) error {
+func formatCreditsPerHour(v *float64) string {
+	if v == nil {
+		return "-"
+	}
+	return fmt.Sprintf("%.2f", *v)
+}
+
+func printGPUTable(w io.Writer, gpus rsibox.ProjectGPUOffersDetail) error {
+	headers := []string{"MODEL", "LABEL", "FREE / TOTAL", "MAX/NODE", "NODES", "CREDITS/HR"}
+	if len(gpus.Available) > 0 {
+		rows := make([][]string, 0, len(gpus.Available))
+		for _, g := range gpus.Available {
+			rows = append(rows, []string{
+				g.Model,
+				dash(g.Label),
+				fmt.Sprintf("%d / %d", g.FreeGPUs, g.TotalGPUs),
+				strconv.Itoa(g.MaxPerNode),
+				strconv.Itoa(g.AvailableNodes),
+				formatCreditsPerHour(g.CreditsPerHour),
+			})
+		}
+		return writeTable(w, headers, rows)
+	}
+	rows := make([][]string, 0, len(gpus.Models))
+	for _, model := range gpus.Models {
+		rows = append(rows, []string{model, "-", "-", "-", "-", "-"})
+	}
+	return writeTable(w, headers, rows)
+}
+
+func printAvailableGPUs(w io.Writer, offers rsibox.ProjectOffersDetail) error {
+	if len(offers.Gpus.Available) == 0 && len(offers.Gpus.Models) == 0 {
+		_, err := fmt.Fprintf(w, "No GPUs available for project %s\n", offers.Project)
+		return err
+	}
+	return printGPUTable(w, offers.Gpus)
+}
+
+func printProjectOffers(w io.Writer, offers rsibox.ProjectOffersDetail) error {
 	if _, err := fmt.Fprintf(w, "Project: %s\n", offers.Project); err != nil {
 		return err
 	}
-	if len(offers.Gpus.Offered) == 0 {
+	if len(offers.Gpus.Available) > 0 {
+		if _, err := fmt.Fprintln(w, "Available GPUs:"); err != nil {
+			return err
+		}
+		if err := printGPUTable(w, offers.Gpus); err != nil {
+			return err
+		}
+	} else if len(offers.Gpus.Offered) == 0 {
 		if _, err := fmt.Fprintln(w, "Offered GPUs: none"); err != nil {
 			return err
 		}

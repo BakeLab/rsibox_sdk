@@ -41,6 +41,7 @@ type mockGateway struct {
 	uploadedFiles     map[string][]byte
 	execCalls         int
 	sandboxWaitDone   bool
+	availableGPUs     []map[string]any
 }
 
 func newMockGateway(t *testing.T) *mockGateway {
@@ -162,16 +163,23 @@ func (mg *mockGateway) handle(w http.ResponseWriter, r *http.Request) {
 
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/projects/") && strings.HasSuffix(r.URL.Path, "/offers"):
 		slug := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/projects/"), "/offers")
+		gpusResp := map[string]any{
+			"classes": []string{"cuda"},
+			"models":  []string{"rtx5080"},
+			"offered": []string{"rtx5080"},
+			"per_gpu_limits": []map[string]any{
+				{"vcpus": 16, "memory_mb": 65536, "disk_mb": 204800},
+			},
+		}
+		mg.mu.Lock()
+		avail := mg.availableGPUs
+		mg.mu.Unlock()
+		if avail != nil {
+			gpusResp["available"] = avail
+		}
 		writeResp(http.StatusOK, map[string]any{
 			"project": slug,
-			"gpus": map[string]any{
-				"classes": []string{"cuda"},
-				"models":  []string{"rtx5080"},
-				"offered": []string{"rtx5080"},
-				"per_gpu_limits": []map[string]any{
-					{"vcpus": 16, "memory_mb": 65536, "disk_mb": 204800},
-				},
-			},
+			"gpus":    gpusResp,
 			"limits": map[string]any{
 				"max_sandboxes":    10,
 				"max_accelerators": 4,
@@ -383,6 +391,18 @@ func runCLI(t *testing.T, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
 	cmd := newRootCmd()
 	var outBuf, errBuf bytes.Buffer
+	cmd.SetOut(&outBuf)
+	cmd.SetErr(&errBuf)
+	cmd.SetArgs(args)
+	err = cmd.Execute()
+	return outBuf.String(), errBuf.String(), err
+}
+
+func runCLIWithInput(t *testing.T, stdin string, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
+	cmd := newRootCmd()
+	var outBuf, errBuf bytes.Buffer
+	cmd.SetIn(strings.NewReader(stdin))
 	cmd.SetOut(&outBuf)
 	cmd.SetErr(&errBuf)
 	cmd.SetArgs(args)
@@ -1020,5 +1040,220 @@ func TestBoxCreateGPUAndPackageSet(t *testing.T) {
 
 	if _, _, err := runCLI(t, "box", "package-set", "sb_123", "unknown"); err == nil {
 		t.Fatal("expected error for unsupported package-set preset")
+	}
+}
+
+func TestGPUsCommandAndOffersTable(t *testing.T) {
+	mg := newMockGateway(t)
+	setupCLIEnv(t, mg.server.URL, testAPIKey)
+
+	// Fallback when gateway does not return gpus.available.
+	out, _, err := runCLI(t, "gpus", "--project", "ml-lab")
+	if err != nil {
+		t.Fatalf("gpus fallback failed: %v", err)
+	}
+	for _, want := range []string{"MODEL", "LABEL", "FREE / TOTAL", "MAX/NODE", "NODES", "CREDITS/HR", "rtx5080"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("gpus fallback output missing %q:\n%s", want, out)
+		}
+	}
+
+	out, _, err = runCLI(t, "gpus", "--json", "--project", "ml-lab")
+	if err != nil {
+		t.Fatalf("gpus --json fallback failed: %v", err)
+	}
+	var fallbackOffers map[string]any
+	if err := json.Unmarshal([]byte(out), &fallbackOffers); err != nil {
+		t.Fatalf("parse gpus --json fallback: %v", err)
+	}
+	if fallbackOffers["project"] != "ml-lab" {
+		t.Fatalf("fallback offers.project = %v, want ml-lab", fallbackOffers["project"])
+	}
+
+	// Enriched gateway with gpus.available.
+	mg.mu.Lock()
+	mg.availableGPUs = []map[string]any{
+		{
+			"model":            "rtxpro6000",
+			"label":            "Nvidia RTX PRO 6000",
+			"class":            "cuda",
+			"free_gpus":        14,
+			"total_gpus":       32,
+			"max_per_node":     8,
+			"available_nodes":  3,
+			"credits_per_hour": 3.38,
+		},
+		{
+			"model":            "rtx5080",
+			"label":            "Nvidia RTX 5080",
+			"class":            "cuda",
+			"free_gpus":        4,
+			"total_gpus":       8,
+			"max_per_node":     4,
+			"available_nodes":  1,
+			"credits_per_hour": 1.20,
+		},
+	}
+	mg.mu.Unlock()
+
+	out, _, err = runCLI(t, "gpus", "--project", "ml-lab")
+	if err != nil {
+		t.Fatalf("gpus failed: %v", err)
+	}
+	for _, want := range []string{
+		"MODEL", "LABEL", "FREE / TOTAL", "MAX/NODE", "NODES", "CREDITS/HR",
+		"rtxpro6000", "Nvidia RTX PRO 6000", "14 / 32", "8", "3", "3.38",
+		"rtx5080", "Nvidia RTX 5080", "4 / 8", "1.20",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("gpus table missing %q:\n%s", want, out)
+		}
+	}
+
+	out, _, err = runCLI(t, "gpus", "--json", "--project", "ml-lab")
+	if err != nil {
+		t.Fatalf("gpus --json failed: %v", err)
+	}
+	var enriched struct {
+		Project string `json:"project"`
+		Gpus    struct {
+			Available []struct {
+				Model          string  `json:"model"`
+				FreeGPUs       int     `json:"free_gpus"`
+				MaxPerNode     int     `json:"max_per_node"`
+				CreditsPerHour float64 `json:"credits_per_hour"`
+			} `json:"available"`
+		} `json:"gpus"`
+	}
+	if err := json.Unmarshal([]byte(out), &enriched); err != nil {
+		t.Fatalf("parse gpus --json: %v", err)
+	}
+	if enriched.Project != "ml-lab" || len(enriched.Gpus.Available) != 2 || enriched.Gpus.Available[0].Model != "rtxpro6000" || enriched.Gpus.Available[0].FreeGPUs != 14 {
+		t.Fatalf("unexpected gpus --json payload: %+v", enriched)
+	}
+
+	// project offers human output uses the upgraded table when gpus.available is present.
+	out, _, err = runCLI(t, "project", "offers", "ml-lab")
+	if err != nil {
+		t.Fatalf("project offers failed: %v", err)
+	}
+	for _, want := range []string{"Project: ml-lab", "Available GPUs:", "rtxpro6000", "14 / 32", "3.38", "Limits:"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("project offers output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestBoxCreateInteractiveGPUSelect(t *testing.T) {
+	mg := newMockGateway(t)
+	mg.mu.Lock()
+	mg.availableGPUs = []map[string]any{
+		{
+			"model":            "rtxpro6000",
+			"label":            "Nvidia RTX PRO 6000",
+			"class":            "cuda",
+			"free_gpus":        14,
+			"total_gpus":       32,
+			"max_per_node":     8,
+			"available_nodes":  3,
+			"credits_per_hour": 3.38,
+		},
+		{
+			"model":            "rtx5080",
+			"label":            "Nvidia RTX 5080",
+			"class":            "cuda",
+			"free_gpus":        4,
+			"total_gpus":       8,
+			"max_per_node":     4,
+			"available_nodes":  1,
+			"credits_per_hour": 1.20,
+		},
+	}
+	mg.mu.Unlock()
+	setupCLIEnv(t, mg.server.URL, testAPIKey)
+
+	// Interactive --gpu select picks model 1 with count 2.
+	out, errOut, err := runCLIWithInput(t, "1\n2\n", "box", "create", "--gpu", "select", "--no-wait", "--json")
+	if err != nil {
+		t.Fatalf("box create --gpu select failed: %v (stderr=%s)", err, errOut)
+	}
+	for _, want := range []string{"1)", "rtxpro6000", "14/32 free", "max 8/node", "3.38 credits/hr", "Selected GPU: rtxpro6000:2"} {
+		if !strings.Contains(errOut, want) {
+			t.Fatalf("interactive stderr missing %q:\n%s", want, errOut)
+		}
+	}
+	if !strings.HasPrefix(strings.TrimSpace(out), "{") || !strings.Contains(out, `"sb_new_1"`) {
+		t.Fatalf("expected clean JSON on stdout, got:\n%s", out)
+	}
+	mg.mu.Lock()
+	raw := mg.lastCreateBody
+	mg.mu.Unlock()
+	var req struct {
+		Spec struct {
+			Accelerator *struct {
+				Model string `json:"model"`
+				Count int    `json:"count"`
+			} `json:"accelerator"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		t.Fatalf("unmarshal create body: %v (raw=%s)", err, raw)
+	}
+	if req.Spec.Accelerator == nil || req.Spec.Accelerator.Model != "rtxpro6000" || req.Spec.Accelerator.Count != 2 {
+		t.Fatalf("sent accelerator=%+v, want model=rtxpro6000 count=2", req.Spec.Accelerator)
+	}
+
+	// Interactive --gpu ? picks model 2 with default count 1.
+	mg.mu.Lock()
+	mg.lastCreateBody = nil
+	mg.mu.Unlock()
+	_, _, err = runCLIWithInput(t, "2\n", "box", "create", "--gpu", "?", "--no-wait", "--json")
+	if err != nil {
+		t.Fatalf("box create --gpu ? failed: %v", err)
+	}
+	mg.mu.Lock()
+	raw = mg.lastCreateBody
+	mg.mu.Unlock()
+	req.Spec.Accelerator = nil
+	if err := json.Unmarshal(raw, &req); err != nil {
+		t.Fatalf("unmarshal create body: %v (raw=%s)", err, raw)
+	}
+	if req.Spec.Accelerator == nil || req.Spec.Accelerator.Model != "rtx5080" || req.Spec.Accelerator.Count != 1 {
+		t.Fatalf("sent accelerator=%+v, want model=rtx5080 count=1", req.Spec.Accelerator)
+	}
+
+	// Invalid / empty inputs fail cleanly.
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{"empty", ""},
+		{"out-of-range-model", "9\n"},
+		{"non-numeric-model", "abc\n"},
+		{"excessive-count", "1\n99\n"},
+		{"invalid-count", "1\n0\n"},
+	} {
+		if _, _, err := runCLIWithInput(t, tc.input, "box", "create", "--gpu", "select", "--no-wait"); err == nil {
+			t.Fatalf("case %s: expected error for input %q", tc.name, tc.input)
+		}
+	}
+
+	// No free GPUs fails cleanly.
+	mg.mu.Lock()
+	mg.availableGPUs = []map[string]any{
+		{
+			"model":            "rtxpro6000",
+			"label":            "Nvidia RTX PRO 6000",
+			"class":            "cuda",
+			"free_gpus":        0,
+			"total_gpus":       32,
+			"max_per_node":     8,
+			"available_nodes":  0,
+			"credits_per_hour": 3.38,
+		},
+	}
+	mg.mu.Unlock()
+	if _, _, err := runCLIWithInput(t, "1\n1\n", "box", "create", "--gpu", "select", "--no-wait"); err == nil || !strings.Contains(err.Error(), "no GPUs currently available") {
+		t.Fatalf("expected no GPUs currently available error, got: %v", err)
 	}
 }

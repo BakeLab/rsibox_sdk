@@ -83,6 +83,7 @@ func newRootCmd() *cobra.Command {
 		logoutCommand(),
 		doctorCommand(a),
 		projectCommand(a),
+		gpusCommand(a),
 		boxCommand(a),
 		datasetsCommand(a),
 		enrollCommand(a),
