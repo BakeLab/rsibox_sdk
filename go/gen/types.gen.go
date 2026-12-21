@@ -984,11 +984,11 @@ type SetSandboxNetworkJSONRequestBody = SandboxNetworkRequest
 // CreateSandboxPortConnectionJSONRequestBody defines body for CreateSandboxPortConnection for application/json ContentType.
 type CreateSandboxPortConnectionJSONRequestBody = PortConnectionRequest
 
+// ImportDatasetJSONRequestBody defines body for ImportDataset for application/json ContentType.
+type ImportDatasetJSONRequestBody = ImportDatasetRequest
+
 // CreateNodeEnrollTicketJSONRequestBody defines body for CreateNodeEnrollTicket for application/json ContentType.
 type CreateNodeEnrollTicketJSONRequestBody = CreateNodeEnrollTicketRequest
 
 // SetNodeProjectsJSONRequestBody defines body for SetNodeProjects for application/json ContentType.
 type SetNodeProjectsJSONRequestBody = SetNodeProjectsRequest
-
-// ImportDatasetJSONRequestBody defines body for ImportDataset for application/json ContentType.
-type ImportDatasetJSONRequestBody = ImportDatasetRequest
