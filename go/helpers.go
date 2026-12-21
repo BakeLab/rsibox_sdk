@@ -265,10 +265,15 @@ func WithPackageSetStderr(w io.Writer) PackageSetOption {
 	return func(o *packageSetOptions) { o.stderr = w }
 }
 
-// PackageSet installs a base package set inside a running sandbox-vm as root,
+// PackageSet installs a base package set (e.g. "gpu", "docker", or the
+// backward-compatible alias "accelerator") inside a running sandbox-vm as root,
 // temporarily enabling package mirror egress when needed and restoring the
 // original network policy afterward.
 func (c *Client) PackageSet(ctx context.Context, sandboxID, preset string, opts ...PackageSetOption) (res RunResult, err error) {
+	guestPreset := preset
+	if guestPreset == "gpu" {
+		guestPreset = "accelerator"
+	}
 	po := packageSetOptions{timeoutS: 1800}
 	for _, opt := range opts {
 		if opt != nil {
@@ -303,7 +308,7 @@ func (c *Client) PackageSet(ctx context.Context, sandboxID, preset string, opts 
 		runOpts = append(runOpts, WithStderr(po.stderr))
 	}
 	execReq := gen.ExecSandboxRequest{
-		Cmd:      []string{"bb-guest-agent", "package-set", preset},
+		Cmd:      []string{"bb-guest-agent", "package-set", guestPreset},
 		User:     Ptr("root"),
 		TimeoutS: Ptr(po.timeoutS),
 	}

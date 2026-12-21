@@ -1243,8 +1243,9 @@ export class RsiboxClient {
         origHosts.includes("*") ||
         required.every((h) => origHosts.includes(h)));
 
+    const guestPreset = preset === "gpu" ? "accelerator" : preset;
     const execReq: ExecSandboxRequest = {
-      cmd: ["bb-guest-agent", "package-set", preset],
+      cmd: ["bb-guest-agent", "package-set", guestPreset],
       user: "root",
       timeout_s: opts?.timeoutS ?? 1800,
     };

@@ -15,6 +15,7 @@ import (
 	"net/textproto"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -561,20 +562,37 @@ func TestRetriesErrorsAndHelpers(t *testing.T) {
 		t.Fatalf("RunCommand: %+v, %v", res, err)
 	}
 
-	gw.mu.Lock()
-	gw.execPolls = 0
-	gw.sandboxNetwork = gen.None
-	gw.sandboxHosts = nil
-	gw.mu.Unlock()
-	pkgRes, err := c.PackageSet(ctx, "sb_1", "accelerator")
-	if err != nil || pkgRes.ExitCode == nil || *pkgRes.ExitCode != 0 {
-		t.Fatalf("PackageSet: %+v, %v", pkgRes, err)
-	}
-	gw.mu.Lock()
-	restoredNet := gw.sandboxNetwork
-	gw.mu.Unlock()
-	if restoredNet != gen.None {
-		t.Fatalf("PackageSet did not restore network to none, got %q", restoredNet)
+	for _, preset := range []string{"gpu", "accelerator"} {
+		gw.mu.Lock()
+		gw.execPolls = 0
+		gw.sandboxNetwork = gen.None
+		gw.sandboxHosts = nil
+		reqStart := len(gw.requests)
+		gw.mu.Unlock()
+		pkgRes, err := c.PackageSet(ctx, "sb_1", preset)
+		if err != nil || pkgRes.ExitCode == nil || *pkgRes.ExitCode != 0 {
+			t.Fatalf("PackageSet(%q): %+v, %v", preset, pkgRes, err)
+		}
+		gw.mu.Lock()
+		restoredNet := gw.sandboxNetwork
+		var execBody []byte
+		for _, r := range gw.requests[reqStart:] {
+			if r.method == http.MethodPost && r.path == "/compute/v1/sandboxes/sb_1/exec" {
+				execBody = r.body
+			}
+		}
+		gw.mu.Unlock()
+		if restoredNet != gen.None {
+			t.Fatalf("PackageSet(%q) did not restore network to none, got %q", preset, restoredNet)
+		}
+		var execReq gen.ExecSandboxRequest
+		if err := json.Unmarshal(execBody, &execReq); err != nil {
+			t.Fatalf("unmarshal PackageSet(%q) exec request: %v", preset, err)
+		}
+		wantCmd := []string{"bb-guest-agent", "package-set", "accelerator"}
+		if !slices.Equal(execReq.Cmd, wantCmd) {
+			t.Fatalf("PackageSet(%q) sent cmd %v, want %v", preset, execReq.Cmd, wantCmd)
+		}
 	}
 
 	// Corrupt / truncated download receipt and bad upload receipt must fail

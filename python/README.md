@@ -56,7 +56,7 @@ rsibox doctor                # Verify configuration, auth, API health, and proje
 rsibox project list          # List accessible projects
 rsibox project offers        # Inspect available GPU models and limits
 
-rsibox box create --accelerator rtx5080:1 --cores 4 --memory 16GiB --disk 50GiB
+rsibox box create --gpu rtx5080:1 --cores 4 --memory 16GiB --disk 50GiB
 rsibox box ls
 rsibox box exec <BOX_ID> -- nvidia-smi
 ```
