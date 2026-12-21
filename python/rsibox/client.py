@@ -1410,7 +1410,7 @@ class RsiboxClient:
         on_stdout: Callable[[str], None] | None = None,
         on_stderr: Callable[[str], None] | None = None,
     ) -> RunResult:
-        """Install a base package set, temporarily enabling mirror egress when needed."""
+        """Install a base package set (``gpu``, ``docker``, or alias ``accelerator``), temporarily enabling mirror egress when needed."""
         box = self.get_sandbox(sandbox_id)
         if box["state"] != "running" or box["spec"]["runtime"] != "sandbox-vm":
             raise RuntimeError("package_set requires a running sandbox-vm")
@@ -1427,7 +1427,8 @@ class RsiboxClient:
             or all(host in orig_hosts for host in required)
         )
 
-        cmd = ["bb-guest-agent", "package-set", preset]
+        guest_preset = "accelerator" if preset == "gpu" else preset
+        cmd = ["bb-guest-agent", "package-set", guest_preset]
         if already_ok:
             return self.run(
                 sandbox_id,

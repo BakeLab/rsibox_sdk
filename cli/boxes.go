@@ -27,7 +27,7 @@ func parseAcceleratorSpec(raw string) (*gen.AcceleratorRequest, error) {
 	if idx := strings.LastIndex(s, ":"); idx != -1 {
 		n, err := strconv.Atoi(s[idx+1:])
 		if err != nil || n < 1 {
-			return nil, fmt.Errorf("invalid accelerator count in %q", raw)
+			return nil, fmt.Errorf("invalid GPU count in %q", raw)
 		}
 		count = n
 		target = s[:idx]
@@ -38,11 +38,11 @@ func parseAcceleratorSpec(raw string) (*gen.AcceleratorRequest, error) {
 		case gen.Cuda, gen.Rocm, gen.Xpu, gen.Mps:
 			return &gen.AcceleratorRequest{Class: &cls, Count: &count}, nil
 		default:
-			return nil, fmt.Errorf("unsupported accelerator class %q (expected cuda, rocm, xpu, or mps)", cls)
+			return nil, fmt.Errorf("unsupported GPU class %q (expected cuda, rocm, xpu, or mps)", cls)
 		}
 	}
 	if target == "" {
-		return nil, fmt.Errorf("invalid accelerator %q", raw)
+		return nil, fmt.Errorf("invalid GPU spec %q", raw)
 	}
 	return &gen.AcceleratorRequest{Model: &target, Count: &count}, nil
 }
@@ -75,6 +75,7 @@ func boxCommand(a *app) *cobra.Command {
 func boxCreateCmd(a *app) *cobra.Command {
 	var (
 		name           string
+		gpu            string
 		accelerator    string
 		cores          int
 		memorySpec     string
@@ -95,8 +96,15 @@ func boxCreateCmd(a *app) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			spec := &gen.SandboxSpecRequest{}
 
-			if accelerator != "" {
-				acc, err := parseAcceleratorSpec(accelerator)
+			if cmd.Flags().Changed("gpu") && cmd.Flags().Changed("accelerator") {
+				return errors.New("cannot specify both --gpu and --accelerator")
+			}
+			gpuSpec := gpu
+			if gpuSpec == "" {
+				gpuSpec = accelerator
+			}
+			if gpuSpec != "" {
+				acc, err := parseAcceleratorSpec(gpuSpec)
 				if err != nil {
 					return err
 				}
@@ -198,7 +206,8 @@ func boxCreateCmd(a *app) *cobra.Command {
 	}
 	fs := cmd.Flags()
 	fs.StringVar(&name, "name", "", "Sandbox name")
-	fs.StringVar(&accelerator, "accelerator", "", "GPU spec: MODEL[:COUNT] or class=cuda|rocm|xpu|mps[:COUNT]")
+	fs.StringVar(&gpu, "gpu", "", "GPU spec: MODEL[:COUNT] or class=cuda|rocm|xpu|mps[:COUNT]")
+	fs.StringVar(&accelerator, "accelerator", "", "Alias for --gpu")
 	fs.IntVar(&cores, "cores", 0, "Number of vCPUs")
 	fs.StringVar(&memorySpec, "memory", "", "Memory capacity (e.g. 8GiB, 4096MiB)")
 	fs.StringVar(&diskSpec, "disk", "", "Disk capacity (e.g. 50GiB, 100GB)")
@@ -797,14 +806,14 @@ func boxNetworkCmd(a *app) *cobra.Command {
 func boxPackageSetCmd(a *app) *cobra.Command {
 	var timeoutSpec string
 	cmd := &cobra.Command{
-		Use:       "package-set <BOX> <accelerator|docker>",
+		Use:       "package-set <BOX> <gpu|docker>",
 		Short:     "Install a base package set inside a running sandbox-vm",
 		Args:      cobra.ExactArgs(2),
-		ValidArgs: []string{"accelerator", "docker"},
+		ValidArgs: []string{"gpu", "docker", "accelerator"},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			boxID, preset := args[0], args[1]
-			if preset != "accelerator" && preset != "docker" {
-				return fmt.Errorf("unsupported package set %q (expected accelerator or docker)", preset)
+			if preset != "gpu" && preset != "accelerator" && preset != "docker" {
+				return fmt.Errorf("unsupported package set %q (expected gpu or docker)", preset)
 			}
 			timeoutS, err := parseTimeoutSeconds(timeoutSpec)
 			if err != nil {

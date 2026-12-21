@@ -361,13 +361,25 @@ describe("RsiboxClient (TypeScript)", () => {
     assert.equal(runRes.stderr, "err\n");
     assert.equal(outChunks.join(""), "hi there\n");
 
-    // packageSet switches none -> gateway -> none
-    execPolls = 0;
-    boxNetwork = "none";
-    boxHosts = [];
-    const pkg = await client.packageSet("sb_1", "accelerator");
-    assert.equal(pkg.exitCode, 0);
-    assert.equal(boxNetwork, "none");
+    // packageSet switches none -> gateway -> none; both "gpu" and "accelerator" map to guest "accelerator"
+    for (const preset of ["gpu", "accelerator"] as const) {
+      const reqStart = requests.length;
+      execPolls = 0;
+      boxNetwork = "none";
+      boxHosts = [];
+      const pkg = await client.packageSet("sb_1", preset);
+      assert.equal(pkg.exitCode, 0);
+      assert.equal(boxNetwork, "none");
+      const execReq = requests
+        .slice(reqStart)
+        .find((r) => r.method === "POST" && r.path === "/compute/v1/sandboxes/sb_1/exec");
+      assert.ok(execReq);
+      assert.deepEqual(JSON.parse(execReq.body.toString("utf8")).cmd, [
+        "bb-guest-agent",
+        "package-set",
+        "accelerator",
+      ]);
+    }
   });
 
   it("discovers session and project from XDG_CONFIG_HOME", async () => {

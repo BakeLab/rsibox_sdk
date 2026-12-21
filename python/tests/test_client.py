@@ -731,18 +731,26 @@ def test_helpers_wait_run_and_package_set(gateway: MockGateway) -> None:
     assert "".join(chunks) == "hello world\n"
 
     # package_set temporarily switches network none -> gateway (mirror hosts) -> restores none
-    gateway.exec_polls = 0
-    gateway.sandbox_network = "none"
-    gateway.sandbox_allowed_hosts = []
-    pkg_res = client.package_set("sb_1", "accelerator")
-    assert pkg_res.exit_code == 0
-    assert gateway.sandbox_network == "none"
-    assert gateway.sandbox_allowed_hosts == []
-    net_calls = [r for r in gateway.requests if r["path"] == "/compute/v1/sandboxes/sb_1/network"]
-    assert len(net_calls) == 2
-    first_net = json.loads(net_calls[0]["body"].decode("utf-8"))
-    assert first_net["network"] == "gateway"
-    assert "geo.mirror.pkgbuild.com" in first_net["allowed_hosts"]
+    # Both "gpu" (primary) and "accelerator" (backward-compatible alias) map to guest preset "accelerator".
+    for preset in ("gpu", "accelerator"):
+        req_start = len(gateway.requests)
+        gateway.exec_polls = 0
+        gateway.sandbox_network = "none"
+        gateway.sandbox_allowed_hosts = []
+        pkg_res = client.package_set("sb_1", preset)
+        assert pkg_res.exit_code == 0
+        assert gateway.sandbox_network == "none"
+        assert gateway.sandbox_allowed_hosts == []
+        recent = gateway.requests[req_start:]
+        net_calls = [r for r in recent if r["path"] == "/compute/v1/sandboxes/sb_1/network"]
+        assert len(net_calls) == 2
+        first_net = json.loads(net_calls[0]["body"].decode("utf-8"))
+        assert first_net["network"] == "gateway"
+        assert "geo.mirror.pkgbuild.com" in first_net["allowed_hosts"]
+        exec_calls = [r for r in recent if r["path"] == "/compute/v1/sandboxes/sb_1/exec"]
+        assert len(exec_calls) == 1
+        exec_body = json.loads(exec_calls[0]["body"].decode("utf-8"))
+        assert exec_body["cmd"] == ["bb-guest-agent", "package-set", "accelerator"]
 
 
 def test_file_integrity_failures_rejected(gateway: MockGateway) -> None:

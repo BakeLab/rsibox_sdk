@@ -14,6 +14,7 @@ import (
 	"net/textproto"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +30,8 @@ type mockGateway struct {
 	signedOut         bool
 	lastProjectHdr    string
 	lastIdempKey      string
+	lastCreateBody    []byte
+	lastExecCmd       []string
 	lastExecTimeoutS  *int
 	lastNetworkWaitS  string
 	lastNodesProject  string
@@ -179,6 +182,10 @@ func (mg *mockGateway) handle(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes":
+		body, _ := io.ReadAll(r.Body)
+		mg.mu.Lock()
+		mg.lastCreateBody = body
+		mg.mu.Unlock()
 		writeResp(http.StatusCreated, sampleBox("sb_new_1", "creating", "gateway"))
 
 	case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/sandboxes":
@@ -232,6 +239,7 @@ func (mg *mockGateway) handle(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		mg.mu.Lock()
 		mg.execCalls++
+		mg.lastExecCmd = body.Cmd
 		mg.lastExecTimeoutS = body.TimeoutS
 		mg.mu.Unlock()
 		writeResp(http.StatusAccepted, map[string]any{"exec_id": "exec_1", "run_id": "run_1"})
@@ -949,5 +957,68 @@ func TestBoxWaitInlineAndQuiesce(t *testing.T) {
 	}
 	if _, _, err := runCLI(t, "box", "quiesce", "--idempotency-key", "", "sb"); err == nil {
 		t.Fatal("expected error for explicit empty --idempotency-key")
+	}
+}
+
+func TestBoxCreateGPUAndPackageSet(t *testing.T) {
+	mg := newMockGateway(t)
+	setupCLIEnv(t, mg.server.URL, testAPIKey)
+
+	for _, tc := range []struct {
+		flag      string
+		spec      string
+		wantModel string
+		wantCount int
+	}{
+		{"--gpu", "rtx5080:1", "rtx5080", 1},
+		{"--accelerator", "rtx5080:2", "rtx5080", 2},
+	} {
+		mg.mu.Lock()
+		mg.lastCreateBody = nil
+		mg.mu.Unlock()
+		if _, _, err := runCLI(t, "box", "create", tc.flag, tc.spec, "--no-wait", "--json"); err != nil {
+			t.Fatalf("box create %s %s failed: %v", tc.flag, tc.spec, err)
+		}
+		mg.mu.Lock()
+		raw := mg.lastCreateBody
+		mg.mu.Unlock()
+		var req struct {
+			Spec struct {
+				Accelerator *struct {
+					Model string `json:"model"`
+					Count int    `json:"count"`
+				} `json:"accelerator"`
+			} `json:"spec"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			t.Fatalf("unmarshal create body: %v (raw=%s)", err, raw)
+		}
+		if req.Spec.Accelerator == nil || req.Spec.Accelerator.Model != tc.wantModel || req.Spec.Accelerator.Count != tc.wantCount {
+			t.Fatalf("box create %s %s sent accelerator=%+v, want model=%q count=%d", tc.flag, tc.spec, req.Spec.Accelerator, tc.wantModel, tc.wantCount)
+		}
+	}
+
+	if _, _, err := runCLI(t, "box", "create", "--gpu", "rtx5080:1", "--accelerator", "rtx5080:1", "--no-wait"); err == nil {
+		t.Fatal("expected error when both --gpu and --accelerator are provided")
+	}
+
+	for _, preset := range []string{"gpu", "accelerator"} {
+		mg.mu.Lock()
+		mg.lastExecCmd = nil
+		mg.mu.Unlock()
+		if _, _, err := runCLI(t, "box", "package-set", "sb_123", preset); err != nil {
+			t.Fatalf("box package-set %s failed: %v", preset, err)
+		}
+		mg.mu.Lock()
+		gotCmd := slices.Clone(mg.lastExecCmd)
+		mg.mu.Unlock()
+		wantCmd := []string{"bb-guest-agent", "package-set", "accelerator"}
+		if !slices.Equal(gotCmd, wantCmd) {
+			t.Fatalf("box package-set %s ran %v, want %v", preset, gotCmd, wantCmd)
+		}
+	}
+
+	if _, _, err := runCLI(t, "box", "package-set", "sb_123", "unknown"); err == nil {
+		t.Fatal("expected error for unsupported package-set preset")
 	}
 }
