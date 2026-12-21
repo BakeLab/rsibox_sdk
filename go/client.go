@@ -532,9 +532,43 @@ func (c *Client) ListProjects(ctx context.Context) (gen.ProjectListResponse, err
 	return out, err
 }
 
+// AvailableGPUOffer describes live capacity and pricing for an offered GPU model.
+type AvailableGPUOffer struct {
+	Model          string   `json:"model"`
+	Label          string   `json:"label"`
+	Class          string   `json:"class"`
+	FreeGPUs       int      `json:"free_gpus"`
+	TotalGPUs      int      `json:"total_gpus"`
+	MaxPerNode     int      `json:"max_per_node"`
+	AvailableNodes int      `json:"available_nodes"`
+	CreditsPerHour *float64 `json:"credits_per_hour,omitempty"`
+}
+
+// ProjectGPUOffersDetail extends gen.ProjectGPUOffers with optional live availability.
+type ProjectGPUOffersDetail struct {
+	gen.ProjectGPUOffers
+	Available []AvailableGPUOffer `json:"available,omitempty"`
+}
+
+// ProjectOffersDetail extends gen.ProjectOffersResponse with optional live GPU availability.
+type ProjectOffersDetail struct {
+	Project string                 `json:"project"`
+	Gpus    ProjectGPUOffersDetail `json:"gpus"`
+	Limits  gen.ProjectLimits      `json:"limits"`
+}
+
 // GetProjectOffers calls GET /v1/projects/{slug}/offers.
 func (c *Client) GetProjectOffers(ctx context.Context, slug string) (gen.ProjectOffersResponse, error) {
 	var out gen.ProjectOffersResponse
+	path := "/v1/projects/" + url.PathEscape(slug) + "/offers"
+	err := c.doJSON(ctx, http.MethodGet, path, nil, nil, &out, false, "", 0)
+	return out, err
+}
+
+// GetProjectOffersDetail calls GET /v1/projects/{slug}/offers and includes
+// live per-model GPU availability when returned by the gateway.
+func (c *Client) GetProjectOffersDetail(ctx context.Context, slug string) (ProjectOffersDetail, error) {
+	var out ProjectOffersDetail
 	path := "/v1/projects/" + url.PathEscape(slug) + "/offers"
 	err := c.doJSON(ctx, http.MethodGet, path, nil, nil, &out, false, "", 0)
 	return out, err
