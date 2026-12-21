@@ -21,6 +21,35 @@ const (
 	Xpu  AcceleratorClass = "xpu"
 )
 
+// Defines values for DatasetImportJobStatus.
+const (
+	DatasetImportJobStatusFailed    DatasetImportJobStatus = "failed"
+	DatasetImportJobStatusQueued    DatasetImportJobStatus = "queued"
+	DatasetImportJobStatusRunning   DatasetImportJobStatus = "running"
+	DatasetImportJobStatusSucceeded DatasetImportJobStatus = "succeeded"
+)
+
+// Defines values for DatasetSourceType.
+const (
+	DatasetSourceTypeHuggingface DatasetSourceType = "huggingface"
+	DatasetSourceTypeS3          DatasetSourceType = "s3"
+	DatasetSourceTypeURL         DatasetSourceType = "url"
+)
+
+// Defines values for DatasetStatus.
+const (
+	DatasetStatusFailed    DatasetStatus = "failed"
+	DatasetStatusImporting DatasetStatus = "importing"
+	DatasetStatusPending   DatasetStatus = "pending"
+	DatasetStatusReady     DatasetStatus = "ready"
+)
+
+// Defines values for DatasetVisibility.
+const (
+	DatasetVisibilityPrivate DatasetVisibility = "private"
+	DatasetVisibilityPublic  DatasetVisibility = "public"
+)
+
 // Defines values for DirectFileTransferRequestOp.
 const (
 	Get DirectFileTransferRequestOp = "get"
@@ -152,6 +181,87 @@ type CreditsResponse struct {
 	NextExpiry        *CreditExpiry        `json:"next_expiry,omitempty"`
 	ProjectId         *string              `json:"project_id,omitempty"`
 	SpentLast24hMicro int64                `json:"spent_last_24h_micro"`
+}
+
+// Dataset defines model for Dataset.
+type Dataset struct {
+	CreatedAt  int64             `json:"created_at"`
+	DeletedAt  *int64            `json:"deleted_at"`
+	Id         string            `json:"id"`
+	Name       string            `json:"name"`
+	SizeBytes  int64             `json:"size_bytes"`
+	SourceType DatasetSourceType `json:"source_type"`
+	SourceUri  string            `json:"source_uri"`
+	Status     DatasetStatus     `json:"status"`
+	TeamId     *string           `json:"team_id"`
+	UpdatedAt  int64             `json:"updated_at"`
+	Visibility DatasetVisibility `json:"visibility"`
+}
+
+// DatasetDetailResponse defines model for DatasetDetailResponse.
+type DatasetDetailResponse struct {
+	Dataset         Dataset           `json:"dataset"`
+	LatestImportJob *DatasetImportJob `json:"latest_import_job,omitempty"`
+	Versions        []DatasetVersion  `json:"versions"`
+}
+
+// DatasetImportJob defines model for DatasetImportJob.
+type DatasetImportJob struct {
+	BilledCents  int64                  `json:"billed_cents"`
+	CreatedAt    int64                  `json:"created_at"`
+	DatasetId    string                 `json:"dataset_id"`
+	ErrorMessage *string                `json:"error_message"`
+	Id           string                 `json:"id"`
+	SourceType   DatasetSourceType      `json:"source_type"`
+	SourceUri    string                 `json:"source_uri"`
+	Status       DatasetImportJobStatus `json:"status"`
+	TeamId       string                 `json:"team_id"`
+	UpdatedAt    int64                  `json:"updated_at"`
+	VersionId    string                 `json:"version_id"`
+}
+
+// DatasetImportJobStatus defines model for DatasetImportJobStatus.
+type DatasetImportJobStatus string
+
+// DatasetListResponse defines model for DatasetListResponse.
+type DatasetListResponse struct {
+	Items   []Dataset      `json:"items"`
+	Storage DatasetStorage `json:"storage"`
+}
+
+// DatasetSourceType defines model for DatasetSourceType.
+type DatasetSourceType string
+
+// DatasetStatus defines model for DatasetStatus.
+type DatasetStatus string
+
+// DatasetStorage defines model for DatasetStorage.
+type DatasetStorage struct {
+	BillableOverageBytes int64 `json:"billable_overage_bytes"`
+	FreeTierBytes        int64 `json:"free_tier_bytes"`
+	UsedBytes            int64 `json:"used_bytes"`
+}
+
+// DatasetVersion defines model for DatasetVersion.
+type DatasetVersion struct {
+	CreatedAt int64         `json:"created_at"`
+	DatasetId string        `json:"dataset_id"`
+	Digest    *string       `json:"digest"`
+	Id        string        `json:"id"`
+	ReadyAt   *int64        `json:"ready_at"`
+	SizeBytes int64         `json:"size_bytes"`
+	Status    DatasetStatus `json:"status"`
+	Version   string        `json:"version"`
+}
+
+// DatasetVisibility defines model for DatasetVisibility.
+type DatasetVisibility string
+
+// DeleteDatasetResponse defines model for DeleteDatasetResponse.
+type DeleteDatasetResponse struct {
+	Deleted   bool   `json:"deleted"`
+	DeletedAt int64  `json:"deleted_at"`
+	Id        string `json:"id"`
 }
 
 // DirectFileTransferRequest Requests a short-lived direct-to-node file transfer ticket for a running sandbox.
@@ -322,6 +432,21 @@ type HardwareRequest struct {
 
 	// Profile Exact hardware profile hash from GET /v1/hardware or a sandbox record.
 	Profile *string `json:"profile,omitempty"`
+}
+
+// ImportDatasetRequest defines model for ImportDatasetRequest.
+type ImportDatasetRequest struct {
+	Name       string            `json:"name"`
+	SourceType DatasetSourceType `json:"source_type"`
+	SourceUri  string            `json:"source_uri"`
+	Version    *string           `json:"version,omitempty"`
+}
+
+// ImportDatasetResponse defines model for ImportDatasetResponse.
+type ImportDatasetResponse struct {
+	Dataset   Dataset          `json:"dataset"`
+	ImportJob DatasetImportJob `json:"import_job"`
+	Version   DatasetVersion   `json:"version"`
 }
 
 // LogPage defines model for LogPage.
@@ -858,6 +983,9 @@ type SetSandboxNetworkJSONRequestBody = SandboxNetworkRequest
 
 // CreateSandboxPortConnectionJSONRequestBody defines body for CreateSandboxPortConnection for application/json ContentType.
 type CreateSandboxPortConnectionJSONRequestBody = PortConnectionRequest
+
+// ImportDatasetJSONRequestBody defines body for ImportDataset for application/json ContentType.
+type ImportDatasetJSONRequestBody = ImportDatasetRequest
 
 // CreateNodeEnrollTicketJSONRequestBody defines body for CreateNodeEnrollTicket for application/json ContentType.
 type CreateNodeEnrollTicketJSONRequestBody = CreateNodeEnrollTicketRequest

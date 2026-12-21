@@ -84,6 +84,7 @@ func newRootCmd() *cobra.Command {
 		doctorCommand(a),
 		projectCommand(a),
 		boxCommand(a),
+		datasetsCommand(a),
 		enrollCommand(a),
 		nodesCommand(a),
 	)

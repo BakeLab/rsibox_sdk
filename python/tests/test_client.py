@@ -1291,6 +1291,9 @@ def _make_scripted_http_server(
         def do_POST(self) -> None:
             self._dispatch("POST")
 
+        def do_DELETE(self) -> None:
+            self._dispatch("DELETE")
+
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -1528,3 +1531,143 @@ def test_direct_transfer_capability_cache_ttl_expires_with_injectable_clock() ->
         server.server_close()
         thread.join(timeout=2)
         node.close()
+
+
+def test_datasets_api() -> None:
+    api_key = "rsi_test_python_datasets_0123456789abcdef"
+
+    def handle(method: str, raw_path: str, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], Any]:
+        assert headers.get("authorization") == f"Bearer {api_key}"
+        parsed = urllib.parse.urlsplit(raw_path)
+        if method == "POST" and parsed.path == "/v1/datasets/import":
+            req = json.loads(body.decode("utf-8"))
+            assert req == {
+                "name": "fineweb-edu",
+                "source_type": "huggingface",
+                "source_uri": "HuggingFaceFW/fineweb-edu",
+                "version": "v2",
+            }
+            return 202, {}, {
+                "dataset": {
+                    "id": "ds_01",
+                    "team_id": "team_1",
+                    "name": "fineweb-edu",
+                    "visibility": "private",
+                    "source_type": "huggingface",
+                    "source_uri": "HuggingFaceFW/fineweb-edu",
+                    "size_bytes": 0,
+                    "status": "pending",
+                    "created_at": 1700000000000,
+                    "updated_at": 1700000000000,
+                    "deleted_at": None,
+                },
+                "version": {
+                    "id": "dsv_01",
+                    "dataset_id": "ds_01",
+                    "version": "v2",
+                    "digest": None,
+                    "size_bytes": 0,
+                    "status": "pending",
+                    "created_at": 1700000000000,
+                    "ready_at": None,
+                },
+                "import_job": {
+                    "id": "dij_01",
+                    "dataset_id": "ds_01",
+                    "version_id": "dsv_01",
+                    "team_id": "team_1",
+                    "source_type": "huggingface",
+                    "source_uri": "HuggingFaceFW/fineweb-edu",
+                    "status": "queued",
+                    "error_message": None,
+                    "billed_cents": 0,
+                    "created_at": 1700000000000,
+                    "updated_at": 1700000000000,
+                },
+            }
+        if method == "GET" and parsed.path == "/v1/datasets":
+            return 200, {}, {
+                "items": [
+                    {
+                        "id": "ds_01",
+                        "team_id": "team_1",
+                        "name": "fineweb-edu",
+                        "visibility": "private",
+                        "source_type": "huggingface",
+                        "source_uri": "HuggingFaceFW/fineweb-edu",
+                        "size_bytes": 1073741824,
+                        "status": "ready",
+                        "created_at": 1700000000000,
+                        "updated_at": 1700000001000,
+                        "deleted_at": None,
+                    },
+                ],
+                "storage": {
+                    "used_bytes": 1073741824,
+                    "free_tier_bytes": 107374182400,
+                    "billable_overage_bytes": 0,
+                },
+            }
+        if method == "GET" and parsed.path == "/v1/datasets/ds_01":
+            return 200, {}, {
+                "dataset": {
+                    "id": "ds_01",
+                    "team_id": "team_1",
+                    "name": "fineweb-edu",
+                    "visibility": "private",
+                    "source_type": "huggingface",
+                    "source_uri": "HuggingFaceFW/fineweb-edu",
+                    "size_bytes": 1073741824,
+                    "status": "ready",
+                    "created_at": 1700000000000,
+                    "updated_at": 1700000001000,
+                    "deleted_at": None,
+                },
+                "versions": [
+                    {
+                        "id": "dsv_01",
+                        "dataset_id": "ds_01",
+                        "version": "v2",
+                        "digest": "sha256:abc123",
+                        "size_bytes": 1073741824,
+                        "status": "ready",
+                        "created_at": 1700000000000,
+                        "ready_at": 1700000001000,
+                    },
+                ],
+                "latest_import_job": None,
+            }
+        if method == "DELETE" and parsed.path == "/v1/datasets/ds_01":
+            return 200, {}, {"id": "ds_01", "deleted": True, "deleted_at": 1700000002000}
+        return 404, {}, {"error": "not_found", "message": "Dataset not found"}
+
+    server, thread, base_url = _make_scripted_http_server(handle)
+    try:
+        with RsiboxClient(base_url=base_url, api_key=api_key) as client:
+            imported = client.import_dataset(
+                "fineweb-edu",
+                "huggingface",
+                "HuggingFaceFW/fineweb-edu",
+                version="v2",
+            )
+            assert imported["dataset"]["id"] == "ds_01"
+            assert imported["version"]["version"] == "v2"
+            assert imported["import_job"]["status"] == "queued"
+
+            listed = client.list_datasets()
+            assert len(listed["items"]) == 1
+            assert listed["storage"]["used_bytes"] == 1073741824
+            assert listed["storage"]["free_tier_bytes"] == 107374182400
+            assert listed["storage"]["billable_overage_bytes"] == 0
+
+            detail = client.get_dataset("ds_01")
+            assert detail["dataset"]["id"] == "ds_01"
+            assert len(detail["versions"]) == 1
+            assert detail.get("latest_import_job") is None
+
+            deleted = client.delete_dataset("ds_01")
+            assert deleted == {"id": "ds_01", "deleted": True, "deleted_at": 1700000002000}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

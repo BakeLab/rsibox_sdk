@@ -987,3 +987,234 @@ func TestUploadFileEarlyResponseNoRaceOrLeak(t *testing.T) {
 		}
 	}
 }
+
+func TestDatasetsAPI(t *testing.T) {
+	const apiKey = "rsi_test_go_datasets_0123456789abcdef"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+apiKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"error":"unauthorized","message":"invalid token"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/datasets/import":
+			var req gen.ImportDatasetRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode import request: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if req.Name != "fineweb-edu" || req.SourceType != gen.DatasetSourceTypeHuggingface || req.SourceUri != "HuggingFaceFW/fineweb-edu" {
+				t.Errorf("unexpected import request: %+v", req)
+			}
+			version := "v1"
+			if req.Version != nil {
+				version = *req.Version
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, `{
+				"dataset": {
+					"id": "ds_01",
+					"team_id": "team_1",
+					"name": "fineweb-edu",
+					"visibility": "private",
+					"source_type": "huggingface",
+					"source_uri": "HuggingFaceFW/fineweb-edu",
+					"size_bytes": 0,
+					"status": "pending",
+					"created_at": 1700000000000,
+					"updated_at": 1700000000000,
+					"deleted_at": null
+				},
+				"version": {
+					"id": "dsv_01",
+					"dataset_id": "ds_01",
+					"version": "`+version+`",
+					"digest": null,
+					"size_bytes": 0,
+					"status": "pending",
+					"created_at": 1700000000000,
+					"ready_at": null
+				},
+				"import_job": {
+					"id": "dij_01",
+					"dataset_id": "ds_01",
+					"version_id": "dsv_01",
+					"team_id": "team_1",
+					"source_type": "huggingface",
+					"source_uri": "HuggingFaceFW/fineweb-edu",
+					"status": "queued",
+					"error_message": null,
+					"billed_cents": 0,
+					"created_at": 1700000000000,
+					"updated_at": 1700000000000
+				}
+			}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/datasets":
+			_, _ = io.WriteString(w, `{
+				"items": [
+					{
+						"id": "ds_01",
+						"team_id": "team_1",
+						"name": "fineweb-edu",
+						"visibility": "private",
+						"source_type": "huggingface",
+						"source_uri": "HuggingFaceFW/fineweb-edu",
+						"size_bytes": 1073741824,
+						"status": "ready",
+						"created_at": 1700000000000,
+						"updated_at": 1700000001000,
+						"deleted_at": null
+					},
+					{
+						"id": "ds_pub",
+						"team_id": null,
+						"name": "imagenet",
+						"visibility": "public",
+						"source_type": "s3",
+						"source_uri": "s3://public-datasets/imagenet",
+						"size_bytes": 5368709120,
+						"status": "ready",
+						"created_at": 1699000000000,
+						"updated_at": 1699000001000,
+						"deleted_at": null
+					}
+				],
+				"storage": {
+					"used_bytes": 1073741824,
+					"free_tier_bytes": 107374182400,
+					"billable_overage_bytes": 0
+				}
+			}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/datasets/ds_01":
+			_, _ = io.WriteString(w, `{
+				"dataset": {
+					"id": "ds_01",
+					"team_id": "team_1",
+					"name": "fineweb-edu",
+					"visibility": "private",
+					"source_type": "huggingface",
+					"source_uri": "HuggingFaceFW/fineweb-edu",
+					"size_bytes": 1073741824,
+					"status": "ready",
+					"created_at": 1700000000000,
+					"updated_at": 1700000001000,
+					"deleted_at": null
+				},
+				"versions": [
+					{
+						"id": "dsv_01",
+						"dataset_id": "ds_01",
+						"version": "v2",
+						"digest": "sha256:abc123",
+						"size_bytes": 1073741824,
+						"status": "ready",
+						"created_at": 1700000000000,
+						"ready_at": 1700000001000
+					}
+				],
+				"latest_import_job": {
+					"id": "dij_01",
+					"dataset_id": "ds_01",
+					"version_id": "dsv_01",
+					"team_id": "team_1",
+					"source_type": "huggingface",
+					"source_uri": "HuggingFaceFW/fineweb-edu",
+					"status": "succeeded",
+					"error_message": null,
+					"billed_cents": 0,
+					"created_at": 1700000000000,
+					"updated_at": 1700000001000
+				}
+			}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/datasets/ds_pub":
+			_, _ = io.WriteString(w, `{
+				"dataset": {
+					"id": "ds_pub",
+					"team_id": null,
+					"name": "imagenet",
+					"visibility": "public",
+					"source_type": "s3",
+					"source_uri": "s3://public-datasets/imagenet",
+					"size_bytes": 5368709120,
+					"status": "ready",
+					"created_at": 1699000000000,
+					"updated_at": 1699000001000,
+					"deleted_at": null
+				},
+				"versions": [],
+				"latest_import_job": null
+			}`)
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/datasets/ds_01":
+			_, _ = io.WriteString(w, `{"id":"ds_01","deleted":true,"deleted_at":1700000002000}`)
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/datasets/ds_pub":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"error":"forbidden","message":"Official public datasets cannot be deleted"}`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.RequestURI())
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":"not_found","message":"Dataset not found"}`)
+		}
+	}))
+	defer server.Close()
+
+	c, err := rsibox.NewClient(rsibox.WithBaseURL(server.URL), rsibox.WithAPIKey(apiKey))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	imp, err := c.ImportDataset(context.Background(), gen.ImportDatasetRequest{
+		Name:       "fineweb-edu",
+		SourceType: gen.DatasetSourceTypeHuggingface,
+		SourceUri:  "HuggingFaceFW/fineweb-edu",
+		Version:    rsibox.Ptr("v2"),
+	})
+	if err != nil {
+		t.Fatalf("ImportDataset: %v", err)
+	}
+	if imp.Dataset.Id != "ds_01" || imp.Version.Version != "v2" || imp.ImportJob.Status != gen.DatasetImportJobStatusQueued {
+		t.Fatalf("unexpected import response: %+v", imp)
+	}
+
+	listed, err := c.ListDatasets(context.Background())
+	if err != nil {
+		t.Fatalf("ListDatasets: %v", err)
+	}
+	if len(listed.Items) != 2 || listed.Storage.UsedBytes != 1073741824 || listed.Storage.FreeTierBytes != 107374182400 || listed.Storage.BillableOverageBytes != 0 {
+		t.Fatalf("unexpected list response: %+v", listed)
+	}
+	if listed.Items[1].TeamId != nil || listed.Items[1].Visibility != gen.DatasetVisibilityPublic {
+		t.Fatalf("unexpected public dataset: %+v", listed.Items[1])
+	}
+
+	detail, err := c.GetDataset(context.Background(), "ds_01")
+	if err != nil {
+		t.Fatalf("GetDataset ds_01: %v", err)
+	}
+	if detail.Dataset.Id != "ds_01" || len(detail.Versions) != 1 || detail.LatestImportJob == nil || detail.LatestImportJob.Status != gen.DatasetImportJobStatusSucceeded {
+		t.Fatalf("unexpected detail response: %+v", detail)
+	}
+
+	pubDetail, err := c.GetDataset(context.Background(), "ds_pub")
+	if err != nil {
+		t.Fatalf("GetDataset ds_pub: %v", err)
+	}
+	if pubDetail.LatestImportJob != nil {
+		t.Fatalf("expected nil LatestImportJob for public dataset, got %+v", pubDetail.LatestImportJob)
+	}
+
+	del, err := c.DeleteDataset(context.Background(), "ds_01")
+	if err != nil {
+		t.Fatalf("DeleteDataset: %v", err)
+	}
+	if del.Id != "ds_01" || !del.Deleted || del.DeletedAt != 1700000002000 {
+		t.Fatalf("unexpected delete response: %+v", del)
+	}
+
+	_, err = c.DeleteDataset(context.Background(), "ds_pub")
+	var apiErr *rsibox.APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusForbidden {
+		t.Fatalf("expected 403 APIError for public delete, got %v", err)
+	}
+}

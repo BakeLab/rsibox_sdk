@@ -21,6 +21,8 @@ tags:
     description: Identity, projects, offers, prices, hardware, and credits
   - name: nodes
     description: Bring-your-own (BYO) node enrollment and pool management
+  - name: datasets
+    description: Dataset imports, catalog listing, inspection, and deletion
 
 paths:
   # ── Compute (/compute/*) ────────────────────────────────────────────────────
@@ -870,6 +872,98 @@ paths:
         '404':
           $ref: '#/components/responses/AccountError'
         '409':
+          $ref: '#/components/responses/AccountError'
+
+  # ── Datasets (/v1/datasets*) ────────────────────────────────────────────────
+
+  /v1/datasets/import:
+    post:
+      operationId: importDataset
+      tags: [datasets]
+      summary: Queue a dataset import from Hugging Face, HTTPS URL, or S3
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImportDatasetRequest'
+      responses:
+        '202':
+          description: Dataset import queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportDatasetResponse'
+        '400':
+          $ref: '#/components/responses/AccountError'
+        '401':
+          $ref: '#/components/responses/AccountError'
+        '402':
+          $ref: '#/components/responses/AccountError'
+        '409':
+          $ref: '#/components/responses/AccountError'
+
+  /v1/datasets:
+    get:
+      operationId: listDatasets
+      tags: [datasets]
+      summary: List team-private and official public datasets with storage usage
+      responses:
+        '200':
+          description: Accessible datasets and private storage usage summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DatasetListResponse'
+        '401':
+          $ref: '#/components/responses/AccountError'
+
+  /v1/datasets/{id}:
+    get:
+      operationId: getDataset
+      tags: [datasets]
+      summary: Get a dataset, its versions, and latest import job
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Dataset ID.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Dataset details, versions, and latest import job
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DatasetDetailResponse'
+        '401':
+          $ref: '#/components/responses/AccountError'
+        '404':
+          $ref: '#/components/responses/AccountError'
+    delete:
+      operationId: deleteDataset
+      tags: [datasets]
+      summary: Soft-delete a private dataset owned by the organization
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Dataset ID.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Dataset deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteDatasetResponse'
+        '401':
+          $ref: '#/components/responses/AccountError'
+        '403':
+          $ref: '#/components/responses/AccountError'
+        '404':
           $ref: '#/components/responses/AccountError'
 
 components:
@@ -2080,3 +2174,233 @@ components:
           type: string
         status:
           type: string
+
+    # ── Datasets (/v1/datasets*) ──────────────────────────────────────────────
+
+    DatasetSourceType:
+      type: string
+      enum: [huggingface, url, s3]
+      x-enum-varnames:
+        - DatasetSourceTypeHuggingface
+        - DatasetSourceTypeURL
+        - DatasetSourceTypeS3
+
+    DatasetVisibility:
+      type: string
+      enum: [public, private]
+      x-enum-varnames:
+        - DatasetVisibilityPublic
+        - DatasetVisibilityPrivate
+
+    DatasetStatus:
+      type: string
+      enum: [pending, importing, ready, failed]
+      x-enum-varnames:
+        - DatasetStatusPending
+        - DatasetStatusImporting
+        - DatasetStatusReady
+        - DatasetStatusFailed
+
+    DatasetImportJobStatus:
+      type: string
+      enum: [queued, running, succeeded, failed]
+      x-enum-varnames:
+        - DatasetImportJobStatusQueued
+        - DatasetImportJobStatusRunning
+        - DatasetImportJobStatusSucceeded
+        - DatasetImportJobStatusFailed
+
+    Dataset:
+      type: object
+      required:
+        - id
+        - team_id
+        - name
+        - visibility
+        - source_type
+        - source_uri
+        - size_bytes
+        - status
+        - created_at
+        - updated_at
+        - deleted_at
+      properties:
+        id:
+          type: string
+        team_id:
+          type: string
+          nullable: true
+        name:
+          type: string
+        visibility:
+          $ref: '#/components/schemas/DatasetVisibility'
+        source_type:
+          $ref: '#/components/schemas/DatasetSourceType'
+        source_uri:
+          type: string
+        size_bytes:
+          type: integer
+          format: int64
+        status:
+          $ref: '#/components/schemas/DatasetStatus'
+        created_at:
+          type: integer
+          format: int64
+        updated_at:
+          type: integer
+          format: int64
+        deleted_at:
+          type: integer
+          format: int64
+          nullable: true
+
+    DatasetVersion:
+      type: object
+      required:
+        - id
+        - dataset_id
+        - version
+        - digest
+        - size_bytes
+        - status
+        - created_at
+        - ready_at
+      properties:
+        id:
+          type: string
+        dataset_id:
+          type: string
+        version:
+          type: string
+        digest:
+          type: string
+          nullable: true
+        size_bytes:
+          type: integer
+          format: int64
+        status:
+          $ref: '#/components/schemas/DatasetStatus'
+        created_at:
+          type: integer
+          format: int64
+        ready_at:
+          type: integer
+          format: int64
+          nullable: true
+
+    DatasetImportJob:
+      type: object
+      required:
+        - id
+        - dataset_id
+        - version_id
+        - team_id
+        - source_type
+        - source_uri
+        - status
+        - error_message
+        - billed_cents
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+        dataset_id:
+          type: string
+        version_id:
+          type: string
+        team_id:
+          type: string
+        source_type:
+          $ref: '#/components/schemas/DatasetSourceType'
+        source_uri:
+          type: string
+        status:
+          $ref: '#/components/schemas/DatasetImportJobStatus'
+        error_message:
+          type: string
+          nullable: true
+        billed_cents:
+          type: integer
+          format: int64
+        created_at:
+          type: integer
+          format: int64
+        updated_at:
+          type: integer
+          format: int64
+
+    DatasetStorage:
+      type: object
+      required: [used_bytes, free_tier_bytes, billable_overage_bytes]
+      properties:
+        used_bytes:
+          type: integer
+          format: int64
+        free_tier_bytes:
+          type: integer
+          format: int64
+        billable_overage_bytes:
+          type: integer
+          format: int64
+
+    ImportDatasetRequest:
+      type: object
+      required: [name, source_type, source_uri]
+      properties:
+        name:
+          type: string
+        source_type:
+          $ref: '#/components/schemas/DatasetSourceType'
+        source_uri:
+          type: string
+        version:
+          type: string
+
+    ImportDatasetResponse:
+      type: object
+      required: [dataset, version, import_job]
+      properties:
+        dataset:
+          $ref: '#/components/schemas/Dataset'
+        version:
+          $ref: '#/components/schemas/DatasetVersion'
+        import_job:
+          $ref: '#/components/schemas/DatasetImportJob'
+
+    DatasetListResponse:
+      type: object
+      required: [items, storage]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Dataset'
+        storage:
+          $ref: '#/components/schemas/DatasetStorage'
+
+    DatasetDetailResponse:
+      type: object
+      required: [dataset, versions]
+      properties:
+        dataset:
+          $ref: '#/components/schemas/Dataset'
+        versions:
+          type: array
+          items:
+            $ref: '#/components/schemas/DatasetVersion'
+        latest_import_job:
+          $ref: '#/components/schemas/DatasetImportJob'
+          nullable: true
+
+    DeleteDatasetResponse:
+      type: object
+      required: [id, deleted, deleted_at]
+      properties:
+        id:
+          type: string
+        deleted:
+          type: boolean
+        deleted_at:
+          type: integer
+          format: int64
