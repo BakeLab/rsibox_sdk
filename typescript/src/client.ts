@@ -43,6 +43,19 @@ export type EnrolledNodeListResponse = components["schemas"]["EnrolledNodeListRe
 export type SetNodeProjectsRequest = components["schemas"]["SetNodeProjectsRequest"];
 export type SetNodeProjectsResponse = components["schemas"]["SetNodeProjectsResponse"];
 export type UnenrollNodeResponse = components["schemas"]["UnenrollNodeResponse"];
+export type DatasetSourceType = components["schemas"]["DatasetSourceType"];
+export type DatasetVisibility = components["schemas"]["DatasetVisibility"];
+export type DatasetStatus = components["schemas"]["DatasetStatus"];
+export type DatasetImportJobStatus = components["schemas"]["DatasetImportJobStatus"];
+export type Dataset = components["schemas"]["Dataset"];
+export type DatasetVersion = components["schemas"]["DatasetVersion"];
+export type DatasetImportJob = components["schemas"]["DatasetImportJob"];
+export type DatasetStorage = components["schemas"]["DatasetStorage"];
+export type ImportDatasetRequest = components["schemas"]["ImportDatasetRequest"];
+export type ImportDatasetResponse = components["schemas"]["ImportDatasetResponse"];
+export type DatasetListResponse = components["schemas"]["DatasetListResponse"];
+export type DatasetDetailResponse = components["schemas"]["DatasetDetailResponse"];
+export type DeleteDatasetResponse = components["schemas"]["DeleteDatasetResponse"];
 
 export interface SetNodeProjectsOptions {
   org?: string;
@@ -1041,6 +1054,40 @@ export class RsiboxClient {
     return this.requestJson("DELETE", `/v1/nodes/${encodeURIComponent(node)}`, {
       compute: false,
       query: { org },
+      signal,
+    });
+  }
+
+  // ── Datasets (/v1/datasets*) — 4 operations ───────────────────────────────
+
+  importDataset(
+    req: ImportDatasetRequest,
+    signal?: AbortSignal,
+  ): Promise<ImportDatasetResponse> {
+    return this.requestJson("POST", "/v1/datasets/import", {
+      compute: false,
+      body: req,
+      signal,
+    });
+  }
+
+  listDatasets(signal?: AbortSignal): Promise<DatasetListResponse> {
+    return this.requestJson("GET", "/v1/datasets", {
+      compute: false,
+      signal,
+    });
+  }
+
+  getDataset(id: string, signal?: AbortSignal): Promise<DatasetDetailResponse> {
+    return this.requestJson("GET", `/v1/datasets/${encodeURIComponent(id)}`, {
+      compute: false,
+      signal,
+    });
+  }
+
+  deleteDataset(id: string, signal?: AbortSignal): Promise<DeleteDatasetResponse> {
+    return this.requestJson("DELETE", `/v1/datasets/${encodeURIComponent(id)}`, {
+      compute: false,
       signal,
     });
   }

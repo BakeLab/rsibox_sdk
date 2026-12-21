@@ -460,6 +460,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/datasets/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Queue a dataset import from Hugging Face, HTTPS URL, or S3 */
+        post: operations["importDataset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/datasets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List team-private and official public datasets with storage usage */
+        get: operations["listDatasets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/datasets/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get a dataset, its versions, and latest import job */
+        get: operations["getDataset"];
+        put?: never;
+        post?: never;
+        /** Soft-delete a private dataset owned by the organization */
+        delete: operations["deleteDataset"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -956,6 +1008,94 @@ export interface components {
             node_id: string;
             name: string;
             status: string;
+        };
+        /** @enum {string} */
+        DatasetSourceType: "huggingface" | "url" | "s3";
+        /** @enum {string} */
+        DatasetVisibility: "public" | "private";
+        /** @enum {string} */
+        DatasetStatus: "pending" | "importing" | "ready" | "failed";
+        /** @enum {string} */
+        DatasetImportJobStatus: "queued" | "running" | "succeeded" | "failed";
+        Dataset: {
+            id: string;
+            team_id: string | null;
+            name: string;
+            visibility: components["schemas"]["DatasetVisibility"];
+            source_type: components["schemas"]["DatasetSourceType"];
+            source_uri: string;
+            /** Format: int64 */
+            size_bytes: number;
+            status: components["schemas"]["DatasetStatus"];
+            /** Format: int64 */
+            created_at: number;
+            /** Format: int64 */
+            updated_at: number;
+            /** Format: int64 */
+            deleted_at: number | null;
+        };
+        DatasetVersion: {
+            id: string;
+            dataset_id: string;
+            version: string;
+            digest: string | null;
+            /** Format: int64 */
+            size_bytes: number;
+            status: components["schemas"]["DatasetStatus"];
+            /** Format: int64 */
+            created_at: number;
+            /** Format: int64 */
+            ready_at: number | null;
+        };
+        DatasetImportJob: {
+            id: string;
+            dataset_id: string;
+            version_id: string;
+            team_id: string;
+            source_type: components["schemas"]["DatasetSourceType"];
+            source_uri: string;
+            status: components["schemas"]["DatasetImportJobStatus"];
+            error_message: string | null;
+            /** Format: int64 */
+            billed_cents: number;
+            /** Format: int64 */
+            created_at: number;
+            /** Format: int64 */
+            updated_at: number;
+        };
+        DatasetStorage: {
+            /** Format: int64 */
+            used_bytes: number;
+            /** Format: int64 */
+            free_tier_bytes: number;
+            /** Format: int64 */
+            billable_overage_bytes: number;
+        };
+        ImportDatasetRequest: {
+            name: string;
+            source_type: components["schemas"]["DatasetSourceType"];
+            source_uri: string;
+            version?: string;
+        };
+        ImportDatasetResponse: {
+            dataset: components["schemas"]["Dataset"];
+            version: components["schemas"]["DatasetVersion"];
+            import_job: components["schemas"]["DatasetImportJob"];
+        };
+        DatasetListResponse: {
+            items: components["schemas"]["Dataset"][];
+            storage: components["schemas"]["DatasetStorage"];
+        };
+        DatasetDetailResponse: {
+            dataset: components["schemas"]["Dataset"];
+            versions: components["schemas"]["DatasetVersion"][];
+            latest_import_job?: components["schemas"]["DatasetImportJob"];
+        };
+        DeleteDatasetResponse: {
+            id: string;
+            deleted: boolean;
+            /** Format: int64 */
+            deleted_at: number;
         };
     };
     responses: {
@@ -1820,6 +1960,106 @@ export interface operations {
             403: components["responses"]["AccountError"];
             404: components["responses"]["AccountError"];
             409: components["responses"]["AccountError"];
+        };
+    };
+    importDataset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportDatasetRequest"];
+            };
+        };
+        responses: {
+            /** @description Dataset import queued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportDatasetResponse"];
+                };
+            };
+            400: components["responses"]["AccountError"];
+            401: components["responses"]["AccountError"];
+            402: components["responses"]["AccountError"];
+            409: components["responses"]["AccountError"];
+        };
+    };
+    listDatasets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Accessible datasets and private storage usage summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatasetListResponse"];
+                };
+            };
+            401: components["responses"]["AccountError"];
+        };
+    };
+    getDataset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dataset ID. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Dataset details, versions, and latest import job */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatasetDetailResponse"];
+                };
+            };
+            401: components["responses"]["AccountError"];
+            404: components["responses"]["AccountError"];
+        };
+    };
+    deleteDataset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dataset ID. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Dataset deleted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteDatasetResponse"];
+                };
+            };
+            401: components["responses"]["AccountError"];
+            403: components["responses"]["AccountError"];
+            404: components["responses"]["AccountError"];
         };
     };
 }

@@ -716,4 +716,161 @@ describe("RsiboxClient (TypeScript)", () => {
     await assert.rejects(() => client.downloadFile("sb_1", "tmp/bad.bin"), /missing opening multipart boundary/);
     assert.equal(cancelled, true);
   });
+
+  it("supports datasets import, list, get, and delete", async () => {
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const pathname = new URL(url).pathname;
+      if (init?.method === "POST" && pathname === "/v1/datasets/import") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        assert.deepEqual(body, {
+          name: "fineweb-edu",
+          source_type: "huggingface",
+          source_uri: "HuggingFaceFW/fineweb-edu",
+          version: "v2",
+        });
+        return new Response(
+          JSON.stringify({
+            dataset: {
+              id: "ds_01",
+              team_id: "team_1",
+              name: "fineweb-edu",
+              visibility: "private",
+              source_type: "huggingface",
+              source_uri: "HuggingFaceFW/fineweb-edu",
+              size_bytes: 0,
+              status: "pending",
+              created_at: 1700000000000,
+              updated_at: 1700000000000,
+              deleted_at: null,
+            },
+            version: {
+              id: "dsv_01",
+              dataset_id: "ds_01",
+              version: "v2",
+              digest: null,
+              size_bytes: 0,
+              status: "pending",
+              created_at: 1700000000000,
+              ready_at: null,
+            },
+            import_job: {
+              id: "dij_01",
+              dataset_id: "ds_01",
+              version_id: "dsv_01",
+              team_id: "team_1",
+              source_type: "huggingface",
+              source_uri: "HuggingFaceFW/fineweb-edu",
+              status: "queued",
+              error_message: null,
+              billed_cents: 0,
+              created_at: 1700000000000,
+              updated_at: 1700000000000,
+            },
+          }),
+          { status: 202, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (init?.method === "GET" && pathname === "/v1/datasets") {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: "ds_01",
+                team_id: "team_1",
+                name: "fineweb-edu",
+                visibility: "private",
+                source_type: "huggingface",
+                source_uri: "HuggingFaceFW/fineweb-edu",
+                size_bytes: 1073741824,
+                status: "ready",
+                created_at: 1700000000000,
+                updated_at: 1700000001000,
+                deleted_at: null,
+              },
+            ],
+            storage: {
+              used_bytes: 1073741824,
+              free_tier_bytes: 107374182400,
+              billable_overage_bytes: 0,
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (init?.method === "GET" && pathname === "/v1/datasets/ds_01") {
+        return new Response(
+          JSON.stringify({
+            dataset: {
+              id: "ds_01",
+              team_id: "team_1",
+              name: "fineweb-edu",
+              visibility: "private",
+              source_type: "huggingface",
+              source_uri: "HuggingFaceFW/fineweb-edu",
+              size_bytes: 1073741824,
+              status: "ready",
+              created_at: 1700000000000,
+              updated_at: 1700000001000,
+              deleted_at: null,
+            },
+            versions: [
+              {
+                id: "dsv_01",
+                dataset_id: "ds_01",
+                version: "v2",
+                digest: "sha256:abc123",
+                size_bytes: 1073741824,
+                status: "ready",
+                created_at: 1700000000000,
+                ready_at: 1700000001000,
+              },
+            ],
+            latest_import_job: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (init?.method === "DELETE" && pathname === "/v1/datasets/ds_01") {
+        return new Response(
+          JSON.stringify({ id: "ds_01", deleted: true, deleted_at: 1700000002000 }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ error: "not_found", message: "Dataset not found" }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const client = new RsiboxClient({
+      baseUrl: "http://127.0.0.1:1",
+      apiKey: "rsi_test_token_typescript_123",
+      fetch: mockFetch,
+    });
+
+    const imported = await client.importDataset({
+      name: "fineweb-edu",
+      source_type: "huggingface",
+      source_uri: "HuggingFaceFW/fineweb-edu",
+      version: "v2",
+    });
+    assert.equal(imported.dataset.id, "ds_01");
+    assert.equal(imported.version.version, "v2");
+    assert.equal(imported.import_job.status, "queued");
+
+    const listed = await client.listDatasets();
+    assert.equal(listed.items.length, 1);
+    assert.equal(listed.storage.used_bytes, 1073741824);
+    assert.equal(listed.storage.free_tier_bytes, 107374182400);
+    assert.equal(listed.storage.billable_overage_bytes, 0);
+
+    const detail = await client.getDataset("ds_01");
+    assert.equal(detail.dataset.id, "ds_01");
+    assert.equal(detail.versions.length, 1);
+    assert.equal(detail.latest_import_job, null);
+
+    const deleted = await client.deleteDataset("ds_01");
+    assert.deepEqual(deleted, { id: "ds_01", deleted: true, deleted_at: 1700000002000 });
+  });
 });

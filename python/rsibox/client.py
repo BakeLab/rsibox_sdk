@@ -24,6 +24,10 @@ import httpx
 from ._types import (
     ComputeHealthResponse,
     CreditsResponse,
+    DatasetDetailResponse,
+    DatasetListResponse,
+    DatasetSourceType,
+    DeleteDatasetResponse,
     DirectFileTransferResponse,
     EnrolledNodeListResponse,
     ExecCreatedResponse,
@@ -33,6 +37,8 @@ from ._types import (
     FileDownloadReceipt,
     FilePutResponse,
     HardwareListResponse,
+    ImportDatasetRequest,
+    ImportDatasetResponse,
     MeResponse,
     NodeEnrollTicketResponse,
     PortConnectionResponse,
@@ -1215,6 +1221,57 @@ class RsiboxClient:
             "DELETE",
             f"/v1/nodes/{escaped}",
             query={"org": org},
+            compute=False,
+        )
+
+    # ── Datasets (/v1/datasets*) — 4 operations ───────────────────────────────
+
+    def import_dataset(
+        self,
+        name: str,
+        source_type: DatasetSourceType | str,
+        source_uri: str,
+        *,
+        version: str | None = None,
+    ) -> ImportDatasetResponse:
+        """Queue a dataset import (POST /v1/datasets/import, HTTP 202)."""
+        body: ImportDatasetRequest = {
+            "name": name,
+            "source_type": DatasetSourceType(source_type),
+            "source_uri": source_uri,
+        }
+        if version is not None:
+            body["version"] = version
+        return self._request_json(
+            "POST",
+            "/v1/datasets/import",
+            body=body,
+            compute=False,
+        )
+
+    def list_datasets(self) -> DatasetListResponse:
+        """List accessible datasets and private storage usage (GET /v1/datasets)."""
+        return self._request_json(
+            "GET",
+            "/v1/datasets",
+            compute=False,
+        )
+
+    def get_dataset(self, dataset_id: str) -> DatasetDetailResponse:
+        """Inspect a dataset, its versions, and latest import job (GET /v1/datasets/{id})."""
+        escaped = urllib.parse.quote(dataset_id, safe="")
+        return self._request_json(
+            "GET",
+            f"/v1/datasets/{escaped}",
+            compute=False,
+        )
+
+    def delete_dataset(self, dataset_id: str) -> DeleteDatasetResponse:
+        """Soft-delete a private dataset (DELETE /v1/datasets/{id})."""
+        escaped = urllib.parse.quote(dataset_id, safe="")
+        return self._request_json(
+            "DELETE",
+            f"/v1/datasets/{escaped}",
             compute=False,
         )
 

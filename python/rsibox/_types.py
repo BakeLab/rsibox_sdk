@@ -500,6 +500,106 @@ class UnenrollNodeResponse(TypedDict):
     status: str
 
 
+class DatasetSourceType(StrEnum):
+    huggingface = "huggingface"
+    url = "url"
+    s3 = "s3"
+
+
+class DatasetVisibility(StrEnum):
+    public = "public"
+    private = "private"
+
+
+class DatasetStatus(StrEnum):
+    pending = "pending"
+    importing = "importing"
+    ready = "ready"
+    failed = "failed"
+
+
+class DatasetImportJobStatus(StrEnum):
+    queued = "queued"
+    running = "running"
+    succeeded = "succeeded"
+    failed = "failed"
+
+
+class Dataset(TypedDict):
+    id: str
+    team_id: str | None
+    name: str
+    visibility: DatasetVisibility
+    source_type: DatasetSourceType
+    source_uri: str
+    size_bytes: int
+    status: DatasetStatus
+    created_at: int
+    updated_at: int
+    deleted_at: int | None
+
+
+class DatasetVersion(TypedDict):
+    id: str
+    dataset_id: str
+    version: str
+    digest: str | None
+    size_bytes: int
+    status: DatasetStatus
+    created_at: int
+    ready_at: int | None
+
+
+class DatasetImportJob(TypedDict):
+    id: str
+    dataset_id: str
+    version_id: str
+    team_id: str
+    source_type: DatasetSourceType
+    source_uri: str
+    status: DatasetImportJobStatus
+    error_message: str | None
+    billed_cents: int
+    created_at: int
+    updated_at: int
+
+
+class DatasetStorage(TypedDict):
+    used_bytes: int
+    free_tier_bytes: int
+    billable_overage_bytes: int
+
+
+class ImportDatasetRequest(TypedDict):
+    name: str
+    source_type: DatasetSourceType
+    source_uri: str
+    version: NotRequired[str]
+
+
+class ImportDatasetResponse(TypedDict):
+    dataset: Dataset
+    version: DatasetVersion
+    import_job: DatasetImportJob
+
+
+class DatasetListResponse(TypedDict):
+    items: list[Dataset]
+    storage: DatasetStorage
+
+
+class DatasetDetailResponse(TypedDict):
+    dataset: Dataset
+    versions: list[DatasetVersion]
+    latest_import_job: NotRequired[DatasetImportJob | None]
+
+
+class DeleteDatasetResponse(TypedDict):
+    id: str
+    deleted: bool
+    deleted_at: int
+
+
 __all__ = [
     "ComputeErrorResponse",
     "ComputeErrorBody",
@@ -568,4 +668,17 @@ __all__ = [
     "SetNodeProjectsRequest",
     "SetNodeProjectsResponse",
     "UnenrollNodeResponse",
+    "DatasetSourceType",
+    "DatasetVisibility",
+    "DatasetStatus",
+    "DatasetImportJobStatus",
+    "Dataset",
+    "DatasetVersion",
+    "DatasetImportJob",
+    "DatasetStorage",
+    "ImportDatasetRequest",
+    "ImportDatasetResponse",
+    "DatasetListResponse",
+    "DatasetDetailResponse",
+    "DeleteDatasetResponse",
 ]

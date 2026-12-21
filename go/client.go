@@ -651,6 +651,38 @@ func (c *Client) UnenrollNode(ctx context.Context, node, org string) (gen.Unenro
 	return out, err
 }
 
+// ── Datasets (/v1/datasets*) — 4 operations ─────────────────────────────────
+
+// ImportDataset calls POST /v1/datasets/import (HTTP 202 Accepted).
+func (c *Client) ImportDataset(ctx context.Context, req gen.ImportDatasetRequest) (gen.ImportDatasetResponse, error) {
+	var out gen.ImportDatasetResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/datasets/import", nil, req, &out, false, "", 0)
+	return out, err
+}
+
+// ListDatasets calls GET /v1/datasets.
+func (c *Client) ListDatasets(ctx context.Context) (gen.DatasetListResponse, error) {
+	var out gen.DatasetListResponse
+	err := c.doJSON(ctx, http.MethodGet, "/v1/datasets", nil, nil, &out, false, "", 0)
+	return out, err
+}
+
+// GetDataset calls GET /v1/datasets/{id}.
+func (c *Client) GetDataset(ctx context.Context, id string) (gen.DatasetDetailResponse, error) {
+	var out gen.DatasetDetailResponse
+	path := "/v1/datasets/" + url.PathEscape(id)
+	err := c.doJSON(ctx, http.MethodGet, path, nil, nil, &out, false, "", 0)
+	return out, err
+}
+
+// DeleteDataset calls DELETE /v1/datasets/{id}.
+func (c *Client) DeleteDataset(ctx context.Context, id string) (gen.DeleteDatasetResponse, error) {
+	var out gen.DeleteDatasetResponse
+	path := "/v1/datasets/" + url.PathEscape(id)
+	err := c.doJSON(ctx, http.MethodDelete, path, nil, nil, &out, false, "", 0)
+	return out, err
+}
+
 // Ptr returns a pointer to v. Useful for setting optional fields on gen.* request structs.
 func Ptr[T any](v T) *T { return &v }
 
