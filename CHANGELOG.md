@@ -8,7 +8,7 @@ All notable user-facing changes to the RSIBox SDK and CLI are documented here.
 
 - **Data API**: Added dataset listing, inspection, import, and deletion across OpenAPI, Go, Python, TypeScript SDKs, and the `rsibox` CLI (#18).
 - **GPU discovery and selection**: Unified GPU naming with `--gpu` and the `package-set gpu` preset (#19); added live GPU discovery (`rsibox gpus`) and interactive `--gpu select` (#20).
-- **Multi-node sandbox groups**: Added multi-node sandbox group APIs across Go, Python, and TypeScript SDKs and the `rsibox group` CLI (#21).
+- **Multi-node sandbox groups**: Added multi-node sandbox group APIs in the Go SDK and the `rsibox group` CLI (#21).
 - **Guest-side S3 mounting**: Added `--s3-mount` to `rsibox box create` for mounting S3 buckets inside sandboxes (#22).
 - **Node-project optimistic locking**: Added region and revision fields for optimistic locking on node-project updates across SDKs and CLI (#17).
 - **Direct sandbox port contexts**: Added direct sandbox port connection contexts with automatic lease renewal (#7).
@@ -23,7 +23,6 @@ All notable user-facing changes to the RSIBox SDK and CLI are documented here.
 ### Packaging and Release Infrastructure
 
 - Included SDK licenses and complete npm package contents (#9).
-- Added Gitea-to-PyPI verified release publishing workflow (#8).
 
 ## [1.4.0] - 2026-12-11
 
