@@ -2,6 +2,29 @@
 
 All notable user-facing changes to the RSIBox SDK and CLI are documented here.
 
+## [1.5.0] - 2026-12-22
+
+### New Features
+
+- **Data API**: Added dataset listing, inspection, import, and deletion across OpenAPI, Go, Python, TypeScript SDKs, and the `rsibox` CLI (#18).
+- **GPU discovery and selection**: Unified GPU naming with `--gpu` and the `package-set gpu` preset (#19); added live GPU discovery (`rsibox gpus`) and interactive `--gpu select` (#20).
+- **Multi-node sandbox groups**: Added multi-node sandbox group APIs across Go, Python, and TypeScript SDKs and the `rsibox group` CLI (#21).
+- **Guest-side S3 mounting**: Added `--s3-mount` to `rsibox box create` for mounting S3 buckets inside sandboxes (#22).
+- **Node-project optimistic locking**: Added region and revision fields for optimistic locking on node-project updates across SDKs and CLI (#17).
+- **Direct sandbox port contexts**: Added direct sandbox port connection contexts with automatic lease renewal (#7).
+
+### Performance, Parity, and Reliability
+
+- Switched the Python SDK to `httpx[http2]` and reduced Harbor round-trip overhead (#10).
+- Added inline exec output, `wait` `until_state`, sandbox `quiesce`, direct-transfer caching, and Harbor batch startup across Python, Go, TypeScript, and CLI (#11, #14).
+- Added shared Harbor verifier handoff via sandbox quiesce (#12) and switched guest `system_packages` installation in Harbor to `pacman -Syu` (#16).
+- Eliminated concurrency races, consolidated lifecycle context managers, rejected quiesce on `oom_killed` sandboxes, bounded the direct-transfer negative cache, and synced `memory_limit_mb` (#13, #15).
+
+### Packaging and Release Infrastructure
+
+- Included SDK licenses and complete npm package contents (#9).
+- Added Gitea-to-PyPI verified release publishing workflow (#8).
+
 ## [1.4.0] - 2026-12-11
 
 ### Python SDK
