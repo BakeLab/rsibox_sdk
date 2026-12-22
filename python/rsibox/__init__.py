@@ -1,4 +1,4 @@
-"""Official Python SDK for the RSIBox 1.4.0 public API."""
+"""Official Python SDK for the RSIBox 1.5.0 public API."""
 
 from __future__ import annotations
 
@@ -88,7 +88,7 @@ from .client import RsiboxClient, RunResult, upload_local_file
 from .errors import ExecWaitTimeout, RsiboxAPIError
 from .ports import PortConnectionError, SandboxPortConnection
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 __all__ = [
     "AcceleratorClass",
