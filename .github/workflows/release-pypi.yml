@@ -159,7 +159,7 @@ jobs:
         run: |
           VENV="${RUNNER_TEMP}/smoke-venv"
           python -m venv "$VENV"
-          "$VENV/bin/pip" install --no-deps dist/rsibox-*.whl
+          "$VENV/bin/pip" install dist/rsibox-*.whl
           test "$("$VENV/bin/rsibox" version)" = "${{ steps.meta.outputs.version }}"
           test "$("$VENV/bin/rsi" --version)" = "${{ steps.meta.outputs.version }}"
           (
@@ -174,7 +174,7 @@ jobs:
           $venv = Join-Path $env:RUNNER_TEMP "smoke-venv"
           python -m venv $venv
           $wheel = (Get-ChildItem dist\rsibox-*.whl | Select-Object -First 1).FullName
-          & "$venv\Scripts\pip.exe" install --no-deps $wheel
+          & "$venv\Scripts\pip.exe" install $wheel
           $v1 = (& "$venv\Scripts\rsibox.exe" version).Trim()
           $v2 = (& "$venv\Scripts\rsi.cmd" --version).Trim()
           if ($v1 -ne "${{ steps.meta.outputs.version }}") { throw "rsibox.exe version=$v1" }
