@@ -24,40 +24,44 @@ import (
 const testAPIKey = "rsi_test_cli_unit_0123456789abcdef"
 
 type mockGateway struct {
-	mu                sync.Mutex
-	server            *httptest.Server
-	devicePolls       int
-	signedOut         bool
-	lastProjectHdr    string
-	lastIdempKey      string
-	lastCreateBody    []byte
-	lastExecCmd       []string
-	lastExecTimeoutS  *int
-	lastNetworkWaitS  string
-	lastNodesProject  string
-	lastEnrollProject string
-	sandboxNetwork    string
-	allowedHosts      []string
-	uploadedFiles     map[string][]byte
-	execCalls         int
-	sandboxWaitDone   bool
-	availableGPUs     []map[string]any
-	lastGroupCreate   []byte
-	lastGroupsProject string
-	lastGroupDeleted  string
-	execSandboxes     map[string]string
-	execEnvsBySandbox map[string]map[string]string
-	execExitBySandbox map[string]int
+	mu                  sync.Mutex
+	server              *httptest.Server
+	devicePolls         int
+	signedOut           bool
+	lastProjectHdr      string
+	lastIdempKey        string
+	lastCreateBody      []byte
+	lastExecCmd         []string
+	lastExecTimeoutS    *int
+	lastNetworkWaitS    string
+	lastNodesProject    string
+	lastEnrollProject   string
+	sandboxNetwork      string
+	allowedHosts        []string
+	uploadedFiles       map[string][]byte
+	execCalls           int
+	sandboxWaitDone     bool
+	availableGPUs       []map[string]any
+	lastGroupCreate     []byte
+	lastGroupsProject   string
+	lastGroupDeleted    string
+	execSandboxes       map[string]string
+	execEnvsBySandbox   map[string]map[string]string
+	execExitBySandbox   map[string]int
+	execStderrBySandbox map[string]string
+	execCmds            [][]string
+	execEnvs            []map[string]string
 }
 
 func newMockGateway(t *testing.T) *mockGateway {
 	t.Helper()
 	mg := &mockGateway{
-		sandboxNetwork:    "gateway",
-		uploadedFiles:     make(map[string][]byte),
-		execSandboxes:     make(map[string]string),
-		execEnvsBySandbox: make(map[string]map[string]string),
-		execExitBySandbox: make(map[string]int),
+		sandboxNetwork:      "gateway",
+		uploadedFiles:       make(map[string][]byte),
+		execSandboxes:       make(map[string]string),
+		execEnvsBySandbox:   make(map[string]map[string]string),
+		execExitBySandbox:   make(map[string]int),
+		execStderrBySandbox: make(map[string]string),
 	}
 	mg.server = httptest.NewServer(http.HandlerFunc(mg.handle))
 	t.Cleanup(mg.server.Close)
@@ -261,6 +265,7 @@ func (mg *mockGateway) handle(w http.ResponseWriter, r *http.Request) {
 		callNum := mg.execCalls
 		mg.lastExecCmd = body.Cmd
 		mg.lastExecTimeoutS = body.TimeoutS
+		mg.execCmds = append(mg.execCmds, slices.Clone(body.Cmd))
 		execID := "exec_1"
 		if sandboxID != "sb_123" {
 			execID = fmt.Sprintf("exec_%d", callNum)
@@ -272,6 +277,9 @@ func (mg *mockGateway) handle(w http.ResponseWriter, r *http.Request) {
 				envCopy[k] = v
 			}
 			mg.execEnvsBySandbox[sandboxID] = envCopy
+			mg.execEnvs = append(mg.execEnvs, envCopy)
+		} else {
+			mg.execEnvs = append(mg.execEnvs, nil)
 		}
 		mg.mu.Unlock()
 		writeResp(http.StatusAccepted, map[string]any{"exec_id": execID, "run_id": "run_1"})
@@ -284,10 +292,19 @@ func (mg *mockGateway) handle(w http.ResponseWriter, r *http.Request) {
 			sandboxID = "sb_123"
 		}
 		exitCode := mg.execExitBySandbox[sandboxID]
+		stderrData := mg.execStderrBySandbox[sandboxID]
 		mg.mu.Unlock()
 		stdoutData := "hello from sandbox\n"
 		if sandboxID != "sb_123" {
 			stdoutData = fmt.Sprintf("hello from %s\n", sandboxID)
+		}
+		stderrSegments := []map[string]any{}
+		stderrNext := 0
+		if stderrData != "" {
+			stderrSegments = []map[string]any{
+				{"id": 1, "data": stderrData, "ts_ms": 1700000003000, "timestamp": time.UnixMilli(1700000003000).UTC()},
+			}
+			stderrNext = 1
 		}
 		writeResp(http.StatusOK, map[string]any{
 			"exec": map[string]any{
@@ -306,8 +323,8 @@ func (mg *mockGateway) handle(w http.ResponseWriter, r *http.Request) {
 				},
 			},
 			"stderr": map[string]any{
-				"next_since": 0,
-				"segments":   []map[string]any{},
+				"next_since": stderrNext,
+				"segments":   stderrSegments,
 			},
 		})
 
@@ -1607,5 +1624,287 @@ func TestGroupCommands(t *testing.T) {
 	out, _, err = runCLI(t, "group", "stop", "grp_123", "--json")
 	if err != nil || !strings.Contains(out, `"grp_123"`) || !strings.Contains(out, `"terminating"`) {
 		t.Fatalf("group stop --json failed: err=%v out=%s", err, out)
+	}
+}
+
+func TestParseS3MountSpecAndValidation(t *testing.T) {
+	validCases := []struct {
+		raw  string
+		want s3MountSpec
+	}{
+		{
+			raw: "s3://my-bucket:/mnt/data",
+			want: s3MountSpec{
+				Bucket:    "my-bucket",
+				Prefix:    "",
+				MountPath: "/mnt/data",
+				ReadOnly:  true,
+			},
+		},
+		{
+			raw: "s3://my-bucket/sub/prefix:/mnt/data:ro",
+			want: s3MountSpec{
+				Bucket:    "my-bucket",
+				Prefix:    "sub/prefix",
+				MountPath: "/mnt/data",
+				ReadOnly:  true,
+			},
+		},
+		{
+			raw: "s3://my-bucket.123/datasets/train:/mnt/train:rw",
+			want: s3MountSpec{
+				Bucket:    "my-bucket.123",
+				Prefix:    "datasets/train",
+				MountPath: "/mnt/train",
+				ReadOnly:  false,
+			},
+		},
+	}
+	for _, tc := range validCases {
+		got, err := parseS3MountSpec(tc.raw)
+		if err != nil {
+			t.Fatalf("parseS3MountSpec(%q) unexpected error: %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Fatalf("parseS3MountSpec(%q) = %+v, want %+v", tc.raw, got, tc.want)
+		}
+	}
+
+	invalidSpecs := []string{
+		"",
+		"bucket:/mnt/data",
+		"s3://bucket",
+		"s3://bucket:/mnt/data:ro:extra",
+		"s3://UPPER-BUCKET:/mnt/data",
+		"s3://ab:/mnt/data",
+		"s3://-badbucket:/mnt/data",
+		"s3://bad..bucket:/mnt/data",
+		"s3://bad_bucket:/mnt/data",
+		"s3://my-bucket:relative/path",
+		"s3://my-bucket:/",
+		"s3://my-bucket:/mnt/../etc",
+		"s3://my-bucket:/mnt/data;id",
+		"s3://my-bucket:/mnt/$(whoami)",
+		"s3://my-bucket/sub;id:/mnt/data",
+		"s3://my-bucket/sub/../secret:/mnt/data",
+		"s3://my-bucket:/mnt/data:readwrite",
+		"s3://my-bucket:/mnt/data:",
+	}
+	for _, raw := range invalidSpecs {
+		if got, err := parseS3MountSpec(raw); err == nil {
+			t.Fatalf("parseS3MountSpec(%q) succeeded with %+v, want error", raw, got)
+		}
+	}
+
+	mg := newMockGateway(t)
+	setupCLIEnv(t, mg.server.URL, testAPIKey)
+	t.Setenv("AWS_ACCESS_KEY_ID", "")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+	t.Setenv("AWS_SESSION_TOKEN", "")
+	t.Setenv("AWS_REGION", "")
+	t.Setenv("AWS_DEFAULT_REGION", "")
+
+	// --network none conflicts with --s3-mount and must fail fast before any API call.
+	_, _, err := runCLI(t, "box", "create", "--s3-mount", "s3://my-bucket:/mnt/data", "--network", "none")
+	if err == nil || !strings.Contains(err.Error(), "--network none") {
+		t.Fatalf("expected --network none conflict error, got: %v", err)
+	}
+
+	// --no-wait conflicts with --s3-mount.
+	_, _, err = runCLI(t, "box", "create", "--s3-mount", "s3://my-bucket:/mnt/data", "--no-wait")
+	if err == nil || !strings.Contains(err.Error(), "--no-wait") {
+		t.Fatalf("expected --no-wait conflict error, got: %v", err)
+	}
+
+	// Duplicate mount paths are rejected.
+	_, _, err = runCLI(t, "box", "create",
+		"--s3-mount", "s3://bucket-a:/mnt/data",
+		"--s3-mount", "s3://bucket-b:/mnt/data",
+	)
+	if err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("expected duplicate mount path error, got: %v", err)
+	}
+
+	// Invalid --s3-endpoint (non-HTTP or embedded credentials) and invalid --s3-cache are rejected.
+	for _, args := range [][]string{
+		{"box", "create", "--s3-mount", "s3://my-bucket:/mnt/data", "--s3-endpoint", "ftp://s3.example.com"},
+		{"box", "create", "--s3-mount", "s3://my-bucket:/mnt/data", "--s3-endpoint", "https://user:pass@s3.example.com"},
+		{"box", "create", "--s3-mount", "s3://my-bucket:/mnt/data", "--s3-cache", "relative/cache"},
+		{"box", "create", "--s3-mount", "s3://my-bucket:/mnt/data", "--s3-region", "us-east-1;id"},
+	} {
+		if _, _, err := runCLI(t, args...); err == nil {
+			t.Fatalf("runCLI(%v) succeeded, want validation error", args)
+		}
+	}
+
+	// Incomplete AWS credentials fail fast.
+	t.Setenv("AWS_ACCESS_KEY_ID", "test-only-access-key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+	_, _, err = runCLI(t, "box", "create", "--s3-mount", "s3://my-bucket:/mnt/data")
+	if err == nil || !strings.Contains(err.Error(), "incomplete AWS credentials") {
+		t.Fatalf("expected incomplete AWS credentials error, got: %v", err)
+	}
+
+	mg.mu.Lock()
+	createCalled := len(mg.lastCreateBody) > 0
+	execCalls := mg.execCalls
+	mg.mu.Unlock()
+	if createCalled || execCalls != 0 {
+		t.Fatalf("validation failures should not call API: createCalled=%v execCalls=%d", createCalled, execCalls)
+	}
+}
+
+func TestBoxCreateS3MountAuthenticatedAndPublic(t *testing.T) {
+	const (
+		fakeAccessKey = "test-access-key-id-98765"
+		fakeSecretKey = "test-secret-access-key-abcdef0123456789"
+		fakeSessToken = "test-session-token-xyz"
+	)
+
+	// 1. Authenticated mount with custom endpoint, region from AWS_REGION, cache dir, and both :ro and :rw mounts.
+	mg := newMockGateway(t)
+	setupCLIEnv(t, mg.server.URL, testAPIKey)
+	t.Setenv("AWS_ACCESS_KEY_ID", fakeAccessKey)
+	t.Setenv("AWS_SECRET_ACCESS_KEY", fakeSecretKey)
+	t.Setenv("AWS_SESSION_TOKEN", fakeSessToken)
+	t.Setenv("AWS_REGION", "ap-southeast-1")
+	t.Setenv("AWS_DEFAULT_REGION", "")
+
+	out, _, err := runCLI(t, "box", "create",
+		"--name", "s3-box",
+		"--s3-mount", "s3://ml-datasets/imagenet/v1:/mnt/data:ro",
+		"--s3-mount", "s3://ml-checkpoints:/mnt/out:rw",
+		"--s3-endpoint", "https://r2.example.com",
+		"--s3-cache", "/tmp/s3-cache",
+		"--json",
+	)
+	if err != nil {
+		t.Fatalf("box create --s3-mount failed: %v", err)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(out), "{") || !strings.Contains(out, `"sb_new_1"`) {
+		t.Fatalf("unexpected box create JSON output:\n%s", out)
+	}
+
+	mg.mu.Lock()
+	createRaw := string(mg.lastCreateBody)
+	execCmds := slices.Clone(mg.execCmds)
+	execEnvs := slices.Clone(mg.execEnvs)
+	mg.mu.Unlock()
+
+	// Verify network defaulted to gateway and zero credentials leaked into create spec.
+	var createReq struct {
+		Spec struct {
+			Network string `json:"network"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal([]byte(createRaw), &createReq); err != nil {
+		t.Fatalf("unmarshal create body: %v (raw=%s)", err, createRaw)
+	}
+	if createReq.Spec.Network != "gateway" {
+		t.Fatalf("spec.network = %q, want gateway", createReq.Spec.Network)
+	}
+	for _, secret := range []string{fakeAccessKey, fakeSecretKey, fakeSessToken} {
+		if strings.Contains(createRaw, secret) {
+			t.Fatalf("AWS secret %q leaked into create sandbox spec!", secret)
+		}
+	}
+
+	if len(execCmds) != 2 || len(execEnvs) != 2 {
+		t.Fatalf("expected 2 exec calls for 2 --s3-mount flags, got cmds=%d envs=%d", len(execCmds), len(execEnvs))
+	}
+
+	// Verify neither exec command interpolates AWS credentials.
+	for i, cmd := range execCmds {
+		joined := strings.Join(cmd, " ")
+		for _, secret := range []string{fakeAccessKey, fakeSecretKey, fakeSessToken} {
+			if strings.Contains(joined, secret) {
+				t.Fatalf("exec[%d] cmd leaked AWS secret %q: %v", i, secret, cmd)
+			}
+		}
+		if execEnvs[i]["AWS_ACCESS_KEY_ID"] != fakeAccessKey ||
+			execEnvs[i]["AWS_SECRET_ACCESS_KEY"] != fakeSecretKey ||
+			execEnvs[i]["AWS_SESSION_TOKEN"] != fakeSessToken {
+			t.Fatalf("exec[%d] env = %+v, want AWS credentials in env map", i, execEnvs[i])
+		}
+	}
+
+	// Mount 1 (:ro with prefix, endpoint, region, cache).
+	cmd0 := execCmds[0]
+	for _, want := range []string{
+		"mount-s3", "--read-only", "--prefix", "imagenet/v1",
+		"--endpoint-url", "https://r2.example.com",
+		"--region", "ap-southeast-1",
+		"--cache", "/tmp/s3-cache",
+		"ml-datasets", "/mnt/data",
+	} {
+		if !slices.Contains(cmd0, want) {
+			t.Fatalf("mount 1 cmd missing %q: %v", want, cmd0)
+		}
+	}
+	for _, forbidden := range []string{"--allow-delete", "--allow-overwrite", "--no-sign-request"} {
+		if slices.Contains(cmd0, forbidden) {
+			t.Fatalf("mount 1 (:ro authenticated) should not include %q: %v", forbidden, cmd0)
+		}
+	}
+
+	// Mount 2 (:rw without prefix).
+	cmd1 := execCmds[1]
+	for _, want := range []string{
+		"mount-s3", "--allow-delete", "--allow-overwrite",
+		"--endpoint-url", "https://r2.example.com",
+		"--region", "ap-southeast-1",
+		"--cache", "/tmp/s3-cache",
+		"ml-checkpoints", "/mnt/out",
+	} {
+		if !slices.Contains(cmd1, want) {
+			t.Fatalf("mount 2 cmd missing %q: %v", want, cmd1)
+		}
+	}
+	for _, forbidden := range []string{"--read-only", "--prefix", "--no-sign-request"} {
+		if slices.Contains(cmd1, forbidden) {
+			t.Fatalf("mount 2 (:rw authenticated) should not include %q: %v", forbidden, cmd1)
+		}
+	}
+
+	// 2. Public bucket mount when AWS credentials are unset -> --no-sign-request and nil env.
+	mgPub := newMockGateway(t)
+	setupCLIEnv(t, mgPub.server.URL, testAPIKey)
+	t.Setenv("AWS_ACCESS_KEY_ID", "")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+	t.Setenv("AWS_SESSION_TOKEN", "")
+	t.Setenv("AWS_REGION", "")
+	t.Setenv("AWS_DEFAULT_REGION", "us-west-2")
+
+	_, _, err = runCLI(t, "box", "create", "--s3-mount", "s3://public-bucket:/mnt/public")
+	if err != nil {
+		t.Fatalf("box create public --s3-mount failed: %v", err)
+	}
+	mgPub.mu.Lock()
+	pubCmds := slices.Clone(mgPub.execCmds)
+	pubEnvs := slices.Clone(mgPub.execEnvs)
+	mgPub.mu.Unlock()
+	if len(pubCmds) != 1 || len(pubEnvs) != 1 {
+		t.Fatalf("expected 1 exec call for public mount, got %d", len(pubCmds))
+	}
+	if len(pubEnvs[0]) != 0 {
+		t.Fatalf("expected empty env for public mount, got %+v", pubEnvs[0])
+	}
+	for _, want := range []string{"mount-s3", "--read-only", "--region", "us-west-2", "--no-sign-request", "public-bucket", "/mnt/public"} {
+		if !slices.Contains(pubCmds[0], want) {
+			t.Fatalf("public mount cmd missing %q: %v", want, pubCmds[0])
+		}
+	}
+
+	// 3. Missing mount-s3 binary fails cleanly with a helpful error message.
+	mgFail := newMockGateway(t)
+	mgFail.mu.Lock()
+	mgFail.execExitBySandbox["sb_new_1"] = 127
+	mgFail.execStderrBySandbox["sb_new_1"] = "sh: 1: mount-s3: not found\n"
+	mgFail.mu.Unlock()
+	setupCLIEnv(t, mgFail.server.URL, testAPIKey)
+
+	_, _, err = runCLI(t, "box", "create", "--s3-mount", "s3://public-bucket:/mnt/public")
+	if err == nil || !strings.Contains(err.Error(), "mount-s3 is not installed") || !strings.Contains(err.Error(), "sb_new_1") {
+		t.Fatalf("expected helpful missing mount-s3 error mentioning sb_new_1, got: %v", err)
 	}
 }

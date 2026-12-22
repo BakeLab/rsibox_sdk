@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -185,6 +188,261 @@ func parseAcceleratorSpec(raw string) (*gen.AcceleratorRequest, error) {
 	return &gen.AcceleratorRequest{Model: &target, Count: &count}, nil
 }
 
+type s3MountSpec struct {
+	Bucket    string
+	Prefix    string
+	MountPath string
+	ReadOnly  bool
+}
+
+func (m s3MountSpec) SourceURI() string {
+	if m.Prefix != "" {
+		return "s3://" + m.Bucket + "/" + m.Prefix
+	}
+	return "s3://" + m.Bucket
+}
+
+type s3MountOptions struct {
+	Endpoint string
+	Region   string
+	CacheDir string
+}
+
+var (
+	s3BucketPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+	s3RegionPattern = regexp.MustCompile(`^[a-zA-Z0-9-]+$`)
+)
+
+func hasUnsafeShellChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c == 0x7f {
+			return true
+		}
+		switch c {
+		case ';', '&', '|', '$', '`', '(', ')', '<', '>', '\'', '"', '\\', '!', '*', '?', '[', ']', '{', '}', '~', '#':
+			return true
+		}
+	}
+	return false
+}
+
+func validateGuestAbsPath(raw, label string) (string, error) {
+	if raw == "" || !strings.HasPrefix(raw, "/") {
+		return "", fmt.Errorf("%s %q must be an absolute guest path", label, raw)
+	}
+	if hasUnsafeShellChars(raw) {
+		return "", fmt.Errorf("%s %q contains invalid characters", label, raw)
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == "." || seg == ".." {
+			return "", fmt.Errorf("%s %q must be a clean absolute path without . or .. segments", label, raw)
+		}
+	}
+	cleaned := path.Clean(raw)
+	if cleaned == "/" {
+		return "", fmt.Errorf("%s cannot be \"/\"", label)
+	}
+	return cleaned, nil
+}
+
+func parseS3MountSpec(raw string) (s3MountSpec, error) {
+	s := strings.TrimSpace(raw)
+	if !strings.HasPrefix(s, "s3://") {
+		return s3MountSpec{}, fmt.Errorf("invalid --s3-mount %q (expected s3://<bucket>[/<prefix>]:<guest_mount_path>[:ro|rw])", raw)
+	}
+	rest := strings.TrimPrefix(s, "s3://")
+	parts := strings.Split(rest, ":")
+	if len(parts) < 2 || len(parts) > 3 {
+		return s3MountSpec{}, fmt.Errorf("invalid --s3-mount %q (expected s3://<bucket>[/<prefix>]:<guest_mount_path>[:ro|rw])", raw)
+	}
+	source, mountRaw := parts[0], parts[1]
+	readOnly := true
+	if len(parts) == 3 {
+		switch parts[2] {
+		case "ro":
+			readOnly = true
+		case "rw":
+			readOnly = false
+		default:
+			return s3MountSpec{}, fmt.Errorf("invalid --s3-mount mode %q in %q (expected ro or rw)", parts[2], raw)
+		}
+	}
+
+	bucket, prefix, _ := strings.Cut(source, "/")
+	if !s3BucketPattern.MatchString(bucket) || strings.Contains(bucket, "..") {
+		return s3MountSpec{}, fmt.Errorf("invalid S3 bucket name %q in --s3-mount %q", bucket, raw)
+	}
+	if prefix != "" {
+		if strings.HasPrefix(prefix, "/") || hasUnsafeShellChars(prefix) {
+			return s3MountSpec{}, fmt.Errorf("invalid S3 prefix %q in --s3-mount %q", prefix, raw)
+		}
+		for _, seg := range strings.Split(prefix, "/") {
+			if seg == "." || seg == ".." {
+				return s3MountSpec{}, fmt.Errorf("invalid S3 prefix %q in --s3-mount %q", prefix, raw)
+			}
+		}
+	}
+
+	mountPath, err := validateGuestAbsPath(mountRaw, "--s3-mount path")
+	if err != nil {
+		return s3MountSpec{}, err
+	}
+
+	return s3MountSpec{
+		Bucket:    bucket,
+		Prefix:    prefix,
+		MountPath: mountPath,
+		ReadOnly:  readOnly,
+	}, nil
+}
+
+func validateS3MountOptions(endpoint, region, cacheDir string) (s3MountOptions, error) {
+	opts := s3MountOptions{}
+	endpoint = strings.TrimSpace(endpoint)
+	if endpoint != "" {
+		if hasUnsafeShellChars(endpoint) {
+			return s3MountOptions{}, fmt.Errorf("invalid --s3-endpoint %q", endpoint)
+		}
+		u, err := url.Parse(endpoint)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return s3MountOptions{}, fmt.Errorf("invalid --s3-endpoint %q (expected http:// or https:// URL)", endpoint)
+		}
+		if u.User != nil {
+			return s3MountOptions{}, errors.New("--s3-endpoint must not embed credentials; set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment")
+		}
+		opts.Endpoint = endpoint
+	}
+
+	region = strings.TrimSpace(region)
+	if region == "" {
+		region = strings.TrimSpace(os.Getenv("AWS_REGION"))
+	}
+	if region == "" {
+		region = strings.TrimSpace(os.Getenv("AWS_DEFAULT_REGION"))
+	}
+	if region != "" {
+		if !s3RegionPattern.MatchString(region) {
+			return s3MountOptions{}, fmt.Errorf("invalid --s3-region %q", region)
+		}
+		opts.Region = region
+	}
+
+	cacheDir = strings.TrimSpace(cacheDir)
+	if cacheDir != "" {
+		cleaned, err := validateGuestAbsPath(cacheDir, "--s3-cache")
+		if err != nil {
+			return s3MountOptions{}, err
+		}
+		opts.CacheDir = cleaned
+	}
+	return opts, nil
+}
+
+func s3CredentialsFromEnv() (map[string]string, error) {
+	accessKey := os.Getenv("AWS_ACCESS_KEY_ID")
+	secretKey := os.Getenv("AWS_SECRET_ACCESS_KEY")
+	sessionToken := os.Getenv("AWS_SESSION_TOKEN")
+	if (accessKey == "") != (secretKey == "") {
+		return nil, errors.New("incomplete AWS credentials: both AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set (or unset both for public buckets)")
+	}
+	if accessKey == "" {
+		return nil, nil
+	}
+	env := map[string]string{
+		"AWS_ACCESS_KEY_ID":     accessKey,
+		"AWS_SECRET_ACCESS_KEY": secretKey,
+	}
+	if sessionToken != "" {
+		env["AWS_SESSION_TOKEN"] = sessionToken
+	}
+	return env, nil
+}
+
+func buildS3MountExecRequest(m s3MountSpec, opts s3MountOptions, env map[string]string) gen.ExecSandboxRequest {
+	mountArgs := []string{"mount-s3"}
+	if m.ReadOnly {
+		mountArgs = append(mountArgs, "--read-only")
+	} else {
+		mountArgs = append(mountArgs, "--allow-delete", "--allow-overwrite")
+	}
+	if m.Prefix != "" {
+		mountArgs = append(mountArgs, "--prefix", m.Prefix)
+	}
+	if opts.Endpoint != "" {
+		mountArgs = append(mountArgs, "--endpoint-url", opts.Endpoint)
+	}
+	if opts.Region != "" {
+		mountArgs = append(mountArgs, "--region", opts.Region)
+	}
+	if opts.CacheDir != "" {
+		mountArgs = append(mountArgs, "--cache", opts.CacheDir)
+	}
+	if len(env) == 0 {
+		mountArgs = append(mountArgs, "--no-sign-request")
+	}
+	mountArgs = append(mountArgs, m.Bucket, m.MountPath)
+
+	var cmd []string
+	if opts.CacheDir != "" {
+		cmd = append([]string{
+			"sh", "-c",
+			`mkdir -p "$1" "$2" && shift 2 && "$@"`,
+			"rsibox-s3-mount",
+			m.MountPath,
+			opts.CacheDir,
+		}, mountArgs...)
+	} else {
+		cmd = append([]string{
+			"sh", "-c",
+			`mkdir -p "$1" && shift && "$@"`,
+			"rsibox-s3-mount",
+			m.MountPath,
+		}, mountArgs...)
+	}
+
+	timeoutS := 60
+	req := gen.ExecSandboxRequest{
+		Cmd:      cmd,
+		TimeoutS: &timeoutS,
+	}
+	if len(env) > 0 {
+		envCopy := make(map[string]string, len(env))
+		for k, v := range env {
+			envCopy[k] = v
+		}
+		req.Env = &envCopy
+	}
+	return req
+}
+
+func mountS3InSandbox(ctx context.Context, c *rsibox.Client, boxID string, mounts []s3MountSpec, opts s3MountOptions, env map[string]string) error {
+	for _, m := range mounts {
+		req := buildS3MountExecRequest(m, opts, env)
+		res, err := c.RunCommand(ctx, boxID, req)
+		if err != nil {
+			return fmt.Errorf("sandbox %s created, but failed to mount %s at %s: %w", boxID, m.SourceURI(), m.MountPath, err)
+		}
+		if res.ExitCode != nil && *res.ExitCode != 0 {
+			detail := strings.TrimSpace(res.Stderr)
+			if detail == "" {
+				detail = strings.TrimSpace(res.Stdout)
+			}
+			if *res.ExitCode == 127 || strings.Contains(detail, "mount-s3: not found") || strings.Contains(detail, "mount-s3: command not found") {
+				return fmt.Errorf("sandbox %s created, but mount-s3 is not installed in the sandbox image (cannot mount %s at %s): install Mountpoint for Amazon S3 (mount-s3) in the guest image", boxID, m.SourceURI(), m.MountPath)
+			}
+			if detail != "" {
+				return fmt.Errorf("sandbox %s created, but failed to mount %s at %s (exit %d): %s", boxID, m.SourceURI(), m.MountPath, *res.ExitCode, detail)
+			}
+			return fmt.Errorf("sandbox %s created, but failed to mount %s at %s (exit %d)", boxID, m.SourceURI(), m.MountPath, *res.ExitCode)
+		}
+		if res.State != string(gen.Done) && res.ExitCode == nil {
+			return fmt.Errorf("sandbox %s created, but mount %s at %s ended in state %q", boxID, m.SourceURI(), m.MountPath, res.State)
+		}
+	}
+	return nil
+}
+
 func boxCommand(a *app) *cobra.Command {
 	root := &cobra.Command{
 		Use:     "box",
@@ -223,6 +481,10 @@ func boxCreateCmd(a *app) *cobra.Command {
 		allowHosts     []string
 		ingressPorts   []int
 		ingressCIDRs   []string
+		s3Mounts       []string
+		s3Endpoint     string
+		s3Region       string
+		s3Cache        string
 		idempotencyKey string
 		noWait         bool
 		asJSON         bool
@@ -299,13 +561,48 @@ func boxCreateCmd(a *app) *cobra.Command {
 				}
 			}
 
-			if network == "" && (len(allowHosts) > 0 || len(ingressPorts) > 0) {
+			var (
+				parsedS3Mounts []s3MountSpec
+				s3Opts         s3MountOptions
+				s3Env          map[string]string
+			)
+			if len(s3Mounts) > 0 {
+				if noWait {
+					return errors.New("--s3-mount cannot be used with --no-wait (sandbox must be running to mount S3)")
+				}
+				seenPaths := make(map[string]struct{}, len(s3Mounts))
+				for _, raw := range s3Mounts {
+					m, err := parseS3MountSpec(raw)
+					if err != nil {
+						return err
+					}
+					if _, dup := seenPaths[m.MountPath]; dup {
+						return fmt.Errorf("duplicate --s3-mount guest path %q", m.MountPath)
+					}
+					seenPaths[m.MountPath] = struct{}{}
+					parsedS3Mounts = append(parsedS3Mounts, m)
+				}
+				var err error
+				s3Opts, err = validateS3MountOptions(s3Endpoint, s3Region, s3Cache)
+				if err != nil {
+					return err
+				}
+				s3Env, err = s3CredentialsFromEnv()
+				if err != nil {
+					return err
+				}
+			}
+
+			if network == "" && (len(allowHosts) > 0 || len(ingressPorts) > 0 || len(parsedS3Mounts) > 0) {
 				network = string(gen.Gateway)
 			}
 			if network != "" {
 				mode := gen.SandboxNetworkMode(network)
 				if mode != gen.Gateway && mode != gen.None {
 					return fmt.Errorf("invalid --network %q (expected gateway or none)", network)
+				}
+				if len(parsedS3Mounts) > 0 && mode == gen.None {
+					return errors.New("--s3-mount requires network access and cannot be used with --network none")
 				}
 				spec.Network = &mode
 			}
@@ -343,6 +640,11 @@ func boxCreateCmd(a *app) *cobra.Command {
 					return err
 				}
 			}
+			if len(parsedS3Mounts) > 0 {
+				if err := mountS3InSandbox(cmd.Context(), c, box.Id, parsedS3Mounts, s3Opts, s3Env); err != nil {
+					return err
+				}
+			}
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), box)
 			}
@@ -362,6 +664,10 @@ func boxCreateCmd(a *app) *cobra.Command {
 	fs.StringArrayVar(&allowHosts, "allow-host", nil, "Allowed egress hostname pattern (repeatable)")
 	fs.IntSliceVar(&ingressPorts, "ingress-port", nil, "Guest loopback TCP port exposed via TLS tunnel (repeatable)")
 	fs.StringArrayVar(&ingressCIDRs, "ingress-allow-cidr", nil, "IPv4 CIDR allowed to access ingress ports (repeatable)")
+	fs.StringArrayVar(&s3Mounts, "s3-mount", nil, "Mount an S3 bucket inside the guest via mount-s3: s3://<bucket>[/<prefix>]:<guest_mount_path>[:ro|rw] (repeatable)")
+	fs.StringVar(&s3Endpoint, "s3-endpoint", "", "Custom S3-compatible endpoint URL for --s3-mount (e.g. Cloudflare R2, Aliyun OSS, MinIO)")
+	fs.StringVar(&s3Region, "s3-region", "", "S3 region for --s3-mount (defaults to AWS_REGION / AWS_DEFAULT_REGION)")
+	fs.StringVar(&s3Cache, "s3-cache", "", "Optional guest local cache directory passed as --cache to mount-s3")
 	fs.StringVar(&idempotencyKey, "idempotency-key", "", "Idempotency-Key for safe retries")
 	fs.BoolVar(&noWait, "no-wait", false, "Return immediately after create without waiting for running state")
 	fs.BoolVar(&asJSON, "json", false, "Output sandbox record as JSON")
