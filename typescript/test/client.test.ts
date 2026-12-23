@@ -259,7 +259,7 @@ describe("RsiboxClient (TypeScript)", () => {
           return sendJson(200, { items: [sampleSandbox().hardware] });
         }
         if (m === "GET" && p === "/v1/credits") {
-          return sendJson(200, { next_expiry: null, balance_micro: 1000000, balance: 1.0, granted_micro: 1000000, spent_last_24h_micro: 0, ledger: [] });
+          return sendJson(200, { next_expiry: null, balance_micro: 1000000, granted_micro: 1000000, spent_last_24h_micro: 0, ledger: [] });
         }
         if (m === "POST" && p === "/v1/nodes/enroll-ticket") {
           return sendJson(201, {
@@ -329,7 +329,7 @@ describe("RsiboxClient (TypeScript)", () => {
     assert.equal((await client.getProjectOffers("default")).project, "default");
     assert.equal((await client.listPrices("default")).currency, "USD");
     assert.equal((await client.listHardware("default")).items.length, 1);
-    assert.equal((await client.getCredits()).balance, 1.0);
+    assert.equal((await client.getCredits()).balance_micro, 1000000);
 
     assert.equal((await client.createNodeEnrollTicket({ name: "worker-a" })).node_id, "node_1");
     assert.equal((await client.listEnrolledNodes({ org: "acme" })).items.length, 0);
@@ -754,7 +754,6 @@ describe("RsiboxClient (TypeScript)", () => {
               status: "pending",
               created_at: 1700000000000,
               updated_at: 1700000000000,
-              deleted_at: null,
             },
             version: {
               id: "dsv_01",
@@ -775,7 +774,6 @@ describe("RsiboxClient (TypeScript)", () => {
               source_uri: "HuggingFaceFW/fineweb-edu",
               status: "queued",
               error_message: null,
-              billed_cents: 0,
               created_at: 1700000000000,
               updated_at: 1700000000000,
             },
@@ -798,7 +796,6 @@ describe("RsiboxClient (TypeScript)", () => {
                 status: "ready",
                 created_at: 1700000000000,
                 updated_at: 1700000001000,
-                deleted_at: null,
               },
             ],
             storage: {
@@ -824,7 +821,6 @@ describe("RsiboxClient (TypeScript)", () => {
               status: "ready",
               created_at: 1700000000000,
               updated_at: 1700000001000,
-              deleted_at: null,
             },
             versions: [
               {

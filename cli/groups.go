@@ -47,7 +47,6 @@ func groupCreateCmd(a *app) *cobra.Command {
 		diskSpec    string
 		life        string
 		region      string
-		fabricGroup string
 		failFast    bool
 		specFile    string
 		asJSON      bool
@@ -83,9 +82,6 @@ func groupCreateCmd(a *app) *cobra.Command {
 				}
 				if cmd.Flags().Changed("region") {
 					req.Region = region
-				}
-				if cmd.Flags().Changed("fabric-group") {
-					req.FabricGroup = fabricGroup
 				}
 				if cmd.Flags().Changed("fail-fast") {
 					req.FailFast = rsibox.Ptr(failFast)
@@ -151,9 +147,8 @@ func groupCreateCmd(a *app) *cobra.Command {
 				}
 
 				req = rsibox.CreateGroupRequest{
-					Name:        name,
-					Region:      region,
-					FabricGroup: fabricGroup,
+					Name:   name,
+					Region: region,
 					Roles: []rsibox.GroupRoleSpec{
 						{
 							Role:  roleName,
@@ -192,7 +187,6 @@ func groupCreateCmd(a *app) *cobra.Command {
 	fs.StringVar(&diskSpec, "disk", "", "Disk capacity per node (e.g. 50GiB, 100GB)")
 	fs.StringVar(&life, "life", "", "Sandbox lifetime from first running state (e.g. 30m, 2h, 24h)")
 	fs.StringVar(&region, "region", "", "Target region")
-	fs.StringVar(&fabricGroup, "fabric-group", "", "Target fabric communication group")
 	fs.BoolVar(&failFast, "fail-fast", false, "Stop all group members if any member fails")
 	fs.StringVar(&specFile, "spec-file", "", "Path to heterogeneous multi-role group spec JSON file (or - for stdin)")
 	fs.BoolVar(&asJSON, "json", false, "Output group record as JSON")
@@ -227,13 +221,12 @@ func groupListCmd(a *app) *cobra.Command {
 				rows = append(rows, []string{
 					g.GroupID,
 					dash(g.Name),
-					dash(g.FabricGroup),
 					strconv.Itoa(g.WorldSize),
 					formatGroupMaster(g.MasterAddr, g.MasterPort),
 					created,
 				})
 			}
-			return writeTable(cmd.OutOrStdout(), []string{"GROUP ID", "NAME", "FABRIC GROUP", "WORLD SIZE", "MASTER", "CREATED"}, rows)
+			return writeTable(cmd.OutOrStdout(), []string{"GROUP ID", "NAME", "WORLD SIZE", "MASTER", "CREATED"}, rows)
 		},
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output groups as JSON")
@@ -532,7 +525,6 @@ func printGroupSummary(w io.Writer, group rsibox.GroupResponse) error {
 	pairs := [][2]string{
 		{"Group ID", group.GroupID},
 		{"Name", dash(group.Name)},
-		{"Fabric Group", dash(group.FabricGroup)},
 		{"World Size", strconv.Itoa(group.WorldSize)},
 		{"Master", formatGroupMaster(group.MasterAddr, group.MasterPort)},
 		{"Fail Fast", strconv.FormatBool(group.FailFast)},

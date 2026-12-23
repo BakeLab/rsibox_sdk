@@ -404,7 +404,6 @@ class MockGateway:
                         {
                             "next_expiry": None,
                             "balance_micro": 5000000,
-                            "balance": 5.0,
                             "granted_micro": 10000000,
                             "spent_last_24h_micro": 250000,
                             "ledger": [],
@@ -440,7 +439,6 @@ class MockGateway:
                                     "region": "us-west-1",
                                     "revision": 0,
                                     "organization": "acme",
-                                    "project": "default",
                                     "projects": ["default"],
                                     "zone": "external",
                                     "online": True,
@@ -564,7 +562,7 @@ def test_public_operations(gateway: MockGateway) -> None:
         assert client.get_project_offers("default")["gpus"]["models"] == ["rtx5080"]
         assert client.list_prices(project="default")["currency"] == "USD"
         assert client.list_hardware(project="default")["items"][0]["profile"] == "hw_01234567"
-        assert client.get_credits()["balance"] == 5.0
+        assert client.get_credits()["balance_micro"] == 5000000
 
         # BYO Nodes (4)
         tkt = client.create_node_enroll_ticket("worker-a", org="acme", project="default")
@@ -1567,7 +1565,6 @@ def test_datasets_api() -> None:
                     "status": "pending",
                     "created_at": 1700000000000,
                     "updated_at": 1700000000000,
-                    "deleted_at": None,
                 },
                 "version": {
                     "id": "dsv_01",
@@ -1588,7 +1585,6 @@ def test_datasets_api() -> None:
                     "source_uri": "HuggingFaceFW/fineweb-edu",
                     "status": "queued",
                     "error_message": None,
-                    "billed_cents": 0,
                     "created_at": 1700000000000,
                     "updated_at": 1700000000000,
                 },
@@ -1607,7 +1603,6 @@ def test_datasets_api() -> None:
                         "status": "ready",
                         "created_at": 1700000000000,
                         "updated_at": 1700000001000,
-                        "deleted_at": None,
                     },
                 ],
                 "storage": {
@@ -1629,7 +1624,6 @@ def test_datasets_api() -> None:
                     "status": "ready",
                     "created_at": 1700000000000,
                     "updated_at": 1700000001000,
-                    "deleted_at": None,
                 },
                 "versions": [
                     {

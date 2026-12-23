@@ -38,8 +38,7 @@ func TestDatasetsCLICommands(t *testing.T) {
 					"size_bytes": 0,
 					"status": "pending",
 					"created_at": 1700000000000,
-					"updated_at": 1700000000000,
-					"deleted_at": null
+					"updated_at": 1700000000000
 				},
 				"version": {
 					"id": "dsv_01",
@@ -60,7 +59,6 @@ func TestDatasetsCLICommands(t *testing.T) {
 					"source_uri": "`+req.SourceUri+`",
 					"status": "queued",
 					"error_message": null,
-					"billed_cents": 0,
 					"created_at": 1700000000000,
 					"updated_at": 1700000000000
 				}
@@ -78,8 +76,7 @@ func TestDatasetsCLICommands(t *testing.T) {
 						"size_bytes": 2147483648,
 						"status": "ready",
 						"created_at": 1700000000000,
-						"updated_at": 1700000001000,
-						"deleted_at": null
+						"updated_at": 1700000001000
 					}
 				],
 				"storage": {
@@ -100,8 +97,7 @@ func TestDatasetsCLICommands(t *testing.T) {
 					"size_bytes": 2147483648,
 					"status": "ready",
 					"created_at": 1700000000000,
-					"updated_at": 1700000001000,
-					"deleted_at": null
+					"updated_at": 1700000001000
 				},
 				"versions": [
 					{
@@ -124,7 +120,6 @@ func TestDatasetsCLICommands(t *testing.T) {
 					"source_uri": "HuggingFaceFW/fineweb-edu",
 					"status": "succeeded",
 					"error_message": null,
-					"billed_cents": 0,
 					"created_at": 1700000000000,
 					"updated_at": 1700000001000
 				}

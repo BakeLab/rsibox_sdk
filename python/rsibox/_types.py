@@ -423,7 +423,6 @@ class CreditsResponse(TypedDict):
     project_id: NotRequired[str]
     next_expiry: NotRequired[CreditExpiry | None]
     balance_micro: NotRequired[int]
-    balance: NotRequired[float]
     granted_micro: NotRequired[int]
     spent_last_24h_micro: int
     my_spent_30d_micro: NotRequired[int]
@@ -464,7 +463,6 @@ class EnrolledNode(TypedDict):
     node_id: str
     name: str
     organization: str
-    project: str | None
     projects: list[str]
     revision: NotRequired[int]
     region: NotRequired[str | None]
@@ -538,7 +536,6 @@ class Dataset(TypedDict):
     status: DatasetStatus
     created_at: int
     updated_at: int
-    deleted_at: int | None
 
 
 class DatasetVersion(TypedDict):
@@ -561,7 +558,6 @@ class DatasetImportJob(TypedDict):
     source_uri: str
     status: DatasetImportJobStatus
     error_message: str | None
-    billed_cents: int
     created_at: int
     updated_at: int
 
