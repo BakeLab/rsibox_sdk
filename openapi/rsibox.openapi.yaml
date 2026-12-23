@@ -1151,8 +1151,9 @@ components:
           $ref: '#/components/schemas/AcceleratorClass'
         count:
           type: integer
-          minimum: 1
+          minimum: 0
           default: 1
+          description: Number of GPUs to attach at boot (0 is allowed when allow_gpu_dynamic_allocation is true).
 
     CpuRequest:
       type: object
@@ -1278,6 +1279,9 @@ components:
         life:
           type: string
           description: Lifetime from first running state (e.g. 30m, 2h, 7d).
+        allow_gpu_dynamic_allocation:
+          type: boolean
+          description: Allow attaching and detaching GPUs dynamically after the sandbox starts (fixed at creation).
         hardware:
           $ref: '#/components/schemas/HardwareRequest'
         ingress:
@@ -1328,6 +1332,8 @@ components:
             type: string
         life:
           type: string
+        allow_gpu_dynamic_allocation:
+          type: boolean
         expires_ms:
           type: integer
           format: int64

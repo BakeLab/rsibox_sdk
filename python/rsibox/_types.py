@@ -125,6 +125,7 @@ class SandboxSpecRequest(TypedDict):
     network: NotRequired[SandboxNetworkMode]
     allowed_hosts: NotRequired[list[str]]
     life: NotRequired[str]
+    allow_gpu_dynamic_allocation: NotRequired[bool]
     hardware: NotRequired[HardwareRequest]
     ingress: NotRequired[SandboxIngress]
 
@@ -149,6 +150,7 @@ class SandboxSpec(TypedDict):
     network: SandboxNetworkMode
     allowed_hosts: NotRequired[list[str]]
     life: NotRequired[str]
+    allow_gpu_dynamic_allocation: NotRequired[bool]
     expires_ms: NotRequired[int]
     ingress: NotRequired[SandboxIngress]
 

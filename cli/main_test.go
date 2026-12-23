@@ -1200,6 +1200,86 @@ func TestBoxCreateGPUAndPackageSet(t *testing.T) {
 	}
 }
 
+func TestBoxCreateAllowGPUDynamicAllocation(t *testing.T) {
+	mg := newMockGateway(t)
+	setupCLIEnv(t, mg.server.URL, testAPIKey)
+
+	type createReqPayload struct {
+		Spec struct {
+			AllowGPUDynamicAllocation *bool `json:"allow_gpu_dynamic_allocation"`
+			Accelerator               *struct {
+				Model string `json:"model"`
+				Count int    `json:"count"`
+			} `json:"accelerator"`
+		} `json:"spec"`
+	}
+
+	// 1. --allow-gpu-dynamic-allocation without --gpu sends allow_gpu_dynamic_allocation=true and omits accelerator.
+	mg.mu.Lock()
+	mg.lastCreateBody = nil
+	mg.mu.Unlock()
+	if _, _, err := runCLI(t, "box", "create", "--allow-gpu-dynamic-allocation", "--no-wait", "--json"); err != nil {
+		t.Fatalf("box create --allow-gpu-dynamic-allocation failed: %v", err)
+	}
+	mg.mu.Lock()
+	raw := mg.lastCreateBody
+	mg.mu.Unlock()
+	var req createReqPayload
+	if err := json.Unmarshal(raw, &req); err != nil {
+		t.Fatalf("unmarshal create body: %v (raw=%s)", err, raw)
+	}
+	if req.Spec.AllowGPUDynamicAllocation == nil || !*req.Spec.AllowGPUDynamicAllocation {
+		t.Fatalf("expected spec.allow_gpu_dynamic_allocation=true, got %+v (raw=%s)", req.Spec.AllowGPUDynamicAllocation, raw)
+	}
+	if req.Spec.Accelerator != nil {
+		t.Fatalf("expected nil accelerator when --gpu is omitted, got %+v", req.Spec.Accelerator)
+	}
+
+	// 2. --allow-gpu-dynamic-allocation with --gpu rtx5080:0 allows count 0.
+	mg.mu.Lock()
+	mg.lastCreateBody = nil
+	mg.mu.Unlock()
+	if _, _, err := runCLI(t, "box", "create", "--allow-gpu-dynamic-allocation", "--gpu", "rtx5080:0", "--no-wait", "--json"); err != nil {
+		t.Fatalf("box create --allow-gpu-dynamic-allocation --gpu rtx5080:0 failed: %v", err)
+	}
+	mg.mu.Lock()
+	raw = mg.lastCreateBody
+	mg.mu.Unlock()
+	req = createReqPayload{}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		t.Fatalf("unmarshal create body: %v (raw=%s)", err, raw)
+	}
+	if req.Spec.AllowGPUDynamicAllocation == nil || !*req.Spec.AllowGPUDynamicAllocation {
+		t.Fatalf("expected spec.allow_gpu_dynamic_allocation=true, got %+v", req.Spec.AllowGPUDynamicAllocation)
+	}
+	if req.Spec.Accelerator == nil || req.Spec.Accelerator.Model != "rtx5080" || req.Spec.Accelerator.Count != 0 {
+		t.Fatalf("expected accelerator rtx5080:0, got %+v", req.Spec.Accelerator)
+	}
+
+	// 3. --gpu rtx5080:0 without --allow-gpu-dynamic-allocation is still rejected.
+	if _, _, err := runCLI(t, "box", "create", "--gpu", "rtx5080:0", "--no-wait"); err == nil {
+		t.Fatal("expected error for --gpu rtx5080:0 without --allow-gpu-dynamic-allocation")
+	}
+
+	// 4. Default create omits allow_gpu_dynamic_allocation.
+	mg.mu.Lock()
+	mg.lastCreateBody = nil
+	mg.mu.Unlock()
+	if _, _, err := runCLI(t, "box", "create", "--no-wait", "--json"); err != nil {
+		t.Fatalf("default box create failed: %v", err)
+	}
+	mg.mu.Lock()
+	raw = mg.lastCreateBody
+	mg.mu.Unlock()
+	req = createReqPayload{}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		t.Fatalf("unmarshal create body: %v (raw=%s)", err, raw)
+	}
+	if req.Spec.AllowGPUDynamicAllocation != nil {
+		t.Fatalf("expected spec.allow_gpu_dynamic_allocation omitted by default, got %v", *req.Spec.AllowGPUDynamicAllocation)
+	}
+}
+
 func TestGPUsCommandAndOffersTable(t *testing.T) {
 	mg := newMockGateway(t)
 	setupCLIEnv(t, mg.server.URL, testAPIKey)

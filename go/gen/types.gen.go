@@ -99,7 +99,9 @@ type AcceleratorClass string
 // AcceleratorRequest defines model for AcceleratorRequest.
 type AcceleratorRequest struct {
 	Class *AcceleratorClass `json:"class,omitempty"`
-	Count *int              `json:"count,omitempty"`
+
+	// Count Number of GPUs to attach at boot (0 is allowed when allow_gpu_dynamic_allocation is true).
+	Count *int `json:"count,omitempty"`
 
 	// Model Short GPU catalog name (e.g. rtx5080, rtxpro6000maxq).
 	Model *string `json:"model,omitempty"`
@@ -686,25 +688,29 @@ type SandboxRuntime string
 
 // SandboxSpec defines model for SandboxSpec.
 type SandboxSpec struct {
-	Accelerator  *AcceleratorRequest `json:"accelerator,omitempty"`
-	AllowedHosts *[]string           `json:"allowed_hosts,omitempty"`
-	Cpu          SandboxCpuSpec      `json:"cpu"`
-	DiskMb       int64               `json:"disk_mb"`
-	ExpiresMs    *int64              `json:"expires_ms,omitempty"`
-	Ingress      *SandboxIngress     `json:"ingress,omitempty"`
-	Life         *string             `json:"life,omitempty"`
-	Network      SandboxNetworkMode  `json:"network"`
-	Runtime      SandboxRuntime      `json:"runtime"`
+	Accelerator               *AcceleratorRequest `json:"accelerator,omitempty"`
+	AllowGpuDynamicAllocation *bool               `json:"allow_gpu_dynamic_allocation,omitempty"`
+	AllowedHosts              *[]string           `json:"allowed_hosts,omitempty"`
+	Cpu                       SandboxCpuSpec      `json:"cpu"`
+	DiskMb                    int64               `json:"disk_mb"`
+	ExpiresMs                 *int64              `json:"expires_ms,omitempty"`
+	Ingress                   *SandboxIngress     `json:"ingress,omitempty"`
+	Life                      *string             `json:"life,omitempty"`
+	Network                   SandboxNetworkMode  `json:"network"`
+	Runtime                   SandboxRuntime      `json:"runtime"`
 }
 
 // SandboxSpecRequest defines model for SandboxSpecRequest.
 type SandboxSpecRequest struct {
-	Accelerator  *AcceleratorRequest `json:"accelerator,omitempty"`
-	AllowedHosts *[]string           `json:"allowed_hosts,omitempty"`
-	Cpu          *CpuRequest         `json:"cpu,omitempty"`
-	DiskMb       *int64              `json:"disk_mb,omitempty"`
-	Hardware     *HardwareRequest    `json:"hardware,omitempty"`
-	Ingress      *SandboxIngress     `json:"ingress,omitempty"`
+	Accelerator *AcceleratorRequest `json:"accelerator,omitempty"`
+
+	// AllowGpuDynamicAllocation Allow attaching and detaching GPUs dynamically after the sandbox starts (fixed at creation).
+	AllowGpuDynamicAllocation *bool            `json:"allow_gpu_dynamic_allocation,omitempty"`
+	AllowedHosts              *[]string        `json:"allowed_hosts,omitempty"`
+	Cpu                       *CpuRequest      `json:"cpu,omitempty"`
+	DiskMb                    *int64           `json:"disk_mb,omitempty"`
+	Hardware                  *HardwareRequest `json:"hardware,omitempty"`
+	Ingress                   *SandboxIngress  `json:"ingress,omitempty"`
 
 	// Life Lifetime from first running state (e.g. 30m, 2h, 7d).
 	Life    *string             `json:"life,omitempty"`
