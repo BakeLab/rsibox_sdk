@@ -1254,8 +1254,8 @@ func TestGroupsEndpoints(t *testing.T) {
 			"master_addr":  "198.51.100.10",
 			"master_port":  29500,
 			"peers": []map[string]any{
-				{"rank": 0, "role": "worker", "sandbox_id": "sb_g0", "fabric_ip": "198.51.100.10"},
-				{"rank": 1, "role": "worker", "sandbox_id": "sb_g1", "fabric_ip": "198.51.100.11"},
+				{"rank": 0, "role": "worker", "sandbox_id": "sb_g0"},
+				{"rank": 1, "role": "worker", "sandbox_id": "sb_g1"},
 			},
 			"members": []map[string]any{
 				{"id": "sb_g0", "name": "train-2n-0", "project_id": "proj_1", "state": "running"},
