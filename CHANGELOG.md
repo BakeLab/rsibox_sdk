@@ -2,12 +2,13 @@
 
 All notable user-facing changes to the RSIBox SDK and CLI are documented here.
 
-## [1.5.0] - 2026-12-22
+## [1.5.0] - 2026-12-23
 
 ### New Features
 
 - **Data API**: Added dataset listing, inspection, import, and deletion across OpenAPI, Go, Python, TypeScript SDKs, and the `rsibox` CLI (#18).
 - **GPU discovery and selection**: Unified GPU naming with `--gpu` and the `package-set gpu` preset (#19); added live GPU discovery (`rsibox gpus`) and interactive `--gpu select` (#20).
+- **Dynamic GPU allocation**: Added `--allow-gpu-dynamic-allocation` to `rsibox box create` and `allow_gpu_dynamic_allocation` across OpenAPI, Go, Python, and TypeScript SDKs (#26).
 - **Multi-node sandbox groups**: Added multi-node sandbox group APIs in the Go SDK and the `rsibox group` CLI (#21).
 - **Guest-side S3 mounting**: Added `--s3-mount` to `rsibox box create` for mounting S3 buckets inside sandboxes (#22).
 - **Node-project optimistic locking**: Added region and revision fields for optimistic locking on node-project updates across SDKs and CLI (#17).
@@ -19,6 +20,11 @@ All notable user-facing changes to the RSIBox SDK and CLI are documented here.
 - Added inline exec output, `wait` `until_state`, sandbox `quiesce`, direct-transfer caching, and Harbor batch startup across Python, Go, TypeScript, and CLI (#11, #14).
 - Added shared Harbor verifier handoff via sandbox quiesce (#12) and switched guest `system_packages` installation in Harbor to `pacman -Syu` (#16).
 - Eliminated concurrency races, consolidated lifecycle context managers, rejected quiesce on `oom_killed` sandboxes, bounded the direct-transfer negative cache, and synced `memory_limit_mb` (#13, #15).
+
+### API and CLI Cleanup
+
+- Removed user-facing `fabric_ip` exposure from sandbox group output across CLI and SDKs (#27).
+- Dropped legacy/internal response fields (`fabric_group`, `deleted_at`, `billed_cents`, `credits.balance`, `nodes.project`) from OpenAPI, Go, Python, TypeScript SDKs, and CLI (#28).
 
 ### Packaging and Release Infrastructure
 
