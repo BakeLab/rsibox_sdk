@@ -159,6 +159,10 @@ func selectGPUInteractive(ctx context.Context, c *rsibox.Client, a *app, in io.R
 }
 
 func parseAcceleratorSpec(raw string) (*gen.AcceleratorRequest, error) {
+	return parseAcceleratorSpecWithMinCount(raw, 1)
+}
+
+func parseAcceleratorSpecWithMinCount(raw string, minCount int) (*gen.AcceleratorRequest, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return nil, nil
@@ -167,7 +171,7 @@ func parseAcceleratorSpec(raw string) (*gen.AcceleratorRequest, error) {
 	target := s
 	if idx := strings.LastIndex(s, ":"); idx != -1 {
 		n, err := strconv.Atoi(s[idx+1:])
-		if err != nil || n < 1 {
+		if err != nil || n < minCount {
 			return nil, fmt.Errorf("invalid GPU count in %q", raw)
 		}
 		count = n
@@ -470,24 +474,25 @@ func boxCommand(a *app) *cobra.Command {
 
 func boxCreateCmd(a *app) *cobra.Command {
 	var (
-		name           string
-		gpu            string
-		accelerator    string
-		cores          int
-		memorySpec     string
-		diskSpec       string
-		life           string
-		network        string
-		allowHosts     []string
-		ingressPorts   []int
-		ingressCIDRs   []string
-		s3Mounts       []string
-		s3Endpoint     string
-		s3Region       string
-		s3Cache        string
-		idempotencyKey string
-		noWait         bool
-		asJSON         bool
+		name                      string
+		gpu                       string
+		accelerator               string
+		allowGPUDynamicAllocation bool
+		cores                     int
+		memorySpec                string
+		diskSpec                  string
+		life                      string
+		network                   string
+		allowHosts                []string
+		ingressPorts              []int
+		ingressCIDRs              []string
+		s3Mounts                  []string
+		s3Endpoint                string
+		s3Region                  string
+		s3Cache                   string
+		idempotencyKey            string
+		noWait                    bool
+		asJSON                    bool
 	)
 	cmd := &cobra.Command{
 		Use:   "create",
@@ -505,11 +510,18 @@ func boxCreateCmd(a *app) *cobra.Command {
 			}
 			interactiveGPU := isInteractiveGPUSelect(gpuSpec)
 			if gpuSpec != "" && !interactiveGPU {
-				acc, err := parseAcceleratorSpec(gpuSpec)
+				minGPUCount := 1
+				if allowGPUDynamicAllocation {
+					minGPUCount = 0
+				}
+				acc, err := parseAcceleratorSpecWithMinCount(gpuSpec, minGPUCount)
 				if err != nil {
 					return err
 				}
 				spec.Accelerator = acc
+			}
+			if allowGPUDynamicAllocation {
+				spec.AllowGpuDynamicAllocation = rsibox.Ptr(true)
 			}
 
 			var cpu gen.CpuRequest
@@ -656,6 +668,7 @@ func boxCreateCmd(a *app) *cobra.Command {
 	fs.StringVar(&name, "name", "", "Sandbox name")
 	fs.StringVar(&gpu, "gpu", "", "GPU spec: MODEL[:COUNT], class=cuda|rocm|xpu|mps[:COUNT], or select (interactive)")
 	fs.StringVar(&accelerator, "accelerator", "", "Alias for --gpu")
+	fs.BoolVar(&allowGPUDynamicAllocation, "allow-gpu-dynamic-allocation", false, "Allow attaching and detaching GPUs dynamically after the sandbox starts (fixed at creation)")
 	fs.IntVar(&cores, "cores", 0, "Number of vCPUs")
 	fs.StringVar(&memorySpec, "memory", "", "Memory capacity (e.g. 8GiB, 4096MiB)")
 	fs.StringVar(&diskSpec, "disk", "", "Disk capacity (e.g. 50GiB, 100GB)")

@@ -564,7 +564,10 @@ export interface components {
             /** @description Short GPU catalog name (e.g. rtx5080, rtxpro6000maxq). */
             model?: string;
             class?: components["schemas"]["AcceleratorClass"];
-            /** @default 1 */
+            /**
+             * @description Number of GPUs to attach at boot (0 is allowed when allow_gpu_dynamic_allocation is true).
+             * @default 1
+             */
             count: number;
         };
         CpuRequest: {
@@ -616,6 +619,8 @@ export interface components {
             allowed_hosts?: string[];
             /** @description Lifetime from first running state (e.g. 30m, 2h, 7d). */
             life?: string;
+            /** @description Allow attaching and detaching GPUs dynamically after the sandbox starts (fixed at creation). */
+            allow_gpu_dynamic_allocation?: boolean;
             hardware?: components["schemas"]["HardwareRequest"];
             ingress?: components["schemas"]["SandboxIngress"];
         };
@@ -640,6 +645,7 @@ export interface components {
             network: components["schemas"]["SandboxNetworkMode"];
             allowed_hosts?: string[];
             life?: string;
+            allow_gpu_dynamic_allocation?: boolean;
             /** Format: int64 */
             expires_ms?: number;
             ingress?: components["schemas"]["SandboxIngress"];
