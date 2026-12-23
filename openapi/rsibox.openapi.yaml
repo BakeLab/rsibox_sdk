@@ -1977,9 +1977,6 @@ components:
         balance_micro:
           type: integer
           format: int64
-        balance:
-          type: number
-          format: double
         granted_micro:
           type: integer
           format: int64
@@ -2060,7 +2057,6 @@ components:
         - node_id
         - name
         - organization
-        - project
         - projects
         - zone
         - online
@@ -2079,9 +2075,6 @@ components:
           type: string
         organization:
           type: string
-        project:
-          type: string
-          nullable: true
         projects:
           type: array
           items:
@@ -2229,7 +2222,6 @@ components:
         - status
         - created_at
         - updated_at
-        - deleted_at
       properties:
         id:
           type: string
@@ -2255,10 +2247,6 @@ components:
         updated_at:
           type: integer
           format: int64
-        deleted_at:
-          type: integer
-          format: int64
-          nullable: true
 
     DatasetVersion:
       type: object
@@ -2305,7 +2293,6 @@ components:
         - source_uri
         - status
         - error_message
-        - billed_cents
         - created_at
         - updated_at
       properties:
@@ -2326,9 +2313,6 @@ components:
         error_message:
           type: string
           nullable: true
-        billed_cents:
-          type: integer
-          format: int64
         created_at:
           type: integer
           format: int64

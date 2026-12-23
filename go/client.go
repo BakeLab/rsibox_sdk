@@ -732,7 +732,6 @@ type CreateGroupRequest struct {
 	Region                 string          `json:"region,omitempty"`
 	FailFast               *bool           `json:"fail_fast,omitempty"`
 	RequireSameFabricGroup *bool           `json:"require_same_fabric_group,omitempty"`
-	FabricGroup            string          `json:"fabric_group,omitempty"`
 	Roles                  []GroupRoleSpec `json:"roles"`
 }
 
@@ -745,17 +744,16 @@ type GroupPeer struct {
 
 // GroupResponse is returned by POST /v1/groups and GET /v1/groups/{id}.
 type GroupResponse struct {
-	GroupID     string                `json:"group_id"`
-	ProjectID   string                `json:"project_id"`
-	Name        string                `json:"name"`
-	FabricGroup string                `json:"fabric_group"`
-	FailFast    bool                  `json:"fail_fast"`
-	CreatedMs   int64                 `json:"created_ms"`
-	WorldSize   int                   `json:"world_size"`
-	MasterAddr  *string               `json:"master_addr,omitempty"`
-	MasterPort  int                   `json:"master_port"`
-	Peers       []GroupPeer           `json:"peers"`
-	Members     []gen.SandboxResponse `json:"members"`
+	GroupID    string                `json:"group_id"`
+	ProjectID  string                `json:"project_id"`
+	Name       string                `json:"name"`
+	FailFast   bool                  `json:"fail_fast"`
+	CreatedMs  int64                 `json:"created_ms"`
+	WorldSize  int                   `json:"world_size"`
+	MasterAddr *string               `json:"master_addr,omitempty"`
+	MasterPort int                   `json:"master_port"`
+	Peers      []GroupPeer           `json:"peers"`
+	Members    []gen.SandboxResponse `json:"members"`
 }
 
 // GroupListResponse is returned by GET /v1/groups.

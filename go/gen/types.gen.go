@@ -175,7 +175,6 @@ type CreditLedgerEntry struct {
 
 // CreditsResponse defines model for CreditsResponse.
 type CreditsResponse struct {
-	Balance           *float64             `json:"balance,omitempty"`
 	BalanceMicro      *int64               `json:"balance_micro,omitempty"`
 	GrantedMicro      *int64               `json:"granted_micro,omitempty"`
 	Ledger            *[]CreditLedgerEntry `json:"ledger,omitempty"`
@@ -188,7 +187,6 @@ type CreditsResponse struct {
 // Dataset defines model for Dataset.
 type Dataset struct {
 	CreatedAt  int64             `json:"created_at"`
-	DeletedAt  *int64            `json:"deleted_at"`
 	Id         string            `json:"id"`
 	Name       string            `json:"name"`
 	SizeBytes  int64             `json:"size_bytes"`
@@ -209,7 +207,6 @@ type DatasetDetailResponse struct {
 
 // DatasetImportJob defines model for DatasetImportJob.
 type DatasetImportJob struct {
-	BilledCents  int64                  `json:"billed_cents"`
 	CreatedAt    int64                  `json:"created_at"`
 	DatasetId    string                 `json:"dataset_id"`
 	ErrorMessage *string                `json:"error_message"`
@@ -303,7 +300,6 @@ type EnrolledNode struct {
 	NodeId            string            `json:"node_id"`
 	Online            bool              `json:"online"`
 	Organization      string            `json:"organization"`
-	Project           *string           `json:"project"`
 	Projects          []string          `json:"projects"`
 	Region            *string           `json:"region"`
 	Revision          *int64            `json:"revision,omitempty"`

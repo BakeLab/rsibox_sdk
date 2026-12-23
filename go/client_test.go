@@ -268,7 +268,7 @@ func newMockGateway(t *testing.T) (*httptest.Server, *mockGateway) {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/hardware":
 			writeJSON(200, map[string]any{"items": []any{sampleSandbox("sb_1", "running", gen.Gateway, nil).Hardware}})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/credits":
-			writeJSON(200, map[string]any{"next_expiry": nil, "balance_micro": 5000000, "balance": 5.0, "granted_micro": 5000000, "spent_last_24h_micro": 0, "ledger": []any{}})
+			writeJSON(200, map[string]any{"next_expiry": nil, "balance_micro": 5000000, "granted_micro": 5000000, "spent_last_24h_micro": 0, "ledger": []any{}})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/nodes/enroll-ticket":
 			writeJSON(201, map[string]any{
 				"node_id": "node_1", "name": "worker-a", "organization": "acme", "project": "default",
@@ -388,7 +388,7 @@ func TestAll25Operations(t *testing.T) {
 	if hw, err := c.ListHardware(ctx, "default"); err != nil || len(hw.Items) != 1 {
 		t.Fatalf("ListHardware: %+v, %v", hw, err)
 	}
-	if credits, err := c.GetCredits(ctx); err != nil || credits.Balance == nil || *credits.Balance != 5.0 {
+	if credits, err := c.GetCredits(ctx); err != nil || credits.BalanceMicro == nil || *credits.BalanceMicro != 5000000 {
 		t.Fatalf("GetCredits: %+v, %v", credits, err)
 	}
 
@@ -1042,8 +1042,7 @@ func TestDatasetsAPI(t *testing.T) {
 					"size_bytes": 0,
 					"status": "pending",
 					"created_at": 1700000000000,
-					"updated_at": 1700000000000,
-					"deleted_at": null
+					"updated_at": 1700000000000
 				},
 				"version": {
 					"id": "dsv_01",
@@ -1064,7 +1063,6 @@ func TestDatasetsAPI(t *testing.T) {
 					"source_uri": "HuggingFaceFW/fineweb-edu",
 					"status": "queued",
 					"error_message": null,
-					"billed_cents": 0,
 					"created_at": 1700000000000,
 					"updated_at": 1700000000000
 				}
@@ -1082,8 +1080,7 @@ func TestDatasetsAPI(t *testing.T) {
 						"size_bytes": 1073741824,
 						"status": "ready",
 						"created_at": 1700000000000,
-						"updated_at": 1700000001000,
-						"deleted_at": null
+						"updated_at": 1700000001000
 					},
 					{
 						"id": "ds_pub",
@@ -1095,8 +1092,7 @@ func TestDatasetsAPI(t *testing.T) {
 						"size_bytes": 5368709120,
 						"status": "ready",
 						"created_at": 1699000000000,
-						"updated_at": 1699000001000,
-						"deleted_at": null
+						"updated_at": 1699000001000
 					}
 				],
 				"storage": {
@@ -1117,8 +1113,7 @@ func TestDatasetsAPI(t *testing.T) {
 					"size_bytes": 1073741824,
 					"status": "ready",
 					"created_at": 1700000000000,
-					"updated_at": 1700000001000,
-					"deleted_at": null
+					"updated_at": 1700000001000
 				},
 				"versions": [
 					{
@@ -1141,7 +1136,6 @@ func TestDatasetsAPI(t *testing.T) {
 					"source_uri": "HuggingFaceFW/fineweb-edu",
 					"status": "succeeded",
 					"error_message": null,
-					"billed_cents": 0,
 					"created_at": 1700000000000,
 					"updated_at": 1700000001000
 				}
@@ -1158,8 +1152,7 @@ func TestDatasetsAPI(t *testing.T) {
 					"size_bytes": 5368709120,
 					"status": "ready",
 					"created_at": 1699000000000,
-					"updated_at": 1699000001000,
-					"deleted_at": null
+					"updated_at": 1699000001000
 				},
 				"versions": [],
 				"latest_import_job": null
@@ -1244,15 +1237,14 @@ func TestGroupsEndpoints(t *testing.T) {
 
 	sampleGroup := func() map[string]any {
 		return map[string]any{
-			"group_id":     "grp_01",
-			"project_id":   "proj_1",
-			"name":         "train-2n",
-			"fabric_group": "fg_sg_01",
-			"fail_fast":    true,
-			"created_ms":   1700000000000,
-			"world_size":   2,
-			"master_addr":  "198.51.100.10",
-			"master_port":  29500,
+			"group_id":    "grp_01",
+			"project_id":  "proj_1",
+			"name":        "train-2n",
+			"fail_fast":   true,
+			"created_ms":  1700000000000,
+			"world_size":  2,
+			"master_addr": "198.51.100.10",
+			"master_port": 29500,
 			"peers": []map[string]any{
 				{"rank": 0, "role": "worker", "sandbox_id": "sb_g0"},
 				{"rank": 1, "role": "worker", "sandbox_id": "sb_g1"},
@@ -1324,7 +1316,7 @@ func TestGroupsEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateGroup: %v", err)
 	}
-	if created.GroupID != "grp_01" || created.FabricGroup != "fg_sg_01" || created.WorldSize != 2 || created.MasterPort != 29500 {
+	if created.GroupID != "grp_01" || created.WorldSize != 2 || created.MasterPort != 29500 {
 		t.Fatalf("unexpected created group: %+v", created)
 	}
 	if created.MasterAddr == nil || *created.MasterAddr != "198.51.100.10" {

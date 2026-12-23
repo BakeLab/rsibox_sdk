@@ -932,8 +932,6 @@ export interface components {
             next_expiry?: components["schemas"]["CreditExpiry"];
             /** Format: int64 */
             balance_micro?: number;
-            /** Format: double */
-            balance?: number;
             /** Format: int64 */
             granted_micro?: number;
             /** Format: int64 */
@@ -973,7 +971,6 @@ export interface components {
             node_id: string;
             name: string;
             organization: string;
-            project: string | null;
             projects: string[];
             /** Format: int64 */
             revision?: number;
@@ -1037,8 +1034,6 @@ export interface components {
             created_at: number;
             /** Format: int64 */
             updated_at: number;
-            /** Format: int64 */
-            deleted_at: number | null;
         };
         DatasetVersion: {
             id: string;
@@ -1062,8 +1057,6 @@ export interface components {
             source_uri: string;
             status: components["schemas"]["DatasetImportJobStatus"];
             error_message: string | null;
-            /** Format: int64 */
-            billed_cents: number;
             /** Format: int64 */
             created_at: number;
             /** Format: int64 */
