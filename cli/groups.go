@@ -505,17 +505,7 @@ func formatGroupMaster(addr *string, port int) string {
 }
 
 func resolveGroupMasterAddr(group rsibox.GroupResponse) string {
-	if addr := strings.TrimSpace(derefStr(group.MasterAddr)); addr != "" {
-		return addr
-	}
-	for _, p := range group.Peers {
-		if p.Rank == 0 {
-			if ip := strings.TrimSpace(derefStr(p.FabricIP)); ip != "" {
-				return ip
-			}
-		}
-	}
-	return ""
+	return strings.TrimSpace(derefStr(group.MasterAddr))
 }
 
 func selectGroupPeers(peers []rsibox.GroupPeer, hasRank bool, rank int, hasRole bool, role string) []rsibox.GroupPeer {
@@ -574,7 +564,6 @@ func printGroupSummary(w io.Writer, group rsibox.GroupResponse) error {
 				strconv.Itoa(p.Rank),
 				dash(p.Role),
 				p.SandboxID,
-				dash(derefStr(p.FabricIP)),
 				dash(stateByID[p.SandboxID]),
 			})
 		}
@@ -584,7 +573,6 @@ func printGroupSummary(w io.Writer, group rsibox.GroupResponse) error {
 				"-",
 				"-",
 				m.Id,
-				"-",
 				dash(m.State),
 			})
 		}
@@ -592,7 +580,7 @@ func printGroupSummary(w io.Writer, group rsibox.GroupResponse) error {
 	if _, err := fmt.Fprintln(w); err != nil {
 		return err
 	}
-	return writeTable(w, []string{"RANK", "ROLE", "BOX ID", "FABRIC IP", "STATE"}, rows)
+	return writeTable(w, []string{"RANK", "ROLE", "BOX ID", "STATE"}, rows)
 }
 
 // prefixLineWriter prefixes each line written to it with a fixed prefix and

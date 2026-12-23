@@ -453,12 +453,10 @@ func (mg *mockGateway) handle(w http.ResponseWriter, r *http.Request) {
 		for _, role := range parsed.Roles {
 			for range role.Count {
 				sbID := fmt.Sprintf("sb_grp_%d", rank)
-				ip := fmt.Sprintf("198.51.100.%d", 10+rank)
 				peers = append(peers, map[string]any{
 					"rank":       rank,
 					"role":       role.Role,
 					"sandbox_id": sbID,
-					"fabric_ip":  ip,
 				})
 				members = append(members, sampleBox(sbID, "running", "gateway"))
 				rank++
@@ -495,8 +493,8 @@ func (mg *mockGateway) handle(w http.ResponseWriter, r *http.Request) {
 					"master_addr":  "198.51.100.10",
 					"master_port":  29500,
 					"peers": []map[string]any{
-						{"rank": 0, "role": "head", "sandbox_id": "sb_grp_0", "fabric_ip": "198.51.100.10"},
-						{"rank": 1, "role": "worker", "sandbox_id": "sb_grp_1", "fabric_ip": "198.51.100.11"},
+						{"rank": 0, "role": "head", "sandbox_id": "sb_grp_0"},
+						{"rank": 1, "role": "worker", "sandbox_id": "sb_grp_1"},
 					},
 					"members": []map[string]any{
 						sampleBox("sb_grp_0", "running", "gateway"),
@@ -518,8 +516,8 @@ func (mg *mockGateway) handle(w http.ResponseWriter, r *http.Request) {
 			"master_addr":  "198.51.100.10",
 			"master_port":  29500,
 			"peers": []map[string]any{
-				{"rank": 0, "role": "head", "sandbox_id": "sb_grp_0", "fabric_ip": "198.51.100.10"},
-				{"rank": 1, "role": "worker", "sandbox_id": "sb_grp_1", "fabric_ip": "198.51.100.11"},
+				{"rank": 0, "role": "head", "sandbox_id": "sb_grp_0"},
+				{"rank": 1, "role": "worker", "sandbox_id": "sb_grp_1"},
 			},
 			"members": []map[string]any{
 				sampleBox("sb_grp_0", "running", "gateway"),
@@ -1518,12 +1516,15 @@ func TestGroupCommands(t *testing.T) {
 		"Fabric Group:", "fg_sg_01",
 		"World Size:", "2",
 		"Master:", "198.51.100.10:29500",
-		"RANK", "ROLE", "BOX ID", "FABRIC IP", "STATE",
-		"sb_grp_0", "198.51.100.10", "sb_grp_1", "198.51.100.11", "running",
+		"RANK", "ROLE", "BOX ID", "STATE",
+		"sb_grp_0", "sb_grp_1", "running",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("group create output missing %q:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "FABRIC IP") {
+		t.Fatalf("group create output should not expose FABRIC IP column:\n%s", out)
 	}
 	var createPayload struct {
 		Name     string `json:"name"`
@@ -1621,13 +1622,16 @@ func TestGroupCommands(t *testing.T) {
 	if err != nil {
 		t.Fatalf("group get failed: %v", err)
 	}
-	for _, want := range []string{"Group ID:", "grp_123", "fg_sg_01", "198.51.100.10:29500", "head", "worker", "sb_grp_0", "sb_grp_1"} {
+	for _, want := range []string{"Group ID:", "grp_123", "fg_sg_01", "198.51.100.10:29500", "RANK", "ROLE", "BOX ID", "STATE", "head", "worker", "sb_grp_0", "sb_grp_1"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("group get output missing %q:\n%s", want, out)
 		}
 	}
+	if strings.Contains(out, "FABRIC IP") {
+		t.Fatalf("group get output should not expose FABRIC IP column:\n%s", out)
+	}
 	out, _, err = runCLI(t, "group", "get", "grp_123", "--json")
-	if err != nil || !strings.HasPrefix(strings.TrimSpace(out), "{") || !strings.Contains(out, `"grp_123"`) {
+	if err != nil || !strings.HasPrefix(strings.TrimSpace(out), "{") || !strings.Contains(out, `"grp_123"`) || strings.Contains(out, `"fabric_ip"`) {
 		t.Fatalf("group get --json failed: err=%v out=%s", err, out)
 	}
 

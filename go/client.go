@@ -738,10 +738,9 @@ type CreateGroupRequest struct {
 
 // GroupPeer describes a rank-ordered peer member in a sandbox group.
 type GroupPeer struct {
-	Rank      int     `json:"rank"`
-	Role      string  `json:"role"`
-	SandboxID string  `json:"sandbox_id"`
-	FabricIP  *string `json:"fabric_ip,omitempty"`
+	Rank      int    `json:"rank"`
+	Role      string `json:"role"`
+	SandboxID string `json:"sandbox_id"`
 }
 
 // GroupResponse is returned by POST /v1/groups and GET /v1/groups/{id}.
