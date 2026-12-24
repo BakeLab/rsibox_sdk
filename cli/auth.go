@@ -3,12 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -37,134 +35,6 @@ var (
 	deviceDefaultPollInterval = 5 * time.Second
 	devicePollMinInterval     = time.Second
 )
-
-type savedSession struct {
-	AccessToken string `json:"access_token"`
-	ExpiresAt   int64  `json:"expires_at"`
-	Account     string `json:"account,omitempty"`
-}
-
-func resolveOrigin() (string, error) {
-	raw := strings.TrimSpace(os.Getenv("RSIBOX_API_URL"))
-	if raw == "" {
-		raw = rsibox.DefaultBaseURL
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return "", errors.New("RSIBOX_API_URL must be an HTTPS gateway origin (HTTP is allowed on loopback hosts)")
-	}
-	if u.EscapedPath() != "" && u.EscapedPath() != "/" {
-		return "", errors.New("RSIBOX_API_URL must be an origin without a path")
-	}
-	scheme := strings.ToLower(u.Scheme)
-	switch scheme {
-	case "https":
-	case "http":
-		host := u.Hostname()
-		ip := net.ParseIP(host)
-		if !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
-			return "", errors.New("RSIBOX_API_URL must use HTTPS except on loopback hosts")
-		}
-	default:
-		return "", errors.New("RSIBOX_API_URL must use https (or http on loopback hosts)")
-	}
-	return scheme + "://" + strings.ToLower(u.Host), nil
-}
-
-func rsiboxConfigDir() (string, error) {
-	base := os.Getenv("XDG_CONFIG_HOME")
-	if base == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		base = filepath.Join(home, ".config")
-	}
-	if !filepath.IsAbs(base) {
-		return "", errors.New("XDG_CONFIG_HOME must be an absolute path")
-	}
-	return filepath.Join(base, "rsibox"), nil
-}
-
-func stateFilePath(kind, scope string) (string, error) {
-	dir, err := rsiboxConfigDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, fmt.Sprintf("%s-%x.json", kind, sha256.Sum256([]byte(scope)))), nil
-}
-
-func tokenValid(tok string) bool {
-	if tok == "" {
-		return false
-	}
-	for _, r := range tok {
-		if r < '!' || r > '~' {
-			return false
-		}
-	}
-	return true
-}
-
-func readSession(origin string) (savedSession, error) {
-	path, err := stateFilePath("session", origin)
-	if err != nil {
-		return savedSession{}, err
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return savedSession{}, err
-	}
-	var s savedSession
-	if json.Unmarshal(data, &s) != nil || !tokenValid(s.AccessToken) {
-		return savedSession{}, errors.New("invalid RSIBox session; run rsibox login")
-	}
-	if user, org, ok := strings.Cut(s.Account, "/"); s.Account != "" &&
-		(!ok || !accountIDRe.MatchString(user) || !accountIDRe.MatchString(org)) {
-		s.Account = ""
-	}
-	return s, nil
-}
-
-func currentProjectScope(origin string) (string, error) {
-	if key := os.Getenv("RSIBOX_API_KEY"); key != "" {
-		return origin + "\x00" + key, nil
-	}
-	s, err := readSession(origin)
-	if err != nil {
-		return "", err
-	}
-	if s.Account != "" {
-		return origin + "\x00account\x00" + s.Account, nil
-	}
-	return origin + "\x00" + s.AccessToken, nil
-}
-
-func readSavedProject(origin string) (string, error) {
-	scope, err := currentProjectScope(origin)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", nil
-		}
-		return "", err
-	}
-	path, err := stateFilePath("project", scope)
-	if err != nil {
-		return "", err
-	}
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	var slug string
-	if json.Unmarshal(data, &slug) != nil || !projectSlugRe.MatchString(slug) {
-		return "", errors.New("invalid saved project; run rsibox project use <slug>")
-	}
-	return slug, nil
-}
 
 func writePrivateJSON(path string, v any) error {
 	dir := filepath.Dir(path)
@@ -312,7 +182,7 @@ func loginCommand() *cobra.Command {
 				return err
 			}
 
-			origin, err := resolveOrigin()
+			origin, err := rsibox.ResolveOrigin("")
 			if err != nil {
 				return err
 			}
@@ -328,7 +198,7 @@ func loginCommand() *cobra.Command {
 				}
 			}
 
-			path, err := stateFilePath("session", origin)
+			path, err := rsibox.StateFilePath("session", origin)
 			if err != nil {
 				return err
 			}
@@ -341,7 +211,7 @@ func loginCommand() *cobra.Command {
 	}
 }
 
-func runDeviceLogin(ctx context.Context, origin string, errOut io.Writer) (savedSession, error) {
+func runDeviceLogin(ctx context.Context, origin string, errOut io.Writer) (rsibox.SavedSession, error) {
 	hc := &http.Client{Timeout: 30 * time.Second}
 	var device struct {
 		DeviceCode      string `json:"device_code"`
@@ -354,16 +224,16 @@ func runDeviceLogin(ctx context.Context, origin string, errOut io.Writer) (saved
 		"client_id": deviceClientID,
 	}, &device)
 	if err != nil {
-		return savedSession{}, err
+		return rsibox.SavedSession{}, err
 	}
 	if !sameOrigin(device.VerificationURI, origin) || !userCodeRe.MatchString(device.UserCode) ||
 		device.DeviceCode == "" || device.ExpiresIn <= 0 || device.ExpiresIn > 86400 ||
 		device.Interval < 0 || device.Interval > device.ExpiresIn {
-		return savedSession{}, errors.New("invalid RSIBox device authorization response")
+		return rsibox.SavedSession{}, errors.New("invalid RSIBox device authorization response")
 	}
 
 	if _, err := fmt.Fprintf(errOut, "Open %s and enter code %s\n", device.VerificationURI, device.UserCode); err != nil {
-		return savedSession{}, err
+		return rsibox.SavedSession{}, err
 	}
 
 	pollCtx, cancel := context.WithTimeout(ctx, time.Duration(device.ExpiresIn)*time.Second)
@@ -388,9 +258,9 @@ func runDeviceLogin(ctx context.Context, origin string, errOut io.Writer) (saved
 		case <-pollCtx.Done():
 			timer.Stop()
 			if errors.Is(pollCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-				return savedSession{}, errors.New("device code expired; run rsibox login again")
+				return rsibox.SavedSession{}, errors.New("device code expired; run rsibox login again")
 			}
-			return savedSession{}, pollCtx.Err()
+			return rsibox.SavedSession{}, pollCtx.Err()
 		case <-timer.C:
 		}
 
@@ -411,13 +281,13 @@ func runDeviceLogin(ctx context.Context, origin string, errOut io.Writer) (saved
 			}
 		}
 		if err != nil {
-			return savedSession{}, err
+			return rsibox.SavedSession{}, err
 		}
-		if !tokenValid(grant.AccessToken) || strings.HasPrefix(grant.AccessToken, "rsi_") ||
+		if !rsibox.ValidToken(grant.AccessToken) || strings.HasPrefix(grant.AccessToken, "rsi_") ||
 			!strings.EqualFold(grant.TokenType, "Bearer") || grant.ExpiresIn <= 0 || grant.ExpiresIn > 366*86400 {
-			return savedSession{}, errors.New("invalid RSIBox session token response")
+			return rsibox.SavedSession{}, errors.New("invalid RSIBox session token response")
 		}
-		return savedSession{
+		return rsibox.SavedSession{
 			AccessToken: grant.AccessToken,
 			ExpiresAt:   time.Now().Unix() + grant.ExpiresIn,
 		}, nil
@@ -430,15 +300,15 @@ func logoutCommand() *cobra.Command {
 		Short: "Sign out and remove the saved gateway session",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			origin, err := resolveOrigin()
+			origin, err := rsibox.ResolveOrigin("")
 			if err != nil {
 				return err
 			}
-			path, err := stateFilePath("session", origin)
+			path, err := rsibox.StateFilePath("session", origin)
 			if err != nil {
 				return err
 			}
-			session, readErr := readSession(origin)
+			session, readErr := rsibox.ReadSession(origin)
 			var revokeErr error
 			if readErr == nil {
 				revokeCtx, cancel := context.WithTimeout(cmd.Context(), 15*time.Second)
@@ -528,8 +398,8 @@ func runDoctorChecks(ctx context.Context, a *app) []doctorCheck {
 		},
 	}
 
-	origin, originErr := resolveOrigin()
-	cfgDir, cfgErr := rsiboxConfigDir()
+	origin, originErr := rsibox.ResolveOrigin("")
+	cfgDir, cfgErr := rsibox.ConfigDir()
 	if originErr != nil {
 		return append(checks,
 			doctorCheck{Name: "config", Status: "fail", Detail: originErr.Error(), Hint: "Set RSIBOX_API_URL to https://rsibox.ai or unset it"},

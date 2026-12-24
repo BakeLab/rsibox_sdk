@@ -1288,7 +1288,6 @@ class RsiboxClient:
         deadline = time.monotonic() + timeout_s
         sandbox = self.get_sandbox(sandbox_id) if initial_state == "running" else None
         state = sandbox["state"] if sandbox else initial_state
-        legacy = False
         while True:
             if sandbox is not None and state == "running":
                 self._forget_direct_unavailable(sandbox_id)
@@ -1302,21 +1301,11 @@ class RsiboxClient:
                 raise TimeoutError(
                     f"sandbox {sandbox_id} did not reach running within {timeout_s}s (last state: {state})"
                 )
-            try:
-                sandbox = self.wait_sandbox(
-                    sandbox_id,
-                    while_state=state if legacy else None,
-                    until_state=None if legacy else "running",
-                    wait_s=min(25.0, remaining),
-                )
-            except RsiboxAPIError as exc:
-                if legacy or exc.status not in (400, 422):
-                    raise
-                legacy = True
-                if not state:
-                    sandbox = self.get_sandbox(sandbox_id)
-                    state = sandbox["state"]
-                continue
+            sandbox = self.wait_sandbox(
+                sandbox_id,
+                until_state="running",
+                wait_s=min(25.0, remaining),
+            )
             state = sandbox["state"]
 
     def run(

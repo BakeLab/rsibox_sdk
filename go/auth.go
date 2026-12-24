@@ -22,7 +22,8 @@ var (
 	idempotencyKeyPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 )
 
-type savedSession struct {
+// SavedSession represents a persisted RSIBox CLI/SDK login session.
+type SavedSession struct {
 	AccessToken string `json:"access_token"`
 	ExpiresAt   int64  `json:"expires_at"`
 	Account     string `json:"account,omitempty"`
@@ -34,7 +35,9 @@ type resolvedConfig struct {
 	Project string
 }
 
-func resolveOrigin(raw string) (string, error) {
+// ResolveOrigin resolves and validates the RSIBox gateway origin from raw,
+// falling back to RSIBOX_API_URL and then DefaultBaseURL.
+func ResolveOrigin(raw string) (string, error) {
 	if raw == "" {
 		raw = os.Getenv("RSIBOX_API_URL")
 	}
@@ -69,7 +72,8 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func tokenValid(token string) bool {
+// ValidToken reports whether token is a non-empty printable ASCII credential.
+func ValidToken(token string) bool {
 	if token == "" {
 		return false
 	}
@@ -81,7 +85,8 @@ func tokenValid(token string) bool {
 	return true
 }
 
-func rsiboxConfigDir() (string, error) {
+// ConfigDir returns the RSIBox configuration directory (under XDG_CONFIG_HOME or ~/.config).
+func ConfigDir() (string, error) {
 	base := os.Getenv("XDG_CONFIG_HOME")
 	if base == "" {
 		home, err := os.UserHomeDir()
@@ -96,29 +101,31 @@ func rsiboxConfigDir() (string, error) {
 	return filepath.Join(base, "rsibox"), nil
 }
 
-func stateFilePath(kind, scope string) (string, error) {
-	dir, err := rsiboxConfigDir()
+// StateFilePath returns the hashed JSON state file path for kind and scope inside ConfigDir.
+func StateFilePath(kind, scope string) (string, error) {
+	dir, err := ConfigDir()
 	if err != nil {
 		return "", err
 	}
 	return filepath.Join(dir, fmt.Sprintf("%s-%x.json", kind, sha256.Sum256([]byte(scope)))), nil
 }
 
-func readSessionFile(origin string) (savedSession, error) {
-	path, err := stateFilePath("session", origin)
+// ReadSession loads and validates the saved session for origin.
+func ReadSession(origin string) (SavedSession, error) {
+	path, err := StateFilePath("session", origin)
 	if err != nil {
-		return savedSession{}, err
+		return SavedSession{}, err
 	}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return savedSession{}, fmt.Errorf("no RSIBox credentials found; run rsibox login or set RSIBOX_API_KEY: %w", err)
+		return SavedSession{}, fmt.Errorf("no RSIBox credentials found; run rsibox login or set RSIBOX_API_KEY: %w", err)
 	}
 	if err != nil {
-		return savedSession{}, fmt.Errorf("cannot read RSIBox session: %w", err)
+		return SavedSession{}, fmt.Errorf("cannot read RSIBox session: %w", err)
 	}
-	var session savedSession
-	if json.Unmarshal(data, &session) != nil || !tokenValid(session.AccessToken) {
-		return savedSession{}, errors.New("invalid RSIBox session; run rsibox login")
+	var session SavedSession
+	if json.Unmarshal(data, &session) != nil || !ValidToken(session.AccessToken) {
+		return SavedSession{}, errors.New("invalid RSIBox session; run rsibox login")
 	}
 	if user, org, ok := strings.Cut(session.Account, "/"); session.Account != "" &&
 		(!ok || !accountIDPattern.MatchString(user) || !accountIDPattern.MatchString(org)) {
@@ -127,15 +134,28 @@ func readSessionFile(origin string) (savedSession, error) {
 	return session, nil
 }
 
-func projectScope(origin string, session savedSession) string {
+func projectScope(origin string, session SavedSession) string {
 	if session.Account == "" {
 		return origin + "\x00" + session.AccessToken
 	}
 	return origin + "\x00account\x00" + session.Account
 }
 
+// CurrentProjectScope returns the project-preference scope key for the active
+// credential (RSIBOX_API_KEY if set, otherwise the saved session for origin).
+func CurrentProjectScope(origin string) (string, error) {
+	if key := os.Getenv("RSIBOX_API_KEY"); key != "" {
+		return origin + "\x00" + key, nil
+	}
+	session, err := ReadSession(origin)
+	if err != nil {
+		return "", err
+	}
+	return projectScope(origin, session), nil
+}
+
 func readSavedProject(scope string) (string, error) {
-	path, err := stateFilePath("project", scope)
+	path, err := StateFilePath("project", scope)
 	if err != nil {
 		return "", err
 	}
@@ -154,7 +174,7 @@ func readSavedProject(scope string) (string, error) {
 }
 
 func resolveConfig(baseURL, token, project string) (resolvedConfig, error) {
-	origin, err := resolveOrigin(baseURL)
+	origin, err := ResolveOrigin(baseURL)
 	if err != nil {
 		return resolvedConfig{}, err
 	}
@@ -162,18 +182,18 @@ func resolveConfig(baseURL, token, project string) (resolvedConfig, error) {
 	var scope string
 	switch {
 	case token != "":
-		if !tokenValid(token) {
+		if !ValidToken(token) {
 			return resolvedConfig{}, errors.New("invalid RSIBox API token")
 		}
 		scope = origin + "\x00" + token
 	case os.Getenv("RSIBOX_API_KEY") != "":
 		token = os.Getenv("RSIBOX_API_KEY")
-		if !tokenValid(token) {
+		if !ValidToken(token) {
 			return resolvedConfig{}, errors.New("invalid RSIBOX_API_KEY")
 		}
 		scope = origin + "\x00" + token
 	default:
-		session, err := readSessionFile(origin)
+		session, err := ReadSession(origin)
 		if err != nil {
 			return resolvedConfig{}, err
 		}

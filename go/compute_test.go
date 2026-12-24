@@ -72,17 +72,9 @@ func TestWaitUntilRunning(t *testing.T) {
 	if box, err := c.WaitUntilRunning(t.Context(), "sb"); err != nil || box.State != "running" {
 		t.Fatalf("wait = %+v, %v", box, err)
 	}
-	for _, status := range []int{400, 422} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
-			c := scriptedClient(t,
-				exchange{wait, status, "{}"},
-				exchange{"GET /compute/v1/sandboxes/sb", 200, `{"state":"queued"}`},
-				exchange{"GET /compute/v1/sandboxes/sb/wait?wait_s=25&while_state=queued", 200, `{"state":"creating"}`},
-				exchange{"GET /compute/v1/sandboxes/sb/wait?wait_s=25&while_state=creating", 200, `{"state":"failed","state_reason":"capacity"}`})
-			if _, err := c.WaitUntilRunning(t.Context(), "sb"); err == nil || !strings.Contains(err.Error(), "capacity") {
-				t.Fatalf("unexpected failure: %v", err)
-			}
-		})
+	c = scriptedClient(t, exchange{wait, 200, `{"state":"failed","state_reason":"capacity"}`})
+	if _, err := c.WaitUntilRunning(t.Context(), "sb"); err == nil || !strings.Contains(err.Error(), "capacity") {
+		t.Fatalf("unexpected failure: %v", err)
 	}
 	c = scriptedClient(t, exchange{wait, 403, "{}"})
 	if _, err := c.WaitUntilRunning(t.Context(), "sb"); err == nil {

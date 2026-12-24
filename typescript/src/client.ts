@@ -1101,7 +1101,6 @@ export class RsiboxClient {
     const timeoutMs = opts?.timeoutMs ?? 300_000;
     const deadline = Date.now() + timeoutMs;
     let sandbox = opts?.initialState === "running" ? await this.getSandbox(sandboxId, opts.signal) : undefined;
-    let legacy = false;
     while (true) {
       if (sandbox?.state === "running") {
         this.forgetDirectUnavailable(sandboxId);
@@ -1121,18 +1120,7 @@ export class RsiboxClient {
         );
       }
       const waitS = Math.min(25, remainingMs / 1000);
-      if (legacy) {
-        sandbox = state
-          ? await this.waitSandbox(sandboxId, state, waitS, opts?.signal)
-          : await this.getSandbox(sandboxId, opts?.signal);
-        continue;
-      }
-      try {
-        sandbox = await this.waitSandbox(sandboxId, { untilState: "running" }, waitS, opts?.signal);
-      } catch (error) {
-        if (!(error instanceof RsiboxAPIError) || (error.status !== 400 && error.status !== 422)) throw error;
-        legacy = true;
-      }
+      sandbox = await this.waitSandbox(sandboxId, { untilState: "running" }, waitS, opts?.signal);
     }
   }
 

@@ -121,7 +121,7 @@ func projectCommand(a *app) *cobra.Command {
 			if !projectSlugRe.MatchString(slug) {
 				return errors.New("invalid project slug; see rsibox project list")
 			}
-			origin, err := resolveOrigin()
+			origin, err := rsibox.ResolveOrigin("")
 			if err != nil {
 				return err
 			}
@@ -143,11 +143,11 @@ func projectCommand(a *app) *cobra.Command {
 			if !accessible {
 				return fmt.Errorf("project %q is unavailable to this credential; see rsibox project list", slug)
 			}
-			scope, err := currentProjectScope(origin)
+			scope, err := rsibox.CurrentProjectScope(origin)
 			if err != nil {
 				return err
 			}
-			path, err := stateFilePath("project", scope)
+			path, err := rsibox.StateFilePath("project", scope)
 			if err != nil {
 				return err
 			}

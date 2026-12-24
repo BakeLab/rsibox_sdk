@@ -39,12 +39,10 @@ func isTerminalExecState(state gen.ExecState) bool {
 	}
 }
 
-// WaitUntilRunning waits for running or a terminal failure. Older gateways
-// require a snapshot and one wait per state transition.
+// WaitUntilRunning waits until the sandbox reaches the running state or a terminal failure.
 func (c *Client) WaitUntilRunning(ctx context.Context, sandboxID string) (gen.SandboxResponse, error) {
 	var box gen.SandboxResponse
 	var err error
-	legacy := false
 	for {
 		if box.State == "running" {
 			c.direct.forget(sandboxID)
@@ -61,16 +59,7 @@ func (c *Client) WaitUntilRunning(ctx context.Context, sandboxID string) (gen.Sa
 			}
 			waitS = min(waitS, remaining)
 		}
-		if legacy {
-			box, err = c.WaitSandbox(ctx, sandboxID, box.State, waitS)
-		} else {
-			box, err = c.waitSandbox(ctx, sandboxID, "until_state", "running", waitS)
-			var apiErr *APIError
-			if errors.As(err, &apiErr) && (apiErr.Status == http.StatusBadRequest || apiErr.Status == http.StatusUnprocessableEntity) {
-				legacy = true
-				box, err = c.GetSandbox(ctx, sandboxID)
-			}
-		}
+		box, err = c.waitSandbox(ctx, sandboxID, "until_state", "running", waitS)
 		if err != nil {
 			return gen.SandboxResponse{}, err
 		}
@@ -509,7 +498,7 @@ func (c *Client) tryDirectFileTransfer(ctx context.Context, sandboxID string, re
 	if !ticket.Available || ticket.Url == nil || ticket.Token == nil {
 		return "", "", false, nil
 	}
-	if !tokenValid(*ticket.Token) {
+	if !ValidToken(*ticket.Token) {
 		return "", "", false, nil
 	}
 	if ticket.Method != nil && !strings.EqualFold(string(*ticket.Method), string(req.Op)) {
