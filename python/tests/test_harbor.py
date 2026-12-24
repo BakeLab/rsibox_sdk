@@ -62,6 +62,22 @@ def _install_stubs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Any
             await self._apply_network_policy(policy)
             self.network_policy = policy
 
+    def _legacy_log_mount_env_vars(
+        mounts: list[dict[str, Any]], *, host_value: str
+    ) -> dict[str, str]:
+        suffixes = {"verifier": "VERIFIER_LOGS", "agent": "AGENT_LOGS", "artifacts": "ARTIFACTS"}
+        env_vars: dict[str, str] = {}
+        for mount in mounts:
+            target = mount.get("target")
+            if mount.get("type") != "bind" or not target:
+                continue
+            legacy = suffixes.get(str(target).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1])
+            if legacy is None:
+                continue
+            env_vars[f"ENV_{legacy}_PATH"] = str(target)
+            env_vars[f"HOST_{legacy}_PATH"] = str(mount[host_value])
+        return env_vars
+
     extracted: list[tuple[bytes, Path]] = []
     prebuilt = tmp_path / "compose-prebuilt.yaml"
     prebuilt.write_text("services:\n  main:\n    image: ${PREBUILT_IMAGE_NAME}\n")
@@ -69,7 +85,8 @@ def _install_stubs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Any
         "harbor.environments.base": {"MAIN_SERVICE_NAME": "main", "BaseEnvironment": BaseEnvironment, "ExecResult": types.SimpleNamespace, "ServiceOperationsUnsupportedError": type("Err", (Exception,), {})},
         "harbor.environments.capabilities": {"EnvironmentCapabilities": type("Caps", (), {"model_validate": classmethod(lambda _c, d: types.SimpleNamespace(**d))}), "EnvironmentResourceCapabilities": types.SimpleNamespace},
         "harbor.environments.definition": {"should_use_prebuilt_docker_image": lambda *_a, **_kw: True, "should_upload_environment_dir": lambda src, **_kw: any(src.iterdir())},
-        "harbor.environments.docker": {"COMPOSE_PREBUILT_PATH": prebuilt, "ENV_COMPOSE_NAME": "env.yaml", "self_bind_mount": lambda m: m},
+        "harbor.environments.docker": {"COMPOSE_PREBUILT_PATH": prebuilt, "ENV_COMPOSE_NAME": "env.yaml", "self_bind_mount": lambda m: {**m, "source": m["target"]}},
+        "harbor.environments.docker.compose_env": {"legacy_log_mount_env_vars": _legacy_log_mount_env_vars},
         "harbor.environments.tar_transfer": {
             "pack_dir_to_bytes": lambda _d, *, compress=True: io.BytesIO(b"tar"),
             "extract_dir_from_bytes": lambda data, dst: extracted.append((data, Path(dst))),
@@ -96,7 +113,7 @@ class FakeClient:
     get_file = staticmethod(lambda _s, _p, **_kw: b"archive")
 
     def __init__(self, pages: list[dict[str, Any]] | None = None, *, state: str = "requested") -> None:
-        self.log: dict[str, list[Any]] = {k: [] for k in ("create", "wait", "stop", "exec", "options", "out", "put")}
+        self.log: dict[str, list[Any]] = {k: [] for k in ("create", "wait", "stop", "exec", "options", "out", "put", "network", "events")}
         self.pages, self.state = pages, state
 
     def put_file(self, _sid: str, path: str, data: bytes, mode: int | None = None, **_kw: Any) -> None:
@@ -114,9 +131,18 @@ class FakeClient:
         self.log["stop"].append(sid)
         return {"sandbox_id": sid, "state": "terminating"}
 
+    def set_sandbox_network(
+        self, sid: str, network: str, *, allowed_hosts: list[str] | None = None, wait_s: float = 0.0
+    ) -> dict[str, Any]:
+        hosts = list(allowed_hosts or [])
+        self.log["network"].append((sid, network, hosts, wait_s))
+        self.log["events"].append(("network", network, hosts))
+        return {"sandbox_id": sid, "network": network, "allowed_hosts": hosts}
+
     def exec_sandbox(self, _sid: str, cmd: list[str], **kw: Any) -> dict[str, Any]:
         self.log["exec"].append(cmd[2])
         self.log["options"].append(kw)
+        self.log["events"].append(("exec", cmd[2]))
         return {"exec_id": f"ex_{len(self.log['exec'])}", "run_id": "r1"}
 
     def get_exec_output(self, eid: str, *, stdout_since: int = 0, stderr_since: int = 0, wait_s: float = 0.0) -> dict[str, Any]:
@@ -407,7 +433,7 @@ def test_start_region_initial_state_and_capabilities(make_env: Any, region: str 
     client.create_sandbox.return_value = {"id": "sb_1", "state": "requested"}
     client.exec_sandbox.return_value = {"exec_id": "ex_1", "run_id": "r1", **_page("ex_1")}
     env = make_env[0](client, region=region)
-    assert not env.capabilities.network_allowlist_ipv4_addresses and not env.capabilities.network_allowlist_ipv4_cidrs
+    assert env.capabilities.network_allowlist_ipv4_addresses and env.capabilities.network_allowlist_ipv4_cidrs
     asyncio.run(env.start(force_build=False))
     assert client.create_sandbox.call_args.kwargs == ({"region": region} if region else {})
     client.wait_until_running.assert_called_once_with("sb_1", timeout_s=60.0, initial_state="requested")
@@ -468,6 +494,34 @@ def test_docker_startup_archive_and_cid_caching(make_env: Any, custom_endpoint: 
     assert ("docker compose" in client.log["exec"][1] and cid not in client.log["exec"][1]) if custom_endpoint else (client.log["exec"][1] == f"docker exec -i {cid} bash -lc probe")
     asyncio.run(env.stop(delete=True))
     assert env._state is None
+
+
+def test_docker_restricted_network_applies_before_compose_up_and_exports_mount_env(make_env: Any) -> None:
+    cid = "d" * 64
+    client = FakeClient([_page("ex_1"), _page("ex_2", cid + "\n", out_n=1)])
+    env = make_env[0](client)
+    harbor_mod = sys.modules["harbor.models.task.config"]
+    env.task_env_config.docker_image = "python:3.12-slim"
+    env.network_policy = harbor_mod.NetworkPolicy(network_mode=harbor_mod.NetworkMode.NO_NETWORK, allowed_hosts=None)
+    env._mounts = [{"type": "bind", "source": "/host/trial/artifacts", "target": "/logs/artifacts"}]
+    asyncio.run(env.start(force_build=False))
+
+    assert len(client.log["network"]) == 1
+    assert client.log["network"][0][:3] == ("sb_1", "none", [])
+    assert [ev[0] for ev in client.log["events"]] == ["exec", "network", "exec"]
+    prep_cmd, up_cmd = client.log["exec"][0], client.log["exec"][1]
+    assert "create --pull missing --no-build" in prep_cmd and "up --detach" not in prep_cmd
+    assert "up --detach --wait --pull never --no-build" in up_cmd
+    for opts in client.log["options"]:
+        assert opts["env"]["HOST_ARTIFACTS_PATH"] == "/logs/artifacts"
+        assert opts["env"]["ENV_ARTIFACTS_PATH"] == "/logs/artifacts"
+    assert env._compose_env()["HOST_ARTIFACTS_PATH"] == "/logs/artifacts"
+    assert env._state is not None and env._state.docker is not None
+    assert env._state.docker.main_container_id == cid
+    _, archive, _ = client.log["put"][0]
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+        member = tar.extractfile("compose/env.yaml")
+        assert member is not None and b"HOST_ARTIFACTS_PATH" not in member.read()
 
 
 def test_docker_safety_diagnostics_and_cid_invalidation(make_env: Any) -> None:
