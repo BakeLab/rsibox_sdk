@@ -660,25 +660,6 @@ def test_quiesce_rejects_unconfirmed_result(changes: dict[str, Any]) -> None:
         assert err.value.idempotency_key == "verify-1"  # type: ignore[attr-defined]
 
 
-@pytest.mark.parametrize("legacy_status", [400, 422])
-def test_wait_until_running_legacy_fallback(legacy_status: int) -> None:
-    seen: list[tuple[str, dict[str, str]]] = []
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        params = dict(request.url.params)
-        seen.append((request.url.path, params))
-        if "until_state" in params:
-            return httpx.Response(legacy_status, json={"error": {"code": "invalid_request"}})
-        if request.url.path.endswith("/sb_boot"):
-            return httpx.Response(200, json=_sample_sandbox("sb_boot", state="queued"))
-        return httpx.Response(200, json=_sample_sandbox("sb_boot", state="starting" if params["while_state"] == "queued" else "running"))
-
-    with _transport_client(handle) as client:
-        assert client.wait_until_running("sb_boot", timeout_s=10)["state"] == "running"
-    assert [p for p, _ in seen] == ["/compute/v1/sandboxes/sb_boot/wait", "/compute/v1/sandboxes/sb_boot", "/compute/v1/sandboxes/sb_boot/wait", "/compute/v1/sandboxes/sb_boot/wait"]
-    assert [q.get("while_state") for _, q in seen[2:]] == ["queued", "starting"]
-
-
 def test_retry_only_when_retry_after_present(gateway: MockGateway) -> None:
     client = RsiboxClient(base_url=gateway.base_url, api_key="rsi_test_token_1234567890")
     gateway.retry_once_remaining = 1

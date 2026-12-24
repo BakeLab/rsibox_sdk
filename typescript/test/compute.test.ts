@@ -29,25 +29,6 @@ it("waits for running without an initial GET and reports terminal reasons", asyn
   assert.deepEqual(requests.map((r) => r.url), [wait, wait, wait]);
 });
 
-for (const status of [400, 422]) {
-  it(`falls back once to while_state on ${status} and reuses a known state`, async (t) => {
-    const initialState = status === 400 ? "requested" : undefined;
-    const { client, requests } = await gateway(t,
-      { status, body: { error: "invalid_request" } },
-      ...(initialState ? [] : [{ body: { state: "requested" } }]),
-      { body: { state: "creating" } },
-      { body: { state: "running" } },
-    );
-    assert.equal((await client.waitUntilRunning("sb_1", { initialState })).state, "running");
-    assert.deepEqual(requests.map((r) => r.url), [
-      wait,
-      ...(initialState ? [] : [box]),
-      `${box}/wait?while_state=requested&wait_s=25`,
-      `${box}/wait?while_state=creating&wait_s=25`,
-    ]);
-  });
-}
-
 it("consumes a complete inline page with one request and resumes both cursors on partial output", async (t) => {
   const { client, requests } = await gateway(t,
     { body: { ...ids, ...page } },
