@@ -48,6 +48,7 @@ from harbor.environments.docker import (
     ENV_COMPOSE_NAME,
     self_bind_mount,
 )
+from harbor.environments.docker.compose_env import legacy_log_mount_env_vars
 from harbor.environments.tar_transfer import (
     extract_dir_from_bytes,
     pack_dir_to_bytes,
@@ -343,8 +344,8 @@ class RsiboxEnvironment(BaseEnvironment):
                 "network_allowlist": True,
                 "network_allowlist_hostnames": True,
                 "network_allowlist_wildcard_hostnames": True,
-                "network_allowlist_ipv4_addresses": False,
-                "network_allowlist_ipv4_cidrs": False,
+                "network_allowlist_ipv4_addresses": True,
+                "network_allowlist_ipv4_cidrs": True,
             }
         )
 
@@ -584,8 +585,8 @@ class RsiboxEnvironment(BaseEnvironment):
                 raise RuntimeError(f"RSIBox setup failed: {result.stderr or result.stdout}")
             if self.environment_dir.is_dir() and any(self.environment_dir.iterdir()):
                 await self.upload_dir(self.environment_dir, workdir)
-        if self.network_policy.network_mode != NetworkMode.PUBLIC:
-            await self._apply_network_policy(self.network_policy)
+            if self.network_policy.network_mode != NetworkMode.PUBLIC:
+                await self._apply_network_policy(self.network_policy)
 
     def enable_shared_verifier_handoff(
         self,
@@ -840,11 +841,17 @@ class RsiboxEnvironment(BaseEnvironment):
         ]
         return [path for path in files if path.is_file()] + self.extra_docker_compose_paths
 
-    def _docker_archive(self, overlays: list[Path], startup_env: dict[str, str]) -> bytes:
-        mounts = [
+    def _resolved_mounts(self) -> list[dict[str, Any]]:
+        return [
             self_bind_mount(mount) if mount.get("type") == "bind" else mount
             for mount in self._mounts
         ]
+
+    def _legacy_mount_env(self) -> dict[str, str]:
+        return legacy_log_mount_env_vars(self._resolved_mounts(), host_value="target")
+
+    def _docker_archive(self, overlays: list[Path], startup_env: dict[str, str]) -> bytes:
+        mounts = self._resolved_mounts()
         # Compose resolves bare keys from process env; keep values out of the archive.
         main: dict[str, Any] = {"environment": list(startup_env), "volumes": mounts}
         if self.task_env_config.workdir:
@@ -921,34 +928,75 @@ class RsiboxEnvironment(BaseEnvironment):
             overlay_count=len(overlays),
         )
         pull = "always" if use_prebuilt and force_build else "missing"
-        setup.append(
-            self._compose_command(["up", "--detach", "--wait", "--pull", pull, "--no-build"], docker=runtime)
-        )
+        post_up: list[str] = []
         if self._enable_environment_dir_upload and should_upload_environment_dir(
             self.environment_dir, docker_image=self.task_env_config.docker_image
         ):
             cp = self._compose_command(["cp", f"{self._environment_guest_dir}/."], docker=runtime)
             if workdir := self.task_env_config.workdir:
-                setup.append(f"{cp} {shlex.quote(f'{MAIN_SERVICE_NAME}:{workdir}')}")
+                post_up.append(f"{cp} {shlex.quote(f'{MAIN_SERVICE_NAME}:{workdir}')}")
             else:
                 pwd = self._compose_command(
                     ["exec", "-T", MAIN_SERVICE_NAME, "bash", "-lc", "pwd"], docker=runtime
                 )
-                setup.append(f"workdir=$({pwd})")
-                setup.append(f'{cp} "{MAIN_SERVICE_NAME}:${{workdir:-/}}"')
+                post_up.append(f"workdir=$({pwd})")
+                post_up.append(f'{cp} "{MAIN_SERVICE_NAME}:${{workdir:-/}}"')
 
         cleanup = shlex.join(["rm", "-f", "--", remote])
         identify = self._compose_command(["ps", "-q", MAIN_SERVICE_NAME], docker=runtime)
-        script = [
-            f"trap {shlex.quote(cleanup)} EXIT",
-            "{",
-            *setup,
-            "} >&2",
-            f'if cid=$({identify}); then printf "%s\\n" "$cid"; fi',
-        ]
+        compose_env = {**startup_env, **self._legacy_mount_env(), "PREBUILT_IMAGE_NAME": docker_image}
+        if self.network_policy.network_mode != NetworkMode.PUBLIC:
+            # Build/pull images and create containers while gateway egress is open,
+            # then enforce the task's network policy before starting any container.
+            setup.append(
+                self._compose_command(["create", "--pull", pull, "--no-build"], docker=runtime)
+            )
+            prep_script = [
+                f"trap {shlex.quote(cleanup)} EXIT",
+                "{",
+                *setup,
+                "} >&2",
+            ]
+            prep_result = await self._exec_guest(
+                "\n".join(prep_script),
+                env=compose_env,
+                sandbox_id=state.sandbox_id,
+            )
+            if prep_result.return_code:
+                detail = (prep_result.stderr or prep_result.stdout or "").strip()
+                msg = f"Docker setup failed (exit {prep_result.return_code})"
+                raise RuntimeError(f"{msg}: {detail}" if detail else msg)
+            await self._apply_network_policy(self.network_policy)
+            start_steps = [
+                "set -e",
+                self._compose_command(
+                    ["up", "--detach", "--wait", "--pull", "never", "--no-build"], docker=runtime
+                ),
+                *post_up,
+            ]
+            script = [
+                "{",
+                *start_steps,
+                "} >&2",
+                f'if cid=$({identify}); then printf "%s\\n" "$cid"; fi',
+            ]
+        else:
+            setup.append(
+                self._compose_command(
+                    ["up", "--detach", "--wait", "--pull", pull, "--no-build"], docker=runtime
+                )
+            )
+            setup.extend(post_up)
+            script = [
+                f"trap {shlex.quote(cleanup)} EXIT",
+                "{",
+                *setup,
+                "} >&2",
+                f'if cid=$({identify}); then printf "%s\\n" "$cid"; fi',
+            ]
         result = await self._exec_guest(
             "\n".join(script),
-            env={**startup_env, "PREBUILT_IMAGE_NAME": docker_image},
+            env=compose_env,
             sandbox_id=state.sandbox_id,
         )
         if result.return_code:
@@ -979,7 +1027,11 @@ class RsiboxEnvironment(BaseEnvironment):
 
     def _compose_env(self, docker: _DockerRuntime | None = None) -> dict[str, str]:
         runtime = docker if docker is not None else self._require_compose_service(MAIN_SERVICE_NAME)
-        return {**self._startup_env(), "PREBUILT_IMAGE_NAME": runtime.docker_image}
+        return {
+            **self._startup_env(),
+            **self._legacy_mount_env(),
+            "PREBUILT_IMAGE_NAME": runtime.docker_image,
+        }
 
     async def _compose(
         self,
