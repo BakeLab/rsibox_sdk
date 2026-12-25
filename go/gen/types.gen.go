@@ -98,6 +98,8 @@ type AcceleratorClass string
 
 // AcceleratorRequest defines model for AcceleratorRequest.
 type AcceleratorRequest struct {
+	// Arch Optional accelerator architecture within class (e.g. sm120, sm89, gfx1201, xe2). Requires class and is mutually exclusive with model.
+	Arch  *string           `json:"arch,omitempty"`
 	Class *AcceleratorClass `json:"class,omitempty"`
 
 	// Count Number of GPUs to attach at boot (0 is allowed when allow_gpu_dynamic_allocation is true).
@@ -113,6 +115,30 @@ type AccountErrorResponse struct {
 	Error   string           `json:"error"`
 	Field   *string          `json:"field,omitempty"`
 	Message string           `json:"message"`
+}
+
+// AvailableAcceleratorArchOffer defines model for AvailableAcceleratorArchOffer.
+type AvailableAcceleratorArchOffer struct {
+	Arch           string           `json:"arch"`
+	AvailableNodes int              `json:"available_nodes"`
+	Class          AcceleratorClass `json:"class"`
+	FreeGpus       int              `json:"free_gpus"`
+	MaxPerNode     int              `json:"max_per_node"`
+	Models         []string         `json:"models"`
+	TotalGpus      int              `json:"total_gpus"`
+}
+
+// AvailableGpuOffer defines model for AvailableGpuOffer.
+type AvailableGpuOffer struct {
+	Arch           *string  `json:"arch"`
+	AvailableNodes int      `json:"available_nodes"`
+	Class          string   `json:"class"`
+	CreditsPerHour *float64 `json:"credits_per_hour"`
+	FreeGpus       int      `json:"free_gpus"`
+	Label          string   `json:"label"`
+	MaxPerNode     int      `json:"max_per_node"`
+	Model          string   `json:"model"`
+	TotalGpus      int      `json:"total_gpus"`
 }
 
 // ComputeErrorBody defines model for ComputeErrorBody.
@@ -317,8 +343,9 @@ type EnrolledNodeBox struct {
 
 // EnrolledNodeGPU defines model for EnrolledNodeGPU.
 type EnrolledNodeGPU struct {
-	Count int    `json:"count"`
-	Model string `json:"model"`
+	Arch  *string `json:"arch,omitempty"`
+	Count int     `json:"count"`
+	Model string  `json:"model"`
 }
 
 // EnrolledNodeListResponse defines model for EnrolledNodeListResponse.
@@ -553,10 +580,11 @@ type Project struct {
 
 // ProjectGPUOffers defines model for ProjectGPUOffers.
 type ProjectGPUOffers struct {
-	Classes      []string         `json:"classes"`
-	Models       []string         `json:"models"`
-	Offered      []string         `json:"offered"`
-	PerGpuLimits []ResourceLimits `json:"per_gpu_limits"`
+	Available    *[]AvailableGpuOffer `json:"available,omitempty"`
+	Classes      []string             `json:"classes"`
+	Models       []string             `json:"models"`
+	Offered      []string             `json:"offered"`
+	PerGpuLimits []ResourceLimits     `json:"per_gpu_limits"`
 }
 
 // ProjectLimits defines model for ProjectLimits.
@@ -575,9 +603,10 @@ type ProjectListResponse struct {
 
 // ProjectOffersResponse defines model for ProjectOffersResponse.
 type ProjectOffersResponse struct {
-	Gpus    ProjectGPUOffers `json:"gpus"`
-	Limits  ProjectLimits    `json:"limits"`
-	Project string           `json:"project"`
+	AcceleratorArches *[]AvailableAcceleratorArchOffer `json:"accelerator_arches,omitempty"`
+	Gpus              ProjectGPUOffers                 `json:"gpus"`
+	Limits            ProjectLimits                    `json:"limits"`
+	Project           string                           `json:"project"`
 }
 
 // ResourceLimits defines model for ResourceLimits.

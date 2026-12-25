@@ -1654,3 +1654,80 @@ def test_datasets_api() -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_accelerator_arch_offers_and_create() -> None:
+    api_key = "rsi_test_token_arch_python_123456"
+    seen_create: dict[str, Any] = {}
+
+    def handle(method: str, path: str, _headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], dict[str, Any]]:
+        parsed = urllib.parse.urlsplit(path)
+        if method == "GET" and parsed.path == "/v1/projects/default/offers":
+            return 200, {}, {
+                "project": "default",
+                "gpus": {
+                    "models": ["rtx5080"],
+                    "classes": ["cuda"],
+                    "offered": ["rtx5080"],
+                    "per_gpu_limits": [{"vcpus": 16, "memory_mb": 65536, "disk_mb": 204800}],
+                    "available": [
+                        {
+                            "model": "rtx5080",
+                            "label": "Nvidia RTX 5080",
+                            "class": "cuda",
+                            "arch": "sm120",
+                            "free_gpus": 4,
+                            "total_gpus": 8,
+                            "max_per_node": 4,
+                            "available_nodes": 1,
+                            "credits_per_hour": 1.2,
+                        }
+                    ],
+                },
+                "accelerator_arches": [
+                    {
+                        "class": "cuda",
+                        "arch": "sm120",
+                        "free_gpus": 4,
+                        "total_gpus": 8,
+                        "max_per_node": 4,
+                        "available_nodes": 1,
+                        "models": ["rtx5080"],
+                    }
+                ],
+                "limits": {
+                    "max_sandboxes": 10,
+                    "max_accelerators": 4,
+                    "max_vcpus": 64,
+                    "max_memory_mb": 262144,
+                    "max_life_seconds": 86400,
+                },
+            }
+        if method == "POST" and parsed.path == "/compute/v1/sandboxes":
+            seen_create.update(json.loads(body.decode("utf-8")))
+            return 201, {}, {
+                "id": "sb_arch_1",
+                "project": "default",
+                "state": "creating",
+                "spec": {
+                    "accelerator": {"class": "cuda", "arch": "sm120", "count": 2},
+                },
+            }
+        return 404, {}, {"error": "not_found", "message": "Not found"}
+
+    server, thread, base_url = _make_scripted_http_server(handle)
+    try:
+        with RsiboxClient(base_url=base_url, api_key=api_key, project="default") as client:
+            offers = client.get_project_offers("default")
+            assert offers["gpus"]["available"][0]["arch"] == "sm120"
+            assert offers["accelerator_arches"][0]["class"] == "cuda"
+            assert offers["accelerator_arches"][0]["arch"] == "sm120"
+            assert offers["accelerator_arches"][0]["models"] == ["rtx5080"]
+
+            box = client.create_sandbox({"accelerator": {"class": "cuda", "arch": "sm120", "count": 2}})
+            assert seen_create["spec"]["accelerator"] == {"class": "cuda", "arch": "sm120", "count": 2}
+            assert box["spec"]["accelerator"]["arch"] == "sm120"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

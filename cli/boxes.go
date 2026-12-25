@@ -158,6 +158,8 @@ func selectGPUInteractive(ctx context.Context, c *rsibox.Client, a *app, in io.R
 	return parseAcceleratorSpec(selectedSpec)
 }
 
+var acceleratorArchRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
+
 func parseAcceleratorSpec(raw string) (*gen.AcceleratorRequest, error) {
 	return parseAcceleratorSpecWithMinCount(raw, 1)
 }
@@ -177,14 +179,73 @@ func parseAcceleratorSpecWithMinCount(raw string, minCount int) (*gen.Accelerato
 		count = n
 		target = s[:idx]
 	}
-	if strings.HasPrefix(strings.ToLower(target), "class=") {
-		cls := gen.AcceleratorClass(strings.ToLower(strings.TrimPrefix(target, target[:6])))
-		switch cls {
-		case gen.Cuda, gen.Rocm, gen.Xpu, gen.Mps:
-			return &gen.AcceleratorRequest{Class: &cls, Count: &count}, nil
-		default:
-			return nil, fmt.Errorf("unsupported GPU class %q (expected cuda, rocm, xpu, or mps)", cls)
+	if strings.Contains(target, "=") || strings.Contains(target, ",") {
+		var (
+			cls   gen.AcceleratorClass
+			arch  string
+			model string
+		)
+		for _, part := range strings.Split(target, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				return nil, fmt.Errorf("invalid GPU spec %q", raw)
+			}
+			k, v, ok := strings.Cut(part, "=")
+			if !ok {
+				return nil, fmt.Errorf("invalid GPU spec %q (expected key=value pairs such as class=cuda,arch=sm120:1)", raw)
+			}
+			key := strings.ToLower(strings.TrimSpace(k))
+			val := strings.TrimSpace(v)
+			switch key {
+			case "class":
+				if cls != "" {
+					return nil, fmt.Errorf("duplicate class in GPU spec %q", raw)
+				}
+				c := gen.AcceleratorClass(strings.ToLower(val))
+				switch c {
+				case gen.Cuda, gen.Rocm, gen.Xpu, gen.Mps:
+					cls = c
+				default:
+					return nil, fmt.Errorf("unsupported GPU class %q (expected cuda, rocm, xpu, or mps)", c)
+				}
+			case "arch":
+				if arch != "" {
+					return nil, fmt.Errorf("duplicate arch in GPU spec %q", raw)
+				}
+				a := strings.ToLower(val)
+				if !acceleratorArchRe.MatchString(a) {
+					return nil, fmt.Errorf("invalid GPU arch %q (expected lowercase alphanumeric pattern like sm120, sm89, gfx1201, or xe2)", val)
+				}
+				arch = a
+			case "model":
+				if model != "" {
+					return nil, fmt.Errorf("duplicate model in GPU spec %q", raw)
+				}
+				if val == "" {
+					return nil, fmt.Errorf("invalid GPU spec %q: model cannot be empty", raw)
+				}
+				model = val
+			default:
+				return nil, fmt.Errorf("unsupported GPU spec key %q in %q (expected class, arch, or model)", key, raw)
+			}
 		}
+		if model != "" && (cls != "" || arch != "") {
+			return nil, fmt.Errorf("invalid GPU spec %q: model is mutually exclusive with class and arch", raw)
+		}
+		if arch != "" && cls == "" {
+			return nil, fmt.Errorf("invalid GPU spec %q: arch requires class (e.g. class=cuda,arch=%s:%d)", raw, arch, count)
+		}
+		if model != "" {
+			return &gen.AcceleratorRequest{Model: &model, Count: &count}, nil
+		}
+		if cls == "" {
+			return nil, fmt.Errorf("invalid GPU spec %q", raw)
+		}
+		req := &gen.AcceleratorRequest{Class: &cls, Count: &count}
+		if arch != "" {
+			req.Arch = &arch
+		}
+		return req, nil
 	}
 	if target == "" {
 		return nil, fmt.Errorf("invalid GPU spec %q", raw)
@@ -666,7 +727,7 @@ func boxCreateCmd(a *app) *cobra.Command {
 	}
 	fs := cmd.Flags()
 	fs.StringVar(&name, "name", "", "Sandbox name")
-	fs.StringVar(&gpu, "gpu", "", "GPU spec: MODEL[:COUNT], class=cuda|rocm|xpu|mps[:COUNT], or select (interactive)")
+	fs.StringVar(&gpu, "gpu", "", "GPU spec: MODEL[:COUNT], class=cuda|rocm|xpu|mps[,arch=ARCH][:COUNT], or select (interactive)")
 	fs.StringVar(&accelerator, "accelerator", "", "Alias for --gpu")
 	fs.BoolVar(&allowGPUDynamicAllocation, "allow-gpu-dynamic-allocation", false, "Allow attaching and detaching GPUs dynamically after the sandbox starts (fixed at creation)")
 	fs.IntVar(&cores, "cores", 0, "Number of vCPUs")
@@ -698,6 +759,9 @@ func formatAccelerator(acc *gen.AcceleratorRequest) string {
 	label := derefStr(acc.Model)
 	if label == "" && acc.Class != nil {
 		label = "class=" + string(*acc.Class)
+		if arch := derefStr(acc.Arch); arch != "" {
+			label += ",arch=" + arch
+		}
 	}
 	if label == "" {
 		return ""

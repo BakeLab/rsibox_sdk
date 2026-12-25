@@ -54,9 +54,10 @@ from agent changes to disk; use separate verification when that isolation is req
 rsibox login                 # Sign in via browser (OAuth Device Flow) or verify RSIBOX_API_KEY
 rsibox doctor                # Verify configuration, auth, API health, and project
 rsibox project list          # List accessible projects
-rsibox project offers        # Inspect available GPU models and limits
+rsibox project offers        # Inspect available GPU models, accelerator architectures, and limits
 
 rsibox box create --gpu rtx5080:1 --cores 4 --memory 16GiB --disk 50GiB
+rsibox box create --gpu class=cuda,arch=sm120:1 --cores 4 --memory 16GiB --disk 50GiB
 rsibox box ls
 rsibox box exec <BOX_ID> -- nvidia-smi
 ```

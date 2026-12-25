@@ -91,6 +91,11 @@ try {
 }
 ```
 
+## Accelerator Architecture Selection & Discovery
+
+- **`GET /v1/projects/{slug}/offers`** (`rsibox project offers`): returns per-model `gpus.available[].arch` (e.g. `sm120`, `sm89`, `gfx1201`, `xe2`) and top-level `accelerator_arches` capacity summaries grouped by `(class, arch)`.
+- **Create requests (`spec.accelerator`)**: target a GPU architecture within an accelerator class via `{ "class": "cuda", "arch": "sm120", "count": 1 }` (mutually exclusive with `model`; `arch` requires `class`). In the CLI, pass `--gpu class=cuda,arch=sm120:1`.
+
 ## Development
 
 ```bash

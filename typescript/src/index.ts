@@ -10,6 +10,10 @@ export {
 export type { GpuRatioDetails } from "./errors.js";
 export { RsiboxClient } from "./client.js";
 export type {
+  AcceleratorClass,
+  AcceleratorRequest,
+  AvailableAcceleratorArchOffer,
+  AvailableGpuOffer,
   ComputeHealthResponse,
   CreateNodeEnrollTicketRequest,
   CreateSandboxRequest,
@@ -43,6 +47,7 @@ export type {
   MeResponse,
   NodeEnrollTicketResponse,
   PriceListResponse,
+  ProjectGPUOffers,
   ProjectListResponse,
   ProjectOffersResponse,
   RsiboxClientOptions,

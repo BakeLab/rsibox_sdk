@@ -42,6 +42,7 @@ type mockGateway struct {
 	execCalls           int
 	sandboxWaitDone     bool
 	availableGPUs       []map[string]any
+	acceleratorArches   []map[string]any
 	lastGroupCreate     []byte
 	lastGroupsProject   string
 	lastGroupDeleted    string
@@ -186,11 +187,12 @@ func (mg *mockGateway) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		mg.mu.Lock()
 		avail := mg.availableGPUs
+		arches := mg.acceleratorArches
 		mg.mu.Unlock()
 		if avail != nil {
 			gpusResp["available"] = avail
 		}
-		writeResp(http.StatusOK, map[string]any{
+		resp := map[string]any{
 			"project": slug,
 			"gpus":    gpusResp,
 			"limits": map[string]any{
@@ -200,7 +202,11 @@ func (mg *mockGateway) handle(w http.ResponseWriter, r *http.Request) {
 				"max_memory_mb":    262144,
 				"max_life_seconds": 86400,
 			},
-		})
+		}
+		if arches != nil {
+			resp["accelerator_arches"] = arches
+		}
+		writeResp(http.StatusOK, resp)
 
 	case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes":
 		body, _ := io.ReadAll(r.Body)
@@ -1373,6 +1379,162 @@ func TestGPUsCommandAndOffersTable(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("project offers output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestAcceleratorArchCLI(t *testing.T) {
+	mg := newMockGateway(t)
+	setupCLIEnv(t, mg.server.URL, testAPIKey)
+
+	mg.mu.Lock()
+	mg.availableGPUs = []map[string]any{
+		{
+			"model":            "rtxpro6000",
+			"label":            "Nvidia RTX PRO 6000",
+			"class":            "cuda",
+			"arch":             "sm120",
+			"free_gpus":        14,
+			"total_gpus":       32,
+			"max_per_node":     8,
+			"available_nodes":  3,
+			"credits_per_hour": 3.38,
+		},
+	}
+	mg.acceleratorArches = []map[string]any{
+		{
+			"class":           "cuda",
+			"arch":            "sm120",
+			"free_gpus":       14,
+			"total_gpus":      32,
+			"max_per_node":    8,
+			"available_nodes": 3,
+			"models":          []string{"rtxpro6000"},
+		},
+	}
+	mg.mu.Unlock()
+
+	out, _, err := runCLI(t, "project", "offers", "ml-lab")
+	if err != nil {
+		t.Fatalf("project offers with arch failed: %v", err)
+	}
+	for _, want := range []string{"ARCH", "sm120", "Accelerator architectures:", "CLASS", "MODELS", "cuda", "rtxpro6000"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("project offers output missing %q:\n%s", want, out)
+		}
+	}
+
+	out, _, err = runCLI(t, "project", "offers", "ml-lab", "--json")
+	if err != nil {
+		t.Fatalf("project offers --json failed: %v", err)
+	}
+	var offersJSON struct {
+		Gpus struct {
+			Available []struct {
+				Model string  `json:"model"`
+				Arch  *string `json:"arch"`
+			} `json:"available"`
+		} `json:"gpus"`
+		AcceleratorArches []struct {
+			Class  string   `json:"class"`
+			Arch   string   `json:"arch"`
+			Models []string `json:"models"`
+		} `json:"accelerator_arches"`
+	}
+	if err := json.Unmarshal([]byte(out), &offersJSON); err != nil {
+		t.Fatalf("parse project offers --json: %v", err)
+	}
+	if len(offersJSON.Gpus.Available) != 1 || offersJSON.Gpus.Available[0].Arch == nil || *offersJSON.Gpus.Available[0].Arch != "sm120" {
+		t.Fatalf("unexpected gpus.available: %+v", offersJSON.Gpus.Available)
+	}
+	if len(offersJSON.AcceleratorArches) != 1 || offersJSON.AcceleratorArches[0].Class != "cuda" || offersJSON.AcceleratorArches[0].Arch != "sm120" {
+		t.Fatalf("unexpected accelerator_arches: %+v", offersJSON.AcceleratorArches)
+	}
+
+	// box create with class+arch in either key order.
+	for _, tc := range []struct {
+		spec      string
+		wantClass string
+		wantArch  string
+		wantCount int
+	}{
+		{"class=cuda,arch=sm120:2", "cuda", "sm120", 2},
+		{"arch=sm89,class=cuda", "cuda", "sm89", 1},
+		{"class=rocm,arch=gfx1201:1", "rocm", "gfx1201", 1},
+	} {
+		mg.mu.Lock()
+		mg.lastCreateBody = nil
+		mg.mu.Unlock()
+		if _, _, err := runCLI(t, "box", "create", "--gpu", tc.spec, "--no-wait", "--json"); err != nil {
+			t.Fatalf("box create --gpu %s failed: %v", tc.spec, err)
+		}
+		mg.mu.Lock()
+		raw := mg.lastCreateBody
+		mg.mu.Unlock()
+		var req struct {
+			Spec struct {
+				Accelerator *struct {
+					Class string `json:"class"`
+					Arch  string `json:"arch"`
+					Model string `json:"model"`
+					Count int    `json:"count"`
+				} `json:"accelerator"`
+			} `json:"spec"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			t.Fatalf("unmarshal create body: %v", err)
+		}
+		if req.Spec.Accelerator == nil || req.Spec.Accelerator.Class != tc.wantClass || req.Spec.Accelerator.Arch != tc.wantArch || req.Spec.Accelerator.Count != tc.wantCount || req.Spec.Accelerator.Model != "" {
+			t.Fatalf("box create --gpu %s sent %+v, want class=%q arch=%q count=%d", tc.spec, req.Spec.Accelerator, tc.wantClass, tc.wantArch, tc.wantCount)
+		}
+	}
+
+	// group create with class+arch.
+	mg.mu.Lock()
+	mg.lastGroupCreate = nil
+	mg.mu.Unlock()
+	if _, _, err := runCLI(t, "group", "create", "--nodes", "2", "--gpu", "class=xpu,arch=xe2:1", "--json"); err != nil {
+		t.Fatalf("group create --gpu class=xpu,arch=xe2:1 failed: %v", err)
+	}
+	mg.mu.Lock()
+	rawGrp := mg.lastGroupCreate
+	mg.mu.Unlock()
+	var grpReq struct {
+		Roles []struct {
+			Spec struct {
+				Accelerator *struct {
+					Class string `json:"class"`
+					Arch  string `json:"arch"`
+					Count int    `json:"count"`
+				} `json:"accelerator"`
+			} `json:"spec"`
+		} `json:"roles"`
+	}
+	if err := json.Unmarshal(rawGrp, &grpReq); err != nil {
+		t.Fatalf("unmarshal group create body: %v", err)
+	}
+	if len(grpReq.Roles) != 1 || grpReq.Roles[0].Spec.Accelerator == nil || grpReq.Roles[0].Spec.Accelerator.Class != "xpu" || grpReq.Roles[0].Spec.Accelerator.Arch != "xe2" || grpReq.Roles[0].Spec.Accelerator.Count != 1 {
+		t.Fatalf("unexpected group accelerator: %+v", grpReq.Roles)
+	}
+
+	// Invalid arch specs are rejected locally.
+	for _, bad := range []string{
+		"arch=sm120:1",
+		"model=rtx5080,arch=sm120:1",
+		"class=cuda,arch=bad!arch:1",
+		"class=cuda,arch=sm120,arch=sm89:1",
+	} {
+		if _, _, err := runCLI(t, "box", "create", "--gpu", bad, "--no-wait"); err == nil {
+			t.Fatalf("expected error for invalid --gpu %q", bad)
+		}
+	}
+
+	// formatAccelerator round-trips class+arch.
+	acc, err := parseAcceleratorSpec("class=cuda,arch=sm120:2")
+	if err != nil {
+		t.Fatalf("parseAcceleratorSpec: %v", err)
+	}
+	if got := formatAccelerator(acc); got != "class=cuda,arch=sm120:2" {
+		t.Fatalf("formatAccelerator = %q, want class=cuda,arch=sm120:2", got)
 	}
 }
 

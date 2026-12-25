@@ -1356,3 +1356,119 @@ func TestGroupsEndpoints(t *testing.T) {
 		t.Fatalf("unexpected delete response: %+v", deleted)
 	}
 }
+
+func TestAcceleratorArchOffersAndCreate(t *testing.T) {
+	var gotCreate gen.CreateSandboxRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects/default/offers":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"project": "default",
+				"gpus": map[string]any{
+					"models":         []string{"rtx5080"},
+					"classes":        []string{"cuda"},
+					"offered":        []string{"rtx5080"},
+					"per_gpu_limits": []any{},
+					"available": []map[string]any{
+						{
+							"model":            "rtx5080",
+							"label":            "Nvidia RTX 5080",
+							"class":            "cuda",
+							"arch":             "sm120",
+							"free_gpus":        4,
+							"total_gpus":       8,
+							"max_per_node":     4,
+							"available_nodes":  1,
+							"credits_per_hour": 1.2,
+						},
+					},
+				},
+				"accelerator_arches": []map[string]any{
+					{
+						"class":           "cuda",
+						"arch":            "sm120",
+						"free_gpus":       4,
+						"total_gpus":      8,
+						"max_per_node":    4,
+						"available_nodes": 1,
+						"models":          []string{"rtx5080"},
+					},
+				},
+				"limits": map[string]any{
+					"max_sandboxes":    10,
+					"max_accelerators": 4,
+					"max_vcpus":        64,
+					"max_memory_mb":    262144,
+					"max_life_seconds": 86400,
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes":
+			if err := json.NewDecoder(r.Body).Decode(&gotCreate); err != nil {
+				t.Errorf("decode create body: %v", err)
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":      "sb_arch_1",
+				"project": "default",
+				"state":   "creating",
+				"spec": map[string]any{
+					"accelerator": map[string]any{
+						"class": "cuda",
+						"arch":  "sm120",
+						"count": 2,
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := rsibox.NewClient(rsibox.WithBaseURL(srv.URL), rsibox.WithAPIKey("rsi_test_token_arch_123456"), rsibox.WithProject("default"))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	offers, err := c.GetProjectOffers(context.Background(), "default")
+	if err != nil {
+		t.Fatalf("GetProjectOffers: %v", err)
+	}
+	if offers.Gpus.Available == nil || len(*offers.Gpus.Available) != 1 || (*offers.Gpus.Available)[0].Arch == nil || *(*offers.Gpus.Available)[0].Arch != "sm120" {
+		t.Fatalf("unexpected GetProjectOffers available: %+v", offers.Gpus.Available)
+	}
+	if offers.AcceleratorArches == nil || len(*offers.AcceleratorArches) != 1 || (*offers.AcceleratorArches)[0].Class != gen.Cuda || (*offers.AcceleratorArches)[0].Arch != "sm120" {
+		t.Fatalf("unexpected GetProjectOffers accelerator_arches: %+v", offers.AcceleratorArches)
+	}
+
+	detail, err := c.GetProjectOffersDetail(context.Background(), "default")
+	if err != nil {
+		t.Fatalf("GetProjectOffersDetail: %v", err)
+	}
+	if len(detail.Gpus.Available) != 1 || detail.Gpus.Available[0].Arch == nil || *detail.Gpus.Available[0].Arch != "sm120" {
+		t.Fatalf("unexpected detail available: %+v", detail.Gpus.Available)
+	}
+	if len(detail.AcceleratorArches) != 1 || detail.AcceleratorArches[0].Arch != "sm120" || detail.AcceleratorArches[0].FreeGpus != 4 {
+		t.Fatalf("unexpected detail accelerator_arches: %+v", detail.AcceleratorArches)
+	}
+
+	box, err := c.CreateSandbox(context.Background(), gen.CreateSandboxRequest{
+		Spec: &gen.SandboxSpecRequest{
+			Accelerator: &gen.AcceleratorRequest{
+				Class: rsibox.Ptr(gen.Cuda),
+				Arch:  rsibox.Ptr("sm120"),
+				Count: rsibox.Ptr(2),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	if gotCreate.Spec == nil || gotCreate.Spec.Accelerator == nil || gotCreate.Spec.Accelerator.Class == nil || *gotCreate.Spec.Accelerator.Class != gen.Cuda || gotCreate.Spec.Accelerator.Arch == nil || *gotCreate.Spec.Accelerator.Arch != "sm120" || gotCreate.Spec.Accelerator.Count == nil || *gotCreate.Spec.Accelerator.Count != 2 {
+		t.Fatalf("unexpected create request accelerator: %+v", gotCreate.Spec)
+	}
+	if box.Spec.Accelerator == nil || box.Spec.Accelerator.Arch == nil || *box.Spec.Accelerator.Arch != "sm120" {
+		t.Fatalf("unexpected response accelerator: %+v", box.Spec.Accelerator)
+	}
+}

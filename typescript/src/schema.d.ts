@@ -564,6 +564,8 @@ export interface components {
             /** @description Short GPU catalog name (e.g. rtx5080, rtxpro6000maxq). */
             model?: string;
             class?: components["schemas"]["AcceleratorClass"];
+            /** @description Optional accelerator architecture within class (e.g. sm120, sm89, gfx1201, xe2). Requires class and is mutually exclusive with model. */
+            arch?: string;
             /**
              * @description Number of GPUs to attach at boot (0 is allowed when allow_gpu_dynamic_allocation is true).
              * @default 1
@@ -866,10 +868,32 @@ export interface components {
         ProjectListResponse: {
             items: components["schemas"]["Project"][];
         };
+        AvailableGpuOffer: {
+            model: string;
+            label: string;
+            class: string;
+            arch?: string | null;
+            free_gpus: number;
+            total_gpus: number;
+            max_per_node: number;
+            available_nodes: number;
+            /** Format: double */
+            credits_per_hour?: number | null;
+        };
+        AvailableAcceleratorArchOffer: {
+            class: components["schemas"]["AcceleratorClass"];
+            arch: string;
+            free_gpus: number;
+            total_gpus: number;
+            max_per_node: number;
+            available_nodes: number;
+            models: string[];
+        };
         ProjectGPUOffers: {
             models: string[];
             classes: string[];
             offered: string[];
+            available?: components["schemas"]["AvailableGpuOffer"][];
             per_gpu_limits: components["schemas"]["ResourceLimits"][];
         };
         ProjectLimits: {
@@ -887,6 +911,7 @@ export interface components {
         ProjectOffersResponse: {
             project: string;
             gpus: components["schemas"]["ProjectGPUOffers"];
+            accelerator_arches?: components["schemas"]["AvailableAcceleratorArchOffer"][];
             limits: components["schemas"]["ProjectLimits"];
         };
         /** @enum {string} */
@@ -965,6 +990,7 @@ export interface components {
         };
         EnrolledNodeGPU: {
             model: string;
+            arch?: string;
             count: number;
         };
         EnrolledNode: {

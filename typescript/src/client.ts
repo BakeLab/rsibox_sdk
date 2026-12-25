@@ -9,6 +9,10 @@ import {
 import { ExecWaitTimeout, parseAPIError, QuiesceError, RsiboxAPIError } from "./errors.js";
 import type { components } from "./schema.js";
 
+export type AcceleratorClass = components["schemas"]["AcceleratorClass"];
+export type AcceleratorRequest = components["schemas"]["AcceleratorRequest"];
+export type AvailableAcceleratorArchOffer = components["schemas"]["AvailableAcceleratorArchOffer"];
+export type AvailableGpuOffer = components["schemas"]["AvailableGpuOffer"];
 export type ComputeHealthResponse = components["schemas"]["ComputeHealthResponse"];
 export type CreateSandboxRequest = components["schemas"]["CreateSandboxRequest"];
 export type SandboxSpecRequest = components["schemas"]["SandboxSpecRequest"];
@@ -31,6 +35,7 @@ export type FileDownloadReceipt = components["schemas"]["FileDownloadReceipt"];
 export type DirectFileTransferRequest = components["schemas"]["DirectFileTransferRequest"];
 export type DirectFileTransferResponse = components["schemas"]["DirectFileTransferResponse"];
 export type MeResponse = components["schemas"]["MeResponse"];
+export type ProjectGPUOffers = components["schemas"]["ProjectGPUOffers"];
 export type ProjectListResponse = components["schemas"]["ProjectListResponse"];
 export type ProjectOffersResponse = components["schemas"]["ProjectOffersResponse"];
 export type PriceListResponse = components["schemas"]["PriceListResponse"];
