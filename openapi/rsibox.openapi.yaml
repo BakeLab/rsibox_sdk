@@ -1149,6 +1149,10 @@ components:
           description: Short GPU catalog name (e.g. rtx5080, rtxpro6000maxq).
         class:
           $ref: '#/components/schemas/AcceleratorClass'
+        arch:
+          type: string
+          pattern: '^[a-z0-9][a-z0-9._-]{0,31}$'
+          description: Optional accelerator architecture within class (e.g. sm120, sm89, gfx1201, xe2). Requires class and is mutually exclusive with model.
         count:
           type: integer
           minimum: 0
@@ -1824,6 +1828,53 @@ components:
           items:
             $ref: '#/components/schemas/Project'
 
+    AvailableGpuOffer:
+      type: object
+      required: [model, label, class, free_gpus, total_gpus, max_per_node, available_nodes]
+      properties:
+        model:
+          type: string
+        label:
+          type: string
+        class:
+          type: string
+        arch:
+          type: string
+          nullable: true
+        free_gpus:
+          type: integer
+        total_gpus:
+          type: integer
+        max_per_node:
+          type: integer
+        available_nodes:
+          type: integer
+        credits_per_hour:
+          type: number
+          format: double
+          nullable: true
+
+    AvailableAcceleratorArchOffer:
+      type: object
+      required: [class, arch, free_gpus, total_gpus, max_per_node, available_nodes, models]
+      properties:
+        class:
+          $ref: '#/components/schemas/AcceleratorClass'
+        arch:
+          type: string
+        free_gpus:
+          type: integer
+        total_gpus:
+          type: integer
+        max_per_node:
+          type: integer
+        available_nodes:
+          type: integer
+        models:
+          type: array
+          items:
+            type: string
+
     ProjectGPUOffers:
       type: object
       required: [models, classes, offered, per_gpu_limits]
@@ -1840,6 +1891,10 @@ components:
           type: array
           items:
             type: string
+        available:
+          type: array
+          items:
+            $ref: '#/components/schemas/AvailableGpuOffer'
         per_gpu_limits:
           type: array
           items:
@@ -1877,6 +1932,10 @@ components:
           type: string
         gpus:
           $ref: '#/components/schemas/ProjectGPUOffers'
+        accelerator_arches:
+          type: array
+          items:
+            $ref: '#/components/schemas/AvailableAcceleratorArchOffer'
         limits:
           $ref: '#/components/schemas/ProjectLimits'
 
@@ -2047,6 +2106,8 @@ components:
       required: [model, count]
       properties:
         model:
+          type: string
+        arch:
           type: string
         count:
           type: integer

@@ -881,4 +881,94 @@ describe("RsiboxClient (TypeScript)", () => {
     const deleted = await client.deleteDataset("ds_01");
     assert.deepEqual(deleted, { id: "ds_01", deleted: true, deleted_at: 1700000002000 });
   });
+
+  it("supports accelerator.arch in sandbox create and project offers", async () => {
+    let seenCreateBody: Record<string, unknown> | undefined;
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url.pathname === "/v1/projects/default/offers") {
+        return new Response(
+          JSON.stringify({
+            project: "default",
+            gpus: {
+              models: ["rtx5080"],
+              classes: ["cuda"],
+              offered: ["rtx5080"],
+              per_gpu_limits: [],
+              available: [
+                {
+                  model: "rtx5080",
+                  label: "Nvidia RTX 5080",
+                  class: "cuda",
+                  arch: "sm120",
+                  free_gpus: 4,
+                  total_gpus: 8,
+                  max_per_node: 4,
+                  available_nodes: 1,
+                  credits_per_hour: 1.2,
+                },
+              ],
+            },
+            accelerator_arches: [
+              {
+                class: "cuda",
+                arch: "sm120",
+                free_gpus: 4,
+                total_gpus: 8,
+                max_per_node: 4,
+                available_nodes: 1,
+                models: ["rtx5080"],
+              },
+            ],
+            limits: { max_sandboxes: 5, max_accelerators: 2, max_vcpus: 32, max_memory_mb: 65536, max_life_seconds: 3600 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (method === "POST" && url.pathname === "/compute/v1/sandboxes") {
+        seenCreateBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            id: "sb_arch_1",
+            project: "default",
+            state: "creating",
+            spec: {
+              accelerator: { class: "cuda", arch: "sm120", count: 2 },
+            },
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ error: "not_found", message: "Not found" }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const client = new RsiboxClient({
+      baseUrl: "http://127.0.0.1:1",
+      apiKey: "rsi_test_token_typescript_123",
+      project: "default",
+      fetch: mockFetch,
+    });
+
+    const offers = await client.getProjectOffers("default");
+    assert.equal(offers.gpus.available?.[0]?.arch, "sm120");
+    assert.equal(offers.accelerator_arches?.[0]?.class, "cuda");
+    assert.equal(offers.accelerator_arches?.[0]?.arch, "sm120");
+    assert.deepEqual(offers.accelerator_arches?.[0]?.models, ["rtx5080"]);
+
+    const box = await client.createSandbox({
+      spec: {
+        accelerator: { class: "cuda", arch: "sm120", count: 2 },
+      },
+    });
+    assert.deepEqual((seenCreateBody?.spec as Record<string, unknown>)?.accelerator, {
+      class: "cuda",
+      arch: "sm120",
+      count: 2,
+    });
+    assert.equal(box.spec?.accelerator?.arch, "sm120");
+  });
 });

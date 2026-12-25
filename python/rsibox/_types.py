@@ -71,6 +71,7 @@ AcceleratorRequest = TypedDict(
     {
         "model": NotRequired[str],
         "class": NotRequired[AcceleratorClass],
+        "arch": NotRequired[str],
         "count": NotRequired[int],
     },
 )
@@ -358,10 +359,41 @@ class ProjectListResponse(TypedDict):
     items: list[Project]
 
 
+AvailableGpuOffer = TypedDict(
+    "AvailableGpuOffer",
+    {
+        "model": str,
+        "label": str,
+        "class": str,
+        "arch": NotRequired[str | None],
+        "free_gpus": int,
+        "total_gpus": int,
+        "max_per_node": int,
+        "available_nodes": int,
+        "credits_per_hour": NotRequired[float | None],
+    },
+)
+
+
+AvailableAcceleratorArchOffer = TypedDict(
+    "AvailableAcceleratorArchOffer",
+    {
+        "class": AcceleratorClass,
+        "arch": str,
+        "free_gpus": int,
+        "total_gpus": int,
+        "max_per_node": int,
+        "available_nodes": int,
+        "models": list[str],
+    },
+)
+
+
 class ProjectGPUOffers(TypedDict):
     models: list[str]
     classes: list[str]
     offered: list[str]
+    available: NotRequired[list[AvailableGpuOffer]]
     per_gpu_limits: list[ResourceLimits]
 
 
@@ -376,6 +408,7 @@ class ProjectLimits(TypedDict):
 class ProjectOffersResponse(TypedDict):
     project: str
     gpus: ProjectGPUOffers
+    accelerator_arches: NotRequired[list[AvailableAcceleratorArchOffer]]
     limits: ProjectLimits
 
 
@@ -456,6 +489,7 @@ class EnrolledNodeBox(TypedDict):
 
 class EnrolledNodeGPU(TypedDict):
     model: str
+    arch: NotRequired[str]
     count: int
 
 
@@ -647,6 +681,8 @@ __all__ = [
     "MeResponse",
     "Project",
     "ProjectListResponse",
+    "AvailableGpuOffer",
+    "AvailableAcceleratorArchOffer",
     "ProjectGPUOffers",
     "ProjectLimits",
     "ProjectOffersResponse",

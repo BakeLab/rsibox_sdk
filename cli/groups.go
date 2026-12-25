@@ -180,7 +180,7 @@ func groupCreateCmd(a *app) *cobra.Command {
 	fs.StringVar(&name, "name", "", "Group name")
 	fs.IntVar(&nodes, "nodes", 0, "Number of homogeneous nodes in the group")
 	fs.StringVar(&role, "role", "worker", "Role name when creating a homogeneous group with --nodes")
-	fs.StringVar(&gpu, "gpu", "", "GPU spec per node: MODEL[:COUNT] or class=cuda|rocm|xpu|mps[:COUNT]")
+	fs.StringVar(&gpu, "gpu", "", "GPU spec per node: MODEL[:COUNT] or class=cuda|rocm|xpu|mps[,arch=ARCH][:COUNT]")
 	fs.StringVar(&accelerator, "accelerator", "", "Alias for --gpu")
 	fs.IntVar(&cores, "cores", 0, "Number of vCPUs per node")
 	fs.StringVar(&memorySpec, "memory", "", "Memory capacity per node (e.g. 8GiB, 4096MiB)")

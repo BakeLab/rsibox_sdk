@@ -201,8 +201,31 @@ func formatCreditsPerHour(v *float64) string {
 }
 
 func printGPUTable(w io.Writer, gpus rsibox.ProjectGPUOffersDetail) error {
-	headers := []string{"MODEL", "LABEL", "FREE / TOTAL", "MAX/NODE", "NODES", "CREDITS/HR"}
 	if len(gpus.Available) > 0 {
+		hasArch := false
+		for _, g := range gpus.Available {
+			if strings.TrimSpace(derefStr(g.Arch)) != "" {
+				hasArch = true
+				break
+			}
+		}
+		if hasArch {
+			headers := []string{"MODEL", "LABEL", "ARCH", "FREE / TOTAL", "MAX/NODE", "NODES", "CREDITS/HR"}
+			rows := make([][]string, 0, len(gpus.Available))
+			for _, g := range gpus.Available {
+				rows = append(rows, []string{
+					g.Model,
+					dash(g.Label),
+					dash(derefStr(g.Arch)),
+					fmt.Sprintf("%d / %d", g.FreeGPUs, g.TotalGPUs),
+					strconv.Itoa(g.MaxPerNode),
+					strconv.Itoa(g.AvailableNodes),
+					formatCreditsPerHour(g.CreditsPerHour),
+				})
+			}
+			return writeTable(w, headers, rows)
+		}
+		headers := []string{"MODEL", "LABEL", "FREE / TOTAL", "MAX/NODE", "NODES", "CREDITS/HR"}
 		rows := make([][]string, 0, len(gpus.Available))
 		for _, g := range gpus.Available {
 			rows = append(rows, []string{
@@ -216,9 +239,26 @@ func printGPUTable(w io.Writer, gpus rsibox.ProjectGPUOffersDetail) error {
 		}
 		return writeTable(w, headers, rows)
 	}
+	headers := []string{"MODEL", "LABEL", "FREE / TOTAL", "MAX/NODE", "NODES", "CREDITS/HR"}
 	rows := make([][]string, 0, len(gpus.Models))
 	for _, model := range gpus.Models {
 		rows = append(rows, []string{model, "-", "-", "-", "-", "-"})
+	}
+	return writeTable(w, headers, rows)
+}
+
+func printAcceleratorArchesTable(w io.Writer, arches []rsibox.AvailableAcceleratorArchOffer) error {
+	headers := []string{"CLASS", "ARCH", "FREE / TOTAL", "MAX/NODE", "NODES", "MODELS"}
+	rows := make([][]string, 0, len(arches))
+	for _, a := range arches {
+		rows = append(rows, []string{
+			string(a.Class),
+			a.Arch,
+			fmt.Sprintf("%d / %d", a.FreeGpus, a.TotalGpus),
+			strconv.Itoa(a.MaxPerNode),
+			strconv.Itoa(a.AvailableNodes),
+			dash(strings.Join(a.Models, ", ")),
+		})
 	}
 	return writeTable(w, headers, rows)
 }
@@ -259,6 +299,14 @@ func printProjectOffers(w io.Writer, offers rsibox.ProjectOffersDetail) error {
 			if _, err := fmt.Fprintf(w, "  Classes: %s\n", strings.Join(offers.Gpus.Classes, ", ")); err != nil {
 				return err
 			}
+		}
+	}
+	if len(offers.AcceleratorArches) > 0 {
+		if _, err := fmt.Fprintln(w, "Accelerator architectures:"); err != nil {
+			return err
+		}
+		if err := printAcceleratorArchesTable(w, offers.AcceleratorArches); err != nil {
+			return err
 		}
 	}
 	if len(offers.Gpus.PerGpuLimits) > 0 {
