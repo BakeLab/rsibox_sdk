@@ -91,7 +91,17 @@ _NETWORK_MODES = {
 _NETWORK_SWITCH_WINDOW_SEC = 20.0
 _NETWORK_SWITCH_TIMEOUT_SEC = 60.0
 _ALLOCATION_CLEANUP_TIMEOUT_SEC = 5.0
+# Reserve headroom above Harbor's container memory limit for the guest Linux kernel,
+# systemd, bb-guest-agent, dockerd, containerd, and BuildKit inside sandbox-vm.
+_VM_MEMORY_OVERHEAD_MB = 1024
+_MAX_VM_MEMORY_MB = 655360
 _UNSET: Final = object()
+
+
+def _vm_memory_mb(container_memory_mb: int) -> int:
+    if container_memory_mb >= _MAX_VM_MEMORY_MB:
+        return container_memory_mb
+    return min(container_memory_mb + _VM_MEMORY_OVERHEAD_MB, _MAX_VM_MEMORY_MB)
 
 
 @dataclass(slots=True)
@@ -442,6 +452,9 @@ class RsiboxEnvironment(BaseEnvironment):
     def _require_sandbox_id(self) -> str:
         return self._require_state().sandbox_id
 
+    def _memory_limit_mb(self) -> int | None:
+        return self._resource_limit_value("memory", auto_mode=ResourceMode.LIMIT)
+
     def _sandbox_spec(self) -> dict[str, Any]:
         spec: dict[str, Any] = {
             "runtime": "sandbox-vm",
@@ -450,13 +463,14 @@ class RsiboxEnvironment(BaseEnvironment):
         }
         cpu: dict[str, int] = {}
         cpu_limit = self._resource_limit_value("cpu", auto_mode=ResourceMode.LIMIT)
-        memory_limit = self._resource_limit_value("memory", auto_mode=ResourceMode.LIMIT)
+        memory_limit = self._memory_limit_mb()
         if cpu_limit is not None:
             if not math.isfinite(cpu_limit) or cpu_limit <= 0 or int(cpu_limit) != cpu_limit:
                 raise ValueError("RSIBox CPU limits require a positive whole number of vCPUs")
             cpu["vcpus"] = int(cpu_limit)
         if memory_limit is not None:
-            cpu.update(memory_mb=memory_limit, memory_limit_mb=memory_limit)
+            vm_memory_mb = _vm_memory_mb(memory_limit)
+            cpu.update(memory_mb=vm_memory_mb, memory_limit_mb=vm_memory_mb)
         if cpu:
             spec["cpu"] = cpu
         if self._effective_storage_mb is not None:
@@ -856,6 +870,9 @@ class RsiboxEnvironment(BaseEnvironment):
         main: dict[str, Any] = {"environment": list(startup_env), "volumes": mounts}
         if self.task_env_config.workdir:
             main["working_dir"] = self.task_env_config.workdir
+        memory_limit = self._memory_limit_mb()
+        if memory_limit is not None:
+            main["mem_limit"] = f"{memory_limit}m"
         files = {"base.yaml": COMPOSE_PREBUILT_PATH.read_bytes()}
         files.update({f"overlay-{i}.yaml": path.read_bytes() for i, path in enumerate(overlays)})
         if self._effective_gpus > 0:

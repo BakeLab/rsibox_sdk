@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import io
+import json
 import logging
 import shlex
 import sys
@@ -789,3 +790,60 @@ def test_system_packages_install_uses_full_arch_upgrade(make_env: Any) -> None:
     asyncio.run(env.start(force_build=False))
     assert len(client.log["exec"]) == 1
     assert "pacman -Syu --needed --noconfirm -- jq ripgrep" in client.log["exec"][0]
+
+
+def test_vm_memory_overhead_preserves_container_limit_and_avoids_vm_starvation(make_env: Any) -> None:
+    harbor_mod = sys.modules["rsibox.harbor"]
+    overhead = harbor_mod._VM_MEMORY_OVERHEAD_MB
+    max_vm_mem = harbor_mod._MAX_VM_MEMORY_MB
+    assert overhead == 1024
+
+    client = create_autospec(RsiboxClient, instance=True)
+    client.create_sandbox.return_value = {"id": "sb_1", "state": "running"}
+    client.exec_sandbox.return_value = {"exec_id": "ex_1", "run_id": "r1", **_page("ex_1", "a" * 64 + "\n", out_n=1)}
+    env = make_env[0](client)
+    env.task_env_config.docker_image = "ubuntu:24.04"
+    limits: dict[str, int | None] = {"cpu": 2, "memory": 512}
+    env._resource_limit_value = lambda kind, **_kw: limits[kind]
+
+    asyncio.run(env.start(force_build=False))
+
+    spec = client.create_sandbox.call_args.args[0]
+    assert spec["cpu"] == {
+        "vcpus": 2,
+        "memory_mb": 512 + overhead,
+        "memory_limit_mb": 512 + overhead,
+    }
+    archive = client.put_file.call_args.args[2]
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+        env_member = tar.extractfile("compose/env.yaml")
+        assert env_member is not None
+        compose_env = json.loads(env_member.read().decode())
+    assert compose_env["services"]["main"]["mem_limit"] == "512m"
+
+    # GPU compose overlays also preserve the container's exact memory limit.
+    env._effective_gpus = 1
+    env.task_env_config.gpu_types = ["H100"]
+    gpu_archive = env._docker_archive([], {})
+    with tarfile.open(fileobj=io.BytesIO(gpu_archive), mode="r:gz") as tar:
+        for name in ("compose/env.yaml", "compose/nvidia.json"):
+            member = tar.extractfile(name)
+            assert member is not None
+            assert json.loads(member.read().decode())["services"]["main"]["mem_limit"] == "512m"
+
+    # Near or at Breadboard's max memory_limit_mb, VM memory caps cleanly without exceeding the schema limit.
+    for requested in (max_vm_mem - 256, max_vm_mem):
+        limits["memory"] = requested
+        assert env._sandbox_spec()["cpu"]["memory_mb"] == max_vm_mem
+        assert env._sandbox_spec()["cpu"]["memory_limit_mb"] == max_vm_mem
+
+    # Unset memory limit preserves default behavior (no VM memory override, no container mem_limit).
+    limits["cpu"] = None
+    limits["memory"] = None
+    env._effective_gpus = 0
+    assert "cpu" not in env._sandbox_spec()
+    default_archive = env._docker_archive([], {})
+    with tarfile.open(fileobj=io.BytesIO(default_archive), mode="r:gz") as tar:
+        member = tar.extractfile("compose/env.yaml")
+        assert member is not None
+        assert "mem_limit" not in json.loads(member.read().decode())["services"]["main"]
