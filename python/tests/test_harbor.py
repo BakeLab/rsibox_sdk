@@ -634,12 +634,13 @@ def test_concurrent_start_and_stop_are_serialized(make_env: Any) -> None:
     asyncio.run(scenario())
 
 
-def test_start_timeout_cleanup_is_bounded_for_wedged_allocation(make_env: Any) -> None:
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_start_timeout_cleanup_is_bounded_for_wedged_allocation(make_env: Any, shutdown: bool) -> None:
     release_create, stopped = threading.Event(), threading.Event()
 
     class WedgedClient(FakeClient):
         def create_sandbox(self, spec: dict[str, Any], **kw: Any) -> dict[str, Any]:
-            release_create.wait(timeout=5)
+            assert release_create.wait(timeout=5)
             return super().create_sandbox(spec, **kw)
 
         def stop_sandbox(self, sid: str) -> dict[str, Any]:
@@ -657,11 +658,16 @@ def test_start_timeout_cleanup_is_bounded_for_wedged_allocation(make_env: Any) -
             await env.start(force_build=False)
         elapsed = time.monotonic() - started
         assert elapsed < 1.0 and env._state is None
+        if shutdown:
+            # Release the allocation only once asyncio.run cancels pending tasks.
+            blocker = asyncio.create_task(asyncio.Event().wait())
+            blocker.add_done_callback(lambda _: release_create.set())
+            return
         release_create.set()
         assert await asyncio.to_thread(stopped.wait, 5)
-        assert client.log["stop"] == ["sb_1"]
 
     asyncio.run(scenario())
+    assert client.log["stop"] == ["sb_1"]
 
 
 def test_stale_service_exec_after_handoff_does_not_wipe_replacement_cid(shared_trial: Any) -> None:

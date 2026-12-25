@@ -17,11 +17,12 @@ import shlex
 import stat
 import sys
 import tarfile
+import threading
 import time
 import tomllib
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -90,7 +91,6 @@ _NETWORK_MODES = {
 }
 _NETWORK_SWITCH_WINDOW_SEC = 20.0
 _NETWORK_SWITCH_TIMEOUT_SEC = 60.0
-_ALLOCATION_CLEANUP_TIMEOUT_SEC = 5.0
 # Reserve headroom above Harbor's container memory limit for the guest Linux kernel,
 # systemd, bb-guest-agent, dockerd, containerd, and BuildKit inside sandbox-vm.
 _VM_MEMORY_OVERHEAD_MB = 1024
@@ -212,7 +212,6 @@ class RsiboxEnvironment(BaseEnvironment):
         self._generation = 0
         self._lifecycle_lock = asyncio.Lock()
         self._lifecycle_owner: asyncio.Task[Any] | None = None
-        self._background_tasks: set[asyncio.Task[Any]] = set()
         self._handoff_enabled = False
         self._compose_dir = f"{_DOCKER_ROOT}/compose"
         self._environment_guest_dir = f"{_DOCKER_ROOT}/environment"
@@ -489,81 +488,48 @@ class RsiboxEnvironment(BaseEnvironment):
             }
         return spec
 
-    async def _stop_orphan_sandbox(self, sandbox_id: str) -> None:
-        try:
-            await asyncio.to_thread(self._client.stop_sandbox, sandbox_id)
-        except Exception:
-            self.logger.exception("Failed to stop late RSIBox sandbox %s", sandbox_id)
-
-    def _cleanup_late_allocation(self, task: asyncio.Task[Any]) -> None:
-        if task.cancelled():
-            return
-        exc = task.exception()
-        if exc is not None:
-            self.logger.debug("Late RSIBox allocation failed: %s", exc)
-            return
-        created = task.result()
-        late_id = created.get("id") if isinstance(created, dict) else None
-        if isinstance(late_id, str) and late_id:
-            with suppress(RuntimeError):
-                cleanup_task = asyncio.get_running_loop().create_task(
-                    self._stop_orphan_sandbox(late_id)
-                )
-                self._background_tasks.add(cleanup_task)
-                cleanup_task.add_done_callback(self._background_tasks.discard)
-
     @override
     async def start(self, force_build: bool) -> None:
         async with self._lifecycle_guard():
             if self._state is not None:
                 raise RuntimeError("Stop the existing RSIBox sandbox before starting again")
+            spec = self._sandbox_spec()
             create_kwargs: dict[str, Any] = (
                 {"region": self._region} if self._region is not None else {}
             )
-            allocation = asyncio.create_task(
-                asyncio.to_thread(
-                    self._client.create_sandbox, self._sandbox_spec(), **create_kwargs
-                )
-            )
+            # Cancelling to_thread cannot stop an in-flight create. Decide who owns
+            # cleanup before the event loop can discard the worker's result.
+            handoff = threading.Lock()
+            abandoned = False
+            allocated_id: str | None = None
+
+            def allocate() -> tuple[str, str | None]:
+                nonlocal allocated_id
+                created = self._client.create_sandbox(spec, **create_kwargs)
+                sandbox_id = created.get("id")
+                if not isinstance(sandbox_id, str) or not sandbox_id:
+                    raise RuntimeError("RSIBox did not return a sandbox id")
+                raw_state = created.get("state")
+                with handoff:
+                    if not abandoned:
+                        allocated_id = sandbox_id
+                        return sandbox_id, raw_state if isinstance(raw_state, str) and raw_state else None
+                try:
+                    self._client.stop_sandbox(sandbox_id)
+                except Exception:
+                    self.logger.exception("Failed to stop late RSIBox sandbox %s", sandbox_id)
+                return sandbox_id, None
+
             try:
                 async with asyncio.timeout(self.task_env_config.build_timeout_sec):
-                    created = await asyncio.shield(allocation)
-                    sandbox_id = created.get("id")
-                    if not isinstance(sandbox_id, str) or not sandbox_id:
-                        raise RuntimeError("RSIBox did not return a sandbox id")
+                    sandbox_id, initial_state = await asyncio.to_thread(allocate)
                     self._state = self._new_state(sandbox_id, force_build=force_build)
-                    raw_state = created.get("state")
-                    await self._prepare_sandbox(
-                        force_build,
-                        initial_state=raw_state if isinstance(raw_state, str) and raw_state else None,
-                    )
+                    await self._prepare_sandbox(force_build, initial_state=initial_state)
             except BaseException:
-                if self._state is None:
-                    if allocation.done():
-                        if not allocation.cancelled() and allocation.exception() is None:
-                            created = allocation.result()
-                            sandbox_id = created.get("id") if isinstance(created, dict) else None
-                            if isinstance(sandbox_id, str) and sandbox_id:
-                                self._state = self._new_state(sandbox_id, force_build=force_build)
-                    else:
-                        cleanup_timeout = min(
-                            _ALLOCATION_CLEANUP_TIMEOUT_SEC,
-                            self.task_env_config.build_timeout_sec,
-                        )
-                        try:
-                            async with asyncio.timeout(cleanup_timeout):
-                                created = await asyncio.shield(allocation)
-                            sandbox_id = created.get("id") if isinstance(created, dict) else None
-                            if isinstance(sandbox_id, str) and sandbox_id:
-                                self._state = self._new_state(sandbox_id, force_build=force_build)
-                        except TimeoutError:
-                            self.logger.warning(
-                                "Timed out waiting %.2fs for RSIBox allocation during startup cleanup",
-                                cleanup_timeout,
-                            )
-                            allocation.add_done_callback(self._cleanup_late_allocation)
-                        except Exception:
-                            self.logger.exception("Could not recover RSIBox allocation result")
+                with handoff:
+                    abandoned = True
+                    if self._state is None and allocated_id is not None:
+                        self._state = self._new_state(allocated_id, force_build=force_build)
                 try:
                     await self.stop(delete=True)
                 except Exception:
