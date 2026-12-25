@@ -26,7 +26,7 @@ const (
 	maxRetryWait      = 25 * time.Second
 )
 
-// Client is a pure-stdlib HTTP client for the RSIBox 1.5.0 public API.
+// Client is a pure-stdlib HTTP client for the RSIBox 1.6.0 public API.
 type Client struct {
 	baseURL    string
 	token      string
@@ -246,7 +246,7 @@ func (c *Client) doJSON(
 		}
 		req.Header.Set("Authorization", "Bearer "+c.token)
 		req.Header.Set("Accept", "application/json")
-		req.Header.Set("User-Agent", "rsibox-go/1.5.0")
+		req.Header.Set("User-Agent", "rsibox-go/1.6.0")
 		if compute && c.project != "" {
 			req.Header.Set("X-Breadboard-Project", c.project)
 		}

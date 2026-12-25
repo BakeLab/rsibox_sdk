@@ -1,4 +1,4 @@
-"""HTTP/2-enabled synchronous client (httpx[http2]) for the RSIBox 1.5.0 public API."""
+"""HTTP/2-enabled synchronous client (httpx[http2]) for the RSIBox 1.6.0 public API."""
 
 from __future__ import annotations
 
@@ -420,7 +420,7 @@ def _stream_multipart_download(
 
 
 class RsiboxClient:
-    """Synchronous HTTP/2-enabled client for the RSIBox 1.5.0 public API."""
+    """Synchronous HTTP/2-enabled client for the RSIBox 1.6.0 public API."""
 
     def __init__(
         self,
@@ -523,7 +523,7 @@ class RsiboxClient:
     ) -> dict[str, str]:
         headers = {
             "Authorization": f"Bearer {self._token}",
-            "User-Agent": "rsibox-python/1.5.0",
+            "User-Agent": "rsibox-python/1.6.0",
         }
         if compute and self.project:
             headers["X-Breadboard-Project"] = self.project
@@ -979,7 +979,7 @@ class RsiboxClient:
         # Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
         headers: dict[str, str] = {
             "Authorization": f"Bearer {ticket_token}",
-            "User-Agent": "rsibox-python/1.5.0",
+            "User-Agent": "rsibox-python/1.6.0",
             "Accept": "application/json",
             "Content-Type": "application/octet-stream",
         }
@@ -1104,7 +1104,7 @@ class RsiboxClient:
                 # Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
                 headers = {
                     "Authorization": f"Bearer {ticket_token}",
-                    "User-Agent": "rsibox-python/1.5.0",
+                    "User-Agent": "rsibox-python/1.6.0",
                     "Accept": "multipart/mixed",
                 }
             else:
