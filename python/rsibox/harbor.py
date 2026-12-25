@@ -455,6 +455,13 @@ class RsiboxEnvironment(BaseEnvironment):
     def _memory_limit_mb(self) -> int | None:
         return self._resource_limit_value("memory", auto_mode=ResourceMode.LIMIT)
 
+    def _uses_docker(self) -> bool:
+        return bool(
+            self.task_env_config.docker_image
+            or (self.environment_dir / "Dockerfile").is_file()
+            or self._compose_files()
+        )
+
     def _sandbox_spec(self) -> dict[str, Any]:
         spec: dict[str, Any] = {
             "runtime": "sandbox-vm",
@@ -469,7 +476,7 @@ class RsiboxEnvironment(BaseEnvironment):
                 raise ValueError("RSIBox CPU limits require a positive whole number of vCPUs")
             cpu["vcpus"] = int(cpu_limit)
         if memory_limit is not None:
-            vm_memory_mb = _vm_memory_mb(memory_limit)
+            vm_memory_mb = _vm_memory_mb(memory_limit) if self._uses_docker() else memory_limit
             cpu.update(memory_mb=vm_memory_mb, memory_limit_mb=vm_memory_mb)
         if cpu:
             spec["cpu"] = cpu
@@ -575,11 +582,7 @@ class RsiboxEnvironment(BaseEnvironment):
                 **hint,
             )
 
-        docker = bool(
-            self.task_env_config.docker_image
-            or (self.environment_dir / "Dockerfile").is_file()
-            or self._compose_files()
-        )
+        docker = self._uses_docker()
         setup = ["set -e"]
         if docker:
             setup.append("bb-guest-agent package-set docker")

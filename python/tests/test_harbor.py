@@ -847,3 +847,33 @@ def test_vm_memory_overhead_preserves_container_limit_and_avoids_vm_starvation(m
         member = tar.extractfile("compose/env.yaml")
         assert member is not None
         assert "mem_limit" not in json.loads(member.read().decode())["services"]["main"]
+
+
+def test_non_docker_sandbox_passes_exact_memory_limit_without_overhead(make_env: Any) -> None:
+    harbor_mod = sys.modules["rsibox.harbor"]
+    overhead = harbor_mod._VM_MEMORY_OVERHEAD_MB
+
+    client = create_autospec(RsiboxClient, instance=True)
+    client.create_sandbox.return_value = {"id": "sb_1", "state": "running"}
+    client.exec_sandbox.return_value = {"exec_id": "ex_1", "run_id": "r1", **_page("ex_1")}
+    env = make_env[0](client)
+    limits: dict[str, int | None] = {"cpu": 2, "memory": 4096}
+    env._resource_limit_value = lambda kind, **_kw: limits[kind]
+
+    asyncio.run(env.start(force_build=False))
+
+    spec = client.create_sandbox.call_args.args[0]
+    assert spec["cpu"] == {
+        "vcpus": 2,
+        "memory_mb": 4096,
+        "memory_limit_mb": 4096,
+    }
+    client.put_file.assert_not_called()
+
+    # Switching the task to Dockerfile mode enables Docker-in-VM overhead.
+    (env.environment_dir / "Dockerfile").write_text("FROM ubuntu:24.04\n")
+    assert env._sandbox_spec()["cpu"] == {
+        "vcpus": 2,
+        "memory_mb": 4096 + overhead,
+        "memory_limit_mb": 4096 + overhead,
+    }
