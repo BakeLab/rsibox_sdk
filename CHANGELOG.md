@@ -2,6 +2,22 @@
 
 All notable user-facing changes to the RSIBox SDK and CLI are documented here.
 
+## [1.6.0] - 2026-12-25
+
+### New Features
+
+- **Accelerator architecture selection & discovery**: Added `accelerator.arch` selection and architecture discovery in GPU offers across OpenAPI, Go, Python, TypeScript SDKs, and the `rsibox` CLI (#32).
+
+### Harbor & Reliability
+
+- **Async sandbox lifecycle hardening**: Simplified async sandbox creation and cancellation in Harbor and prevented leaked paid sandboxes when an event loop shuts down mid-creation (#35).
+- **Docker-in-VM memory headroom**: Applied guest VM memory overhead above container `mem_limit` exclusively in Docker-in-VM mode so container workloads do not OOM while bare VM sizing stays exact (#33, #34).
+- **Harbor networking & mount compatibility**: Advertised IPv4 allowlist capabilities, exported legacy mount environment variables, and enforced network policy before `compose up` (#30).
+
+### Breaking / Cleanup
+
+- **Removed legacy `while_state` wait fallback**: Standardized sandbox waiting on `until_state` across Go, Python, and TypeScript SDKs, and deduplicated CLI auth helpers (#31).
+
 ## [1.5.0] - 2026-12-23
 
 ### New Features

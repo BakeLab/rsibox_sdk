@@ -556,7 +556,7 @@ func (c *Client) uploadFileDirect(ctx context.Context, directURL, token string, 
 	// Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "rsibox-go/1.5.0")
+	req.Header.Set("User-Agent", "rsibox-go/1.6.0")
 	req.Header.Set("Content-Type", "application/octet-stream")
 	if uo.size != nil {
 		req.ContentLength = *uo.size
@@ -718,7 +718,7 @@ func (c *Client) UploadFile(ctx context.Context, sandboxID, guestPath string, sr
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "rsibox-go/1.5.0")
+	req.Header.Set("User-Agent", "rsibox-go/1.6.0")
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("X-BB-File-Path", dest)
 	if c.project != "" {
@@ -791,7 +791,7 @@ func (c *Client) DownloadFile(ctx context.Context, sandboxID, guestPath string, 
 		// Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
 		req.Header.Set("Authorization", "Bearer "+ticketToken)
 		req.Header.Set("Accept", "multipart/mixed")
-		req.Header.Set("User-Agent", "rsibox-go/1.5.0")
+		req.Header.Set("User-Agent", "rsibox-go/1.6.0")
 
 		res, err := c.directStreamHTTPClient().Do(req)
 		if err != nil {
@@ -808,7 +808,7 @@ func (c *Client) DownloadFile(ctx context.Context, sandboxID, guestPath string, 
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", "multipart/mixed")
-	req.Header.Set("User-Agent", "rsibox-go/1.5.0")
+	req.Header.Set("User-Agent", "rsibox-go/1.6.0")
 	if c.project != "" {
 		req.Header.Set("X-Breadboard-Project", c.project)
 	}

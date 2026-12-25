@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: RSIBox Public API
-  version: 1.5.0
+  version: 1.6.0
   description: >-
     Public HTTP contract for RSIBox compute sandboxes (/compute/*), account and
     project discovery (/v1/*), and BYO node management (/v1/nodes*).
