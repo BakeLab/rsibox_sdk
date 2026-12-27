@@ -8,7 +8,7 @@ export {
   RsiboxAPIError,
 } from "./errors.js";
 export type { GpuRatioDetails } from "./errors.js";
-export { PortConnectionError, RsiboxClient, SandboxPortConnection } from "./client.js";
+export { PortConnectionError, RsiboxClient, SandboxPortConnection, SDK_VERSION } from "./client.js";
 export type {
   AcceleratorClass,
   AcceleratorRequest,

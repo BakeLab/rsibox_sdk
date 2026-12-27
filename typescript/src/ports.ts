@@ -17,6 +17,8 @@ const MAX_HEADER_BYTES = 8192;
 const SANDBOX_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const CONNECTION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const PIN_HEX_RE = /^[0-9a-f]{64}$/;
+const HEADER_FIELD_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+:[^\r\n]*$/;
+const STATUS_LINE_RE = /^HTTP\/1\.1 ([0-9]{3})(?: [^\r\n]*)?$/;
 const TRANSIENT_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 
 export class PortConnectionError extends Error {
@@ -32,10 +34,13 @@ export class PortConnectionError extends Error {
 export interface SandboxPortConnectionOptions {
   connectTimeoutMs?: number;
   localPort?: number;
-  renewTicket?: (previous: PortConnectionResponse) => Promise<PortConnectionResponse>;
+  renewTicket?: (
+    previous: PortConnectionResponse,
+    signal?: AbortSignal,
+  ) => Promise<PortConnectionResponse>;
 }
 
-interface ParsedTicket {
+export interface ParsedTicket {
   host: string;
   port: number;
   netloc: string;
@@ -60,6 +65,9 @@ function validateAuthority(authority: string): void {
 }
 
 function leaseRemainingMs(ticket: PortConnectionResponse): number {
+  if (typeof ticket.lease_expires_at !== "string") {
+    throw new PortConnectionError("Invalid or expired connection lease");
+  }
   const expiryMs = Date.parse(ticket.lease_expires_at);
   if (!Number.isFinite(expiryMs)) {
     throw new PortConnectionError("Invalid or expired connection lease");
@@ -71,23 +79,73 @@ function leaseRemainingMs(ticket: PortConnectionResponse): number {
   return remaining;
 }
 
-function parseTicket(ticket: PortConnectionResponse, authority: string): ParsedTicket {
+export function parseTicket(ticket: PortConnectionResponse, authority: string): ParsedTicket {
+  if (
+    !ticket ||
+    typeof ticket !== "object" ||
+    typeof ticket.url !== "string" ||
+    typeof ticket.expires_at !== "string" ||
+    typeof ticket.lease_expires_at !== "string"
+  ) {
+    throw new PortConnectionError("Invalid or expired node connection ticket");
+  }
+
+  const rawUrl = ticket.url;
+  if (!rawUrl.startsWith("https://") || /[\u0000-\u0020\u007f-\u009f]/.test(rawUrl)) {
+    throw new PortConnectionError("Invalid or expired node connection ticket");
+  }
+
+  const rawAuthority = rawUrl.slice("https://".length);
+  if (!rawAuthority || /[/?#@\\]/.test(rawAuthority)) {
+    throw new PortConnectionError("Invalid or expired node connection ticket");
+  }
+
+  let rawHost: string;
+  let rawPort: string;
+  if (rawAuthority.startsWith("[")) {
+    const match = /^(\[[^\]]+\]):([1-9][0-9]{0,4})$/.exec(rawAuthority);
+    if (!match) {
+      throw new PortConnectionError("Invalid or expired node connection ticket");
+    }
+    rawHost = match[1]!;
+    rawPort = match[2]!;
+  } else {
+    const colonIdx = rawAuthority.indexOf(":");
+    if (
+      colonIdx <= 0 ||
+      rawAuthority.indexOf(":", colonIdx + 1) !== -1 ||
+      rawAuthority.includes("[") ||
+      rawAuthority.includes("]")
+    ) {
+      throw new PortConnectionError("Invalid or expired node connection ticket");
+    }
+    rawHost = rawAuthority.slice(0, colonIdx);
+    rawPort = rawAuthority.slice(colonIdx + 1);
+    if (!/^[1-9][0-9]{0,4}$/.test(rawPort)) {
+      throw new PortConnectionError("Invalid or expired node connection ticket");
+    }
+  }
+
+  const portNum = Number(rawPort);
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    throw new PortConnectionError("Invalid or expired node connection ticket");
+  }
+
   let parsed: URL;
   try {
-    parsed = new URL(ticket.url);
+    parsed = new URL(rawUrl);
   } catch {
     throw new PortConnectionError("Invalid or expired node connection ticket");
   }
-  const portNum = Number(parsed.port);
+
+  const expectedPort = portNum === 443 ? "" : String(portNum);
   const expiresMs = Date.parse(ticket.expires_at);
   const valid =
     parsed.protocol === "https:" &&
     parsed.hostname.length > 0 &&
-    parsed.port.length > 0 &&
-    Number.isInteger(portNum) &&
-    portNum >= 1 &&
-    portNum <= 65535 &&
-    parsed.origin === ticket.url &&
+    parsed.hostname === rawHost.toLowerCase() &&
+    parsed.port === expectedPort &&
+    parsed.pathname === "/" &&
     !parsed.username &&
     !parsed.password &&
     !parsed.search &&
@@ -107,13 +165,33 @@ function parseTicket(ticket: PortConnectionResponse, authority: string): ParsedT
     throw new PortConnectionError("Invalid or expired node connection ticket");
   }
 
+  const host =
+    parsed.hostname.startsWith("[") && parsed.hostname.endsWith("]")
+      ? parsed.hostname.slice(1, -1)
+      : parsed.hostname;
+  const netloc = host.includes(":") ? `[${host}]:${portNum}` : `${host}:${portNum}`;
+
   return {
-    host: parsed.hostname.replace(/^\[|\]$/g, ""),
+    host,
     port: portNum,
-    netloc: parsed.host,
+    netloc,
     pinHex: ticket.tls_cert_sha256,
     token: ticket.token,
   };
+}
+
+function safeDestroy(socket: net.Socket | null | undefined): void {
+  if (!socket || socket.destroyed) return;
+  if (socket.listenerCount("error") === 0) {
+    socket.on("error", () => {});
+  }
+  socket.destroy();
+}
+
+function abortReasonError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new PortConnectionError("Port connection aborted");
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
@@ -132,19 +210,50 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+function createOperationAbort(
+  timeoutMs: number,
+  timeoutMessage: string,
+  parentSignal?: AbortSignal,
+): { signal: AbortSignal; cleanup: () => void } {
+  const ac = new AbortController();
+  const onParentAbort = () => {
+    ac.abort(parentSignal ? abortReasonError(parentSignal) : new PortConnectionError("Port connection closed"));
+  };
+  if (parentSignal?.aborted) {
+    onParentAbort();
+    return { signal: ac.signal, cleanup: () => {} };
+  }
+  parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+  const timer = setTimeout(() => {
+    ac.abort(new PortConnectionError(timeoutMessage));
+  }, Math.max(0, timeoutMs));
+  timer.unref?.();
+  return {
+    signal: ac.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener("abort", onParentAbort);
+    },
+  };
+}
+
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(abortReasonError(signal));
+  }
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new PortConnectionError(message));
-    }, timeoutMs);
-    timer.unref?.();
+    const onAbort = () => {
+      reject(abortReasonError(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
     promise.then(
       (val) => {
-        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
         resolve(val);
       },
       (err: unknown) => {
-        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
         reject(err);
       },
     );
@@ -156,8 +265,13 @@ function openPinnedTLS(
   port: number,
   pinHex: string,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<tls.TLSSocket> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortReasonError(signal));
+      return;
+    }
     let settled = false;
     const expectedPin = Buffer.from(pinHex, "hex");
     const socket = tls.connect({
@@ -169,28 +283,34 @@ function openPinnedTLS(
       rejectUnauthorized: false,
     });
 
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      socket.off("error", onError);
+      socket.off("secureConnect", onSecureConnect);
+    };
+
     const fail = (err: Error) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      socket.destroy();
+      cleanup();
+      safeDestroy(socket);
       reject(err);
     };
 
-    const timer = setTimeout(() => {
-      fail(new PortConnectionError("Timed out establishing node TLS connection"));
-    }, timeoutMs);
-    timer.unref?.();
+    const onAbort = () => {
+      fail(signal ? abortReasonError(signal) : new PortConnectionError("Port connection aborted"));
+    };
 
-    socket.once("error", (err) => {
+    const onError = (err: Error) => {
       fail(
         err instanceof PortConnectionError
           ? err
           : new PortConnectionError("Failed to connect to node TLS endpoint", { cause: err }),
       );
-    });
+    };
 
-    socket.once("secureConnect", () => {
+    const onSecureConnect = () => {
       if (settled) return;
       const cert = socket.getPeerCertificate(false);
       const raw = cert?.raw;
@@ -209,9 +329,18 @@ function openPinnedTLS(
         return;
       }
       settled = true;
-      clearTimeout(timer);
+      cleanup();
       resolve(socket);
-    });
+    };
+
+    const timer = setTimeout(() => {
+      fail(new PortConnectionError("Timed out establishing node TLS connection"));
+    }, Math.max(0, timeoutMs));
+    timer.unref?.();
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+    socket.once("error", onError);
+    socket.once("secureConnect", onSecureConnect);
   });
 }
 
@@ -219,8 +348,13 @@ function readNodeHTTPStatus(
   socket: tls.TLSSocket,
   expectedStatus: number,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortReasonError(signal));
+      return;
+    }
     let settled = false;
     const chunks: Buffer[] = [];
     let total = 0;
@@ -228,6 +362,7 @@ function readNodeHTTPStatus(
 
     const cleanup = () => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       socket.off("data", onData);
       socket.off("error", onError);
       socket.off("end", onClose);
@@ -241,9 +376,13 @@ function readNodeHTTPStatus(
       reject(err);
     };
 
+    const onAbort = () => {
+      fail(signal ? abortReasonError(signal) : new PortConnectionError("Port connection aborted"));
+    };
+
     const timer = setTimeout(() => {
       fail(new PortConnectionError("Timed out reading node HTTP response"));
-    }, timeoutMs);
+    }, Math.max(0, timeoutMs));
     timer.unref?.();
 
     const onError = (err: Error) => {
@@ -271,13 +410,20 @@ function readNodeHTTPStatus(
       }
       const head = combined.subarray(0, sepIdx).toString("latin1");
       const rest = combined.subarray(sepIdx + 4);
-      const firstLine = head.split("\r\n", 1)[0] ?? "";
-      const parts = firstLine.split(" ");
-      if (parts.length < 2 || parts[0] !== "HTTP/1.1" || !/^\d{3}$/.test(parts[1] ?? "")) {
+      const lines = head.split("\r\n");
+      const statusMatch = STATUS_LINE_RE.exec(lines[0] ?? "");
+      if (!statusMatch) {
         fail(new PortConnectionError("Invalid node HTTP response"));
         return;
       }
-      const status = Number(parts[1]);
+      for (let i = 1; i < lines.length; i++) {
+        const line = lines[i]!;
+        if (/[\r\n]/.test(line) || !HEADER_FIELD_RE.test(line)) {
+          fail(new PortConnectionError("Invalid node HTTP response"));
+          return;
+        }
+      }
+      const status = Number(statusMatch[1]);
       if (status !== expectedStatus) {
         fail(
           new PortConnectionError(`Node refused the port connection request (HTTP ${status})`, {
@@ -287,10 +433,13 @@ function readNodeHTTPStatus(
         return;
       }
       settled = true;
+      // Pause before resolving so buffered tunnel bytes and EOF wait for piping.
+      socket.pause();
       cleanup();
       resolve(rest);
     };
 
+    signal?.addEventListener("abort", onAbort, { once: true });
     socket.on("data", onData);
     socket.once("error", onError);
     socket.once("end", onClose);
@@ -319,12 +468,17 @@ function isTransientPortError(err: unknown): boolean {
 export class SandboxPortConnection {
   readonly host = "127.0.0.1";
   private _port = 0;
-  private readonly mintTicket: () => Promise<PortConnectionResponse>;
-  private readonly renewTicket?: (prev: PortConnectionResponse) => Promise<PortConnectionResponse>;
+  private readonly mintTicket: (signal?: AbortSignal) => Promise<PortConnectionResponse>;
+  private readonly renewTicket?: (
+    prev: PortConnectionResponse,
+    signal?: AbortSignal,
+  ) => Promise<PortConnectionResponse>;
   private readonly authority: string;
   private readonly connectTimeoutMs: number;
   private readonly requestedLocalPort: number;
   private server: net.Server | null = null;
+  private listenPromise: Promise<number> | null = null;
+  private closePromise: Promise<void> | null = null;
   private started = false;
   private closed = false;
   private lastError: Error | null = null;
@@ -332,7 +486,7 @@ export class SandboxPortConnection {
   private readonly onCloseCallback?: () => void;
 
   constructor(
-    mintTicket: () => Promise<PortConnectionResponse>,
+    mintTicket: (signal?: AbortSignal) => Promise<PortConnectionResponse>,
     authority: string,
     opts?: SandboxPortConnectionOptions & { onClose?: () => void },
   ) {
@@ -371,7 +525,7 @@ export class SandboxPortConnection {
   }
 
   async start(): Promise<this> {
-    if (this.started || this.closed) {
+    if (this.started || this.closed || this.server !== null) {
       throw new Error("Port connection cannot be reused");
     }
     const server = net.createServer((socket) => {
@@ -379,43 +533,78 @@ export class SandboxPortConnection {
     });
     this.server = server;
 
-    await new Promise<void>((resolve, reject) => {
+    const listenPromise = new Promise<number>((resolve, reject) => {
       const onError = (err: Error) => {
         server.off("listening", onListening);
         reject(err);
       };
       const onListening = () => {
         server.off("error", onError);
+        server.on("error", (err) => {
+          if (!this.closed) {
+            this.recordError(err);
+          }
+        });
         const addr = server.address();
         if (!addr || typeof addr === "string") {
           reject(new Error("Unexpected local listener address"));
           return;
         }
-        this._port = addr.port;
-        this.started = true;
-        resolve();
+        resolve(addr.port);
       };
       server.once("error", onError);
       server.once("listening", onListening);
       server.listen(this.requestedLocalPort, this.host);
     });
+    this.listenPromise = listenPromise;
+
+    let boundPort: number;
+    try {
+      boundPort = await listenPromise;
+    } catch (err) {
+      if (this.server === server) {
+        this.server = null;
+      }
+      server.close(() => {});
+      throw err;
+    } finally {
+      if (this.listenPromise === listenPromise) {
+        this.listenPromise = null;
+      }
+    }
+
+    if (this.closed) {
+      await this.close();
+      throw new Error("Port connection is closed");
+    }
+
+    this._port = boundPort;
+    this.started = true;
     return this;
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return;
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
     this.closed = true;
     this.onCloseCallback?.();
     for (const active of Array.from(this.activeConnections)) {
       active.close();
     }
     this.activeConnections.clear();
-    const server = this.server;
-    this.server = null;
-    if (!server) return;
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
-    });
+
+    const pendingListen = this.listenPromise;
+    this.closePromise = (async () => {
+      if (pendingListen) {
+        await pendingListen.catch(() => {});
+      }
+      const server = this.server;
+      this.server = null;
+      if (!server) return;
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    })();
+    return this.closePromise;
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -435,7 +624,7 @@ export class SandboxPortConnection {
 
   private handleLocalSocket(local: net.Socket): void {
     if (this.closed || this.activeConnections.size >= MAX_CONCURRENT_CONNECTIONS) {
-      local.destroy();
+      safeDestroy(local);
       if (!this.closed) {
         this.lastError = new PortConnectionError("Too many concurrent local port connections");
       }
@@ -452,36 +641,71 @@ export class SandboxPortConnection {
         if (finished) return;
         finished = true;
         ac.abort();
-        local.destroy();
-        remote?.destroy();
+        safeDestroy(local);
+        safeDestroy(remote);
         this.activeConnections.delete(entry);
       },
     };
+
+    // Attach local error/close handlers before connectRemote so early client
+    // resets abort ticket minting immediately without crashing Node or poisoning check().
+    local.on("error", () => {
+      entry.close();
+    });
+    local.once("close", () => {
+      entry.close();
+    });
+
+    if (local.destroyed || local.readableEnded || local.writableEnded) {
+      entry.close();
+      return;
+    }
     this.activeConnections.add(entry);
 
     void (async () => {
       try {
-        const connected = await this.connectRemote();
-        if (finished || this.closed) {
-          connected.socket.destroy();
+        const connected = await this.connectRemote(ac.signal);
+        if (
+          finished ||
+          this.closed ||
+          local.destroyed ||
+          local.readableEnded ||
+          local.writableEnded ||
+          connected.socket.destroyed ||
+          connected.socket.writableEnded ||
+          (connected.socket.readableEnded && connected.rest.length === 0)
+        ) {
+          safeDestroy(connected.socket);
           return;
         }
         remote = connected.socket;
+
+        remote.on("error", (err) => {
+          if (!finished && !ac.signal.aborted && !this.closed) {
+            this.recordError(err);
+          }
+          entry.close();
+        });
+        remote.once("close", () => {
+          if (local.destroyed || local.writableFinished) {
+            entry.close();
+          } else if (!local.writableEnded) {
+            local.end();
+          }
+        });
+        local.once("finish", () => {
+          entry.close();
+        });
 
         if (connected.rest.length > 0) {
           local.write(connected.rest);
         }
 
-        const shutdownBoth = () => entry.close();
-        local.once("close", shutdownBoth);
-        local.once("end", shutdownBoth);
-        local.once("error", shutdownBoth);
-        remote.once("close", shutdownBoth);
-        remote.once("end", shutdownBoth);
-        remote.once("error", shutdownBoth);
-
         local.pipe(remote);
         remote.pipe(local);
+        if (remote.readableEnded && !local.writableEnded) {
+          local.end();
+        }
         local.resume();
 
         await this.maintainLease(connected.ticket, ac.signal);
@@ -495,42 +719,87 @@ export class SandboxPortConnection {
     })();
   }
 
-  private async connectRemote(): Promise<{
+  private async connectRemote(signal: AbortSignal): Promise<{
     socket: tls.TLSSocket;
     rest: Buffer;
     ticket: PortConnectionResponse;
   }> {
-    const ticket = await withTimeout(
-      this.mintTicket(),
-      this.connectTimeoutMs,
+    const deadline = performance.now() + this.connectTimeoutMs;
+    const remaining = (timeoutMessage: string) => {
+      const left = deadline - performance.now();
+      if (left <= 0) {
+        throw new PortConnectionError(timeoutMessage);
+      }
+      return left;
+    };
+
+    const mintOp = createOperationAbort(
+      remaining("Timed out authorizing sandbox port connection"),
       "Timed out authorizing sandbox port connection",
+      signal,
     );
+    let ticket: PortConnectionResponse;
+    try {
+      ticket = await raceAbort(this.mintTicket(mintOp.signal), mintOp.signal);
+    } finally {
+      mintOp.cleanup();
+    }
     const parsed = parseTicket(ticket, this.authority);
-    const socket = await openPinnedTLS(parsed.host, parsed.port, parsed.pinHex, this.connectTimeoutMs);
+    const socket = await openPinnedTLS(
+      parsed.host,
+      parsed.port,
+      parsed.pinHex,
+      remaining("Timed out establishing node TLS connection"),
+      signal,
+    );
     try {
       const req =
         `CONNECT ${this.authority} HTTP/1.1\r\n` +
         `Host: ${this.authority}\r\n` +
         `Proxy-Authorization: Bearer ${parsed.token}\r\n\r\n`;
-      const statusPromise = readNodeHTTPStatus(socket, 200, this.connectTimeoutMs);
+      const statusPromise = readNodeHTTPStatus(
+        socket,
+        200,
+        remaining("Timed out reading node HTTP response"),
+        signal,
+      );
       socket.write(req, "ascii");
       const rest = await statusPromise;
       return { socket, rest, ticket };
     } catch (err) {
-      socket.destroy();
+      safeDestroy(socket);
       throw err;
     }
   }
 
-  private async renewOnce(previous: PortConnectionResponse): Promise<PortConnectionResponse> {
+  private async renewOnce(
+    previous: PortConnectionResponse,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ): Promise<PortConnectionResponse> {
     if (!this.renewTicket) {
       throw new PortConnectionError("No lease renewal callback is configured");
     }
-    const ticket = await withTimeout(
-      this.renewTicket(previous),
-      this.connectTimeoutMs,
+    const deadline = performance.now() + timeoutMs;
+    const remaining = (timeoutMessage: string) => {
+      const left = deadline - performance.now();
+      if (left <= 0) {
+        throw new PortConnectionError(timeoutMessage);
+      }
+      return left;
+    };
+
+    const renewOp = createOperationAbort(
+      remaining("Timed out renewing sandbox port connection"),
       "Timed out renewing sandbox port connection",
+      signal,
     );
+    let ticket: PortConnectionResponse;
+    try {
+      ticket = await raceAbort(this.renewTicket(previous, renewOp.signal), renewOp.signal);
+    } finally {
+      renewOp.cleanup();
+    }
     if (
       ticket.url !== previous.url ||
       ticket.tls_cert_sha256 !== previous.tls_cert_sha256 ||
@@ -540,7 +809,13 @@ export class SandboxPortConnection {
       throw new PortConnectionError("Connection identity changed during renewal");
     }
     const parsed = parseTicket(ticket, this.authority);
-    const socket = await openPinnedTLS(parsed.host, parsed.port, parsed.pinHex, this.connectTimeoutMs);
+    const socket = await openPinnedTLS(
+      parsed.host,
+      parsed.port,
+      parsed.pinHex,
+      remaining("Timed out establishing node TLS connection"),
+      signal,
+    );
     try {
       const req =
         `POST /v1/port-connections/${ticket.connection_id}/renew HTTP/1.1\r\n` +
@@ -548,41 +823,46 @@ export class SandboxPortConnection {
         `Authorization: Bearer ${parsed.token}\r\n` +
         "Content-Length: 0\r\n" +
         "Connection: close\r\n\r\n";
-      const statusPromise = readNodeHTTPStatus(socket, 204, this.connectTimeoutMs);
+      const statusPromise = readNodeHTTPStatus(
+        socket,
+        204,
+        remaining("Timed out reading node HTTP response"),
+        signal,
+      );
       socket.write(req, "ascii");
       await statusPromise;
       return ticket;
     } finally {
-      socket.destroy();
+      safeDestroy(socket);
     }
   }
 
   private async maintainLease(initial: PortConnectionResponse, signal: AbortSignal): Promise<void> {
     let ticket = initial;
-    let deadline = Date.now() + leaseRemainingMs(ticket);
-    let delay = Math.min(MAX_RENEW_INTERVAL_MS, (deadline - Date.now()) / 3);
+    let deadline = performance.now() + leaseRemainingMs(ticket);
+    let delay = Math.min(MAX_RENEW_INTERVAL_MS, (deadline - performance.now()) / 3);
     let backoff = 1000;
 
     while (!signal.aborted) {
-      let remaining = deadline - Date.now();
+      let remaining = deadline - performance.now();
       if (remaining <= 0) {
         throw new PortConnectionError("Connection lease expired before renewal succeeded");
       }
       await sleepAbortable(Math.min(delay, remaining), signal);
       if (signal.aborted) return;
 
-      remaining = deadline - Date.now();
+      remaining = deadline - performance.now();
       if (remaining <= 0) continue;
 
       try {
-        const renewed = await withTimeout(
-          this.renewOnce(ticket),
+        const renewed = await this.renewOnce(
+          ticket,
           Math.min(this.connectTimeoutMs, remaining),
-          "Timed out renewing sandbox port connection",
+          signal,
         );
         ticket = renewed;
-        deadline = Date.now() + leaseRemainingMs(ticket);
-        delay = Math.min(MAX_RENEW_INTERVAL_MS, (deadline - Date.now()) / 3);
+        deadline = performance.now() + leaseRemainingMs(ticket);
+        delay = Math.min(MAX_RENEW_INTERVAL_MS, (deadline - performance.now()) / 3);
         backoff = 1000;
       } catch (err: unknown) {
         if (signal.aborted) return;

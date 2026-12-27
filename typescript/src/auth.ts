@@ -17,8 +17,25 @@ export interface AuthOptions {
 }
 
 export function isLoopbackHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  return lower === "localhost" || lower === "127.0.0.1" || lower === "::1" || lower.startsWith("127.");
+  const lower = hostname.toLowerCase();
+  if (lower === "localhost" || lower === "::1" || lower === "[::1]") {
+    return true;
+  }
+  const parts = lower.split(".");
+  if (parts.length !== 4 || parts[0] !== "127") {
+    return false;
+  }
+  for (let i = 1; i < 4; i++) {
+    const part = parts[i]!;
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) {
+      return false;
+    }
+    const num = Number(part);
+    if (num < 0 || num > 255) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function isValidToken(token: string): boolean {

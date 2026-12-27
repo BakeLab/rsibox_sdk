@@ -5,7 +5,8 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { RsiboxAPIError, RsiboxClient } from "../src/index.js";
+import { resolveOrigin, RsiboxAPIError, RsiboxClient, SDK_VERSION } from "../src/index.js";
+import { isLoopbackHost } from "../src/auth.js";
 import { closeServer, gateway, listen } from "./http.js";
 
 function sampleSandbox(id = "sb_1", state = "running", network: "gateway" | "none" = "gateway") {
@@ -970,5 +971,227 @@ describe("RsiboxClient (TypeScript)", () => {
       count: 2,
     });
     assert.equal(box.spec?.accelerator?.arch, "sm120");
+  });
+
+  it("enforces strict IPv4 loopback check in isLoopbackHost and resolveOrigin", () => {
+    for (const host of ["localhost", "LOCALHOST", "127.0.0.1", "127.0.0.0", "127.255.255.255", "::1", "[::1]"]) {
+      assert.equal(isLoopbackHost(host), true, `expected loopback for ${host}`);
+    }
+    for (const host of [
+      "127.evil.com",
+      "127.attacker.example",
+      "127.0.0.1.nip.io",
+      "127.999.0.1",
+      "127.0.0.256",
+      "127.01.0.1",
+      "128.0.0.1",
+      "[127.0.0.1]",
+    ]) {
+      assert.equal(isLoopbackHost(host), false, `expected non-loopback for ${host}`);
+    }
+
+    assert.equal(resolveOrigin("http://127.0.0.2:8080"), "http://127.0.0.2:8080");
+    assert.equal(resolveOrigin("http://[::1]:8080"), "http://[::1]:8080");
+    assert.throws(() => resolveOrigin("http://127.evil.com"), /HTTPS/);
+    assert.throws(() => resolveOrigin("http://127.attacker.example"), /HTTPS/);
+    assert.throws(() => resolveOrigin("http://127.0.0.1.nip.io"), /HTTPS/);
+  });
+
+  it("sends User-Agent and enforces redirect: error on JSON and gateway file requests", async () => {
+    const seen: { pathname: string; redirect?: RequestRedirect; ua?: string }[] = [];
+    const payload = Buffer.from("small payload", "utf8");
+    const sha256 = crypto.createHash("sha256").update(payload).digest("hex");
+
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+      const headers = new Headers(init?.headers);
+      seen.push({
+        pathname: url.pathname,
+        redirect: init?.redirect,
+        ua: headers.get("user-agent") ?? undefined,
+      });
+      if (url.pathname === "/compute/healthz") {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/compute/v1/sandboxes/sb_1/files/direct-transfer") {
+        return new Response(JSON.stringify({ error: "not_found" }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/compute/v1/sandboxes/sb_1/files" && init?.method === "POST") {
+        return new Response(JSON.stringify({ size: payload.length, sha256 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/compute/v1/sandboxes/sb_1/files" && init?.method === "GET") {
+        const wire = buildMultipartMixed("uaboundary", payload);
+        return new Response(new Uint8Array(wire), {
+          status: 200,
+          headers: { "Content-Type": 'multipart/mixed; boundary="uaboundary"' },
+        });
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    };
+
+    const client = new RsiboxClient({
+      baseUrl: "http://127.0.0.1:1",
+      apiKey: "rsi_test_token_typescript_123",
+      fetch: mockFetch,
+    });
+    await client.computeHealth();
+    await client.uploadFile("sb_1", "tmp/a.txt", payload);
+    await client.downloadFile("sb_1", "tmp/a.txt");
+
+    assert.equal(seen.length, 4);
+    for (const req of seen) {
+      assert.equal(req.redirect, "error", `redirect: error missing for ${req.pathname}`);
+      assert.equal(req.ua, `rsibox-ts/${SDK_VERSION}`, `User-Agent mismatch for ${req.pathname}`);
+    }
+
+    // Real HTTP 302 redirect must be rejected rather than followed.
+    const redirectServer = http.createServer((req, res) => {
+      if (req.url?.endsWith("/files/direct-transfer")) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "not_found" }));
+        return;
+      }
+      res.writeHead(302, { Location: "http://127.0.0.1:1/redirected" });
+      res.end();
+    });
+    const redirectUrl = await listen(redirectServer);
+    try {
+      const realClient = new RsiboxClient({
+        baseUrl: redirectUrl,
+        apiKey: "rsi_test_token_typescript_123",
+      });
+      await assert.rejects(() => realClient.computeHealth());
+      await assert.rejects(() => realClient.uploadFile("sb_1", "tmp/a.txt", payload));
+      await assert.rejects(() => realClient.downloadFile("sb_1", "tmp/a.txt"));
+    } finally {
+      await closeServer(redirectServer);
+    }
+  });
+
+  it("rejects operations after close() and supports Symbol.asyncDispose", async () => {
+    let fetchCalls = 0;
+    const mockFetch: typeof globalThis.fetch = async () => {
+      fetchCalls++;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const client = new RsiboxClient({
+      baseUrl: "http://127.0.0.1:1",
+      apiKey: "rsi_test_token_typescript_123",
+      fetch: mockFetch,
+    });
+    await client.close();
+    await assert.rejects(() => client.computeHealth(), /RsiboxClient is closed/);
+    await assert.rejects(() => client.uploadFile("sb_1", "tmp/a.txt", Buffer.from("x")), /RsiboxClient is closed/);
+    await assert.rejects(() => client.downloadFile("sb_1", "tmp/a.txt"), /RsiboxClient is closed/);
+    await assert.rejects(() => client.connectSandboxPort("sb_1", 8080), /RsiboxClient is closed/);
+    assert.equal(fetchCalls, 0);
+
+    const disposable = new RsiboxClient({
+      baseUrl: "http://127.0.0.1:1",
+      apiKey: "rsi_test_token_typescript_123",
+      fetch: mockFetch,
+    });
+    await disposable[Symbol.asyncDispose]();
+    await assert.rejects(() => disposable.computeHealth(), /RsiboxClient is closed/);
+    assert.equal(fetchCalls, 0);
+  });
+
+  it("validates maxRetries, timeoutMs, and upload receipt sha256 type", async () => {
+    assert.throws(() => new RsiboxClient({ maxRetries: -1 }), RangeError);
+    assert.throws(() => new RsiboxClient({ maxRetries: 1.5 }), RangeError);
+    assert.throws(() => new RsiboxClient({ maxRetries: Number.NaN }), RangeError);
+    assert.throws(() => new RsiboxClient({ timeoutMs: 0 }), RangeError);
+    assert.throws(() => new RsiboxClient({ timeoutMs: -10 }), RangeError);
+    assert.throws(() => new RsiboxClient({ timeoutMs: Number.POSITIVE_INFINITY }), RangeError);
+    assert.doesNotThrow(() => new RsiboxClient({ maxRetries: 0 }));
+
+    const badReceiptClient = new RsiboxClient({
+      baseUrl: "http://127.0.0.1:1",
+      apiKey: "rsi_test_token_typescript_123",
+      fetch: async () =>
+        new Response(JSON.stringify({ size: 4, sha256: null }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    });
+    await assert.rejects(
+      () => badReceiptClient.createSandboxPortConnection("sb_1", 8080, { timeoutMs: 0 }),
+      RangeError,
+    );
+    await assert.rejects(
+      () => badReceiptClient.createSandboxPortConnection("sb_1", 8080, { timeoutMs: Number.NaN }),
+      RangeError,
+    );
+    await assert.rejects(
+      () => badReceiptClient.uploadFile("sb_1", "tmp/a.txt", Buffer.from("test")),
+      /upload receipt does not match/,
+    );
+  });
+
+  it("surfaces both primary and rollback errors via AggregateError when packageSet restore fails", async () => {
+    let netCalls = 0;
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+      if (init?.method === "GET" && url.pathname === "/compute/v1/sandboxes/sb_1") {
+        return new Response(JSON.stringify(sampleSandbox("sb_1", "running", "none")), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (init?.method === "POST" && url.pathname === "/compute/v1/sandboxes/sb_1/network") {
+        netCalls++;
+        if (netCalls === 1) {
+          const body = JSON.parse(String(init.body ?? "{}")) as {
+            network: "gateway" | "none";
+            allowed_hosts: string[];
+          };
+          return new Response(
+            JSON.stringify({ sandbox_id: "sb_1", network: body.network, allowed_hosts: body.allowed_hosts }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ error: "restore_failed", detail: "network restore failed" }), {
+          status: 500,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (init?.method === "POST" && url.pathname === "/compute/v1/sandboxes/sb_1/exec") {
+        return new Response(JSON.stringify({ error: "exec_failed", detail: "package install failed" }), {
+          status: 500,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    };
+
+    const client = new RsiboxClient({
+      baseUrl: "http://127.0.0.1:1",
+      apiKey: "rsi_test_token_typescript_123",
+      fetch: mockFetch,
+    });
+
+    await assert.rejects(
+      () => client.packageSet("sb_1", "docker"),
+      (err: unknown) => {
+        assert.ok(err instanceof AggregateError);
+        assert.equal(err.errors.length, 2);
+        assert.ok(err.errors[0] instanceof RsiboxAPIError);
+        assert.equal(err.errors[0].code, "exec_failed");
+        assert.ok(err.errors[1] instanceof RsiboxAPIError);
+        assert.equal(err.errors[1].code, "restore_failed");
+        return true;
+      },
+    );
+    assert.equal(netCalls, 2);
   });
 });

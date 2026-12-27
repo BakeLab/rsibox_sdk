@@ -98,6 +98,9 @@ export interface DownloadFileResult {
   sha256: string;
 }
 
+export const SDK_VERSION = "1.6.0";
+
+const USER_AGENT = `rsibox-ts/${SDK_VERSION}`;
 const TERMINAL_SANDBOX_STATES = new Set(["failed", "terminated"]);
 const TERMINAL_EXEC_STATES = new Set<components["schemas"]["ExecState"]>(["done", "failed", "cancelled"]);
 const MAX_RETRY_WAIT_MS = 25_000;
@@ -468,11 +471,25 @@ export class RsiboxClient {
   private configPromise: Promise<ResolvedConfig> | null = null;
 
   constructor(options: RsiboxClientOptions = {}) {
+    const timeoutMs = options.timeoutMs ?? 30_000;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new RangeError("timeoutMs must be a finite positive number");
+    }
+    const maxRetries = options.maxRetries ?? 5;
+    if (!Number.isInteger(maxRetries) || maxRetries < 0) {
+      throw new RangeError("maxRetries must be a non-negative integer");
+    }
     this.options = options;
     this.fetchImpl = options.fetch ?? globalThis.fetch;
-    this.timeoutMs = options.timeoutMs ?? 30_000;
-    this.maxRetries = options.maxRetries ?? 5;
+    this.timeoutMs = timeoutMs;
+    this.maxRetries = maxRetries;
     this.now = options.now ?? Date.now;
+  }
+
+  private ensureOpen(): void {
+    if (this.closed) {
+      throw new Error("RsiboxClient is closed");
+    }
   }
 
   private getConfig(): Promise<ResolvedConfig> {
@@ -508,6 +525,9 @@ export class RsiboxClient {
   }
 
   private combineSignals(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new RangeError("timeoutMs must be a finite positive number");
+    }
     const timeout = AbortSignal.timeout(Math.ceil(timeoutMs));
     return signal ? AbortSignal.any([signal, timeout]) : timeout;
   }
@@ -525,11 +545,13 @@ export class RsiboxClient {
       retry?: boolean;
     },
   ): Promise<T> {
+    this.ensureOpen();
     const cfg = await this.getConfig();
     const url = this.buildUrl(cfg.baseUrl, path, opts.query);
     const headers: Record<string, string> = {
       Authorization: `Bearer ${cfg.token}`,
       Accept: "application/json",
+      "User-Agent": USER_AGENT,
     };
     if (opts.compute && cfg.project) {
       headers["X-Breadboard-Project"] = cfg.project;
@@ -549,6 +571,7 @@ export class RsiboxClient {
         method,
         headers,
         body: payload,
+        redirect: "error",
         signal: this.combineSignals(opts.timeoutMs ?? this.timeoutMs, opts.signal),
       });
       if (res.ok) {
@@ -795,26 +818,29 @@ export class RsiboxClient {
     port: number,
     opts?: Omit<SandboxPortConnectionOptions, "renewTicket">,
   ): Promise<SandboxPortConnection> {
+    this.ensureOpen();
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new RangeError("port must be an integer from 1 to 65535");
     }
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(sandboxId)) {
       throw new Error("sandboxId must be a canonical sandbox ID");
     }
-    if (this.closed) {
-      throw new Error("RsiboxClient is closed");
-    }
     const connectTimeoutMs = opts?.connectTimeoutMs ?? 10_000;
     const connection = new SandboxPortConnection(
-      () => this.createSandboxPortConnection(sandboxId, port, { timeoutMs: connectTimeoutMs }),
+      (signal) =>
+        this.createSandboxPortConnection(sandboxId, port, {
+          timeoutMs: connectTimeoutMs,
+          signal,
+        }),
       `${sandboxId}:${port}`,
       {
         connectTimeoutMs,
         localPort: opts?.localPort,
-        renewTicket: (previous) =>
+        renewTicket: (previous, signal) =>
           this.createSandboxPortConnection(sandboxId, port, {
             token: previous.renew_token,
             timeoutMs: connectTimeoutMs,
+            signal,
           }),
         onClose: () => {
           this.portConnections.delete(connection);
@@ -837,6 +863,10 @@ export class RsiboxClient {
     const active = Array.from(this.portConnections);
     this.portConnections.clear();
     await Promise.allSettled(active.map((conn) => conn.close()));
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
   }
 
   createSandboxDirectFileTransfer(
@@ -934,6 +964,7 @@ export class RsiboxClient {
     data: Uint8Array | ArrayBuffer,
     opts?: { mode?: number; filename?: string; signal?: AbortSignal },
   ): Promise<FilePutResponse> {
+    this.ensureOpen();
     const cfg = await this.getConfig();
     const path = normalizeGuestPath(guestPath);
     if (opts?.mode !== undefined) {
@@ -958,6 +989,7 @@ export class RsiboxClient {
         headers: {
           Authorization: `Bearer ${direct.token}`,
           Accept: "application/json",
+          "User-Agent": USER_AGENT,
           "Content-Type": "application/octet-stream",
           "X-BB-File-Size": String(bytes.byteLength),
           "X-BB-File-SHA256": digest,
@@ -967,8 +999,14 @@ export class RsiboxClient {
         signal: opts?.signal,
       });
       if (!res.ok) throw await parseAPIError(res);
-      const receipt = (await res.json()) as FilePutResponse;
-      if (receipt.size !== bytes.byteLength || receipt.sha256.toLowerCase() !== digest) {
+      const receipt = (await res.json()) as FilePutResponse | null;
+      if (
+        !receipt ||
+        typeof receipt !== "object" ||
+        receipt.size !== bytes.byteLength ||
+        typeof receipt.sha256 !== "string" ||
+        receipt.sha256.toLowerCase() !== digest
+      ) {
         throw new Error(
           "upload receipt does not match source size and SHA-256; reconcile destination before retrying",
         );
@@ -983,6 +1021,7 @@ export class RsiboxClient {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${cfg.token}`,
       Accept: "application/json",
+      "User-Agent": USER_AGENT,
       "X-BB-File-Path": path,
       "X-BB-File-Size": String(bytes.byteLength),
       "X-BB-File-SHA256": digest,
@@ -998,12 +1037,19 @@ export class RsiboxClient {
         method: "POST",
         headers,
         body: form,
+        redirect: "error",
         signal: opts?.signal,
       },
     );
     if (!res.ok) throw await parseAPIError(res);
-    const receipt = (await res.json()) as FilePutResponse;
-    if (receipt.size !== bytes.byteLength || receipt.sha256.toLowerCase() !== digest) {
+    const receipt = (await res.json()) as FilePutResponse | null;
+    if (
+      !receipt ||
+      typeof receipt !== "object" ||
+      receipt.size !== bytes.byteLength ||
+      typeof receipt.sha256 !== "string" ||
+      receipt.sha256.toLowerCase() !== digest
+    ) {
       throw new Error(
         "upload receipt does not match source size and SHA-256; reconcile destination before retrying",
       );
@@ -1016,6 +1062,7 @@ export class RsiboxClient {
     guestPath: string,
     opts?: { onChunk?: (chunk: Uint8Array) => void | Promise<void>; signal?: AbortSignal },
   ): Promise<DownloadFileResult> {
+    this.ensureOpen();
     const cfg = await this.getConfig();
     const path = normalizeGuestPath(guestPath);
 
@@ -1033,6 +1080,7 @@ export class RsiboxClient {
         headers: {
           Authorization: `Bearer ${direct.token}`,
           Accept: "multipart/mixed",
+          "User-Agent": USER_AGENT,
         },
         redirect: "error",
         signal: opts?.signal,
@@ -1046,10 +1094,16 @@ export class RsiboxClient {
       const headers: Record<string, string> = {
         Authorization: `Bearer ${cfg.token}`,
         Accept: "multipart/mixed",
+        "User-Agent": USER_AGENT,
       };
       if (cfg.project) headers["X-Breadboard-Project"] = cfg.project;
 
-      res = await this.fetchImpl(url, { method: "GET", headers, signal: opts?.signal });
+      res = await this.fetchImpl(url, {
+        method: "GET",
+        headers,
+        redirect: "error",
+        signal: opts?.signal,
+      });
     }
     if (!res.ok) throw await parseAPIError(res);
     const boundary = parseBoundary(res.headers.get("content-type") ?? "");
@@ -1354,25 +1408,42 @@ export class RsiboxClient {
 
     const tempHosts = Array.from(new Set([...origHosts, ...required]));
     await applyNetwork("gateway", tempHosts, opts?.signal);
-    let failed = false;
+    let result: RunCommandResult | undefined;
+    let primaryErr: unknown;
+    let hasPrimaryErr = false;
     try {
-      return await this.runCommand(sandboxId, execReq, opts);
+      result = await this.runCommand(sandboxId, execReq, opts);
     } catch (err: unknown) {
-      failed = true;
-      throw err;
-    } finally {
-      try {
-        await applyNetwork(
-          origNetwork,
-          origNetwork === "gateway" ? origHosts : [],
-          AbortSignal.timeout(60_000),
-        );
-      } catch (restoreErr: unknown) {
-        if (!failed) {
-          throw restoreErr;
-        }
-      }
+      primaryErr = err;
+      hasPrimaryErr = true;
     }
+
+    let restoreErr: unknown;
+    let hasRestoreErr = false;
+    try {
+      await applyNetwork(
+        origNetwork,
+        origNetwork === "gateway" ? origHosts : [],
+        AbortSignal.timeout(60_000),
+      );
+    } catch (err: unknown) {
+      restoreErr = err;
+      hasRestoreErr = true;
+    }
+
+    if (hasPrimaryErr && hasRestoreErr) {
+      throw new AggregateError(
+        [primaryErr, restoreErr],
+        "packageSet failed and restoring the sandbox network policy also failed",
+      );
+    }
+    if (hasPrimaryErr) {
+      throw primaryErr;
+    }
+    if (hasRestoreErr) {
+      throw restoreErr;
+    }
+    return result!;
   }
 }
 
