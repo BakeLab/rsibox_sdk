@@ -1814,3 +1814,77 @@ def test_client_validation_errors_and_user_agent() -> None:
         assert captured_ua[-1] == f"rsibox-python/{__version__}"
         assert b'filename="a_b_c.txt"' in captured_body[-1]
 
+
+def test_exposed_ports_and_p2p_session_endpoints() -> None:
+    seen: list[tuple[str, str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.read().decode("utf-8")) if request.content else None
+        seen.append((request.method, request.url.path, body))
+        if request.method == "PUT" and request.url.path == "/compute/v1/sandboxes/sb_1/exposed-ports":
+            box = _sample_sandbox("sb_1")
+            box["exposed_ports"] = body["ports"]
+            return httpx.Response(200, json=box)
+        if request.method == "POST" and request.url.path == "/compute/v1/sandboxes/sb_1/p2p-sessions":
+            return httpx.Response(200, json={
+                "session_id": "p2p_abc",
+                "ice_servers": [{"urls": ["stun:198.51.100.1:3478"]}],
+                "node_ice": {"ufrag": "nu", "pwd": "np", "candidates": ["candidate:1 1 udp 1 198.51.100.1 40000 typ srflx"]},
+                "tls_cert_sha256": "a" * 64,
+                "token": "tok_node_1",
+                "renew_token": "tok_renew_1",
+                "allowed_ports": [8888, 8000],
+                "expires_at": "2030-01-01T00:01:00Z",
+                "lease_expires_at": "2030-01-01T00:30:00Z",
+            })
+        if request.method == "POST" and request.url.path == "/compute/v1/sandboxes/sb_1/p2p-sessions/p2p_abc/connect":
+            return httpx.Response(200, json={"ok": True})
+        if request.method == "POST" and request.url.path == "/compute/v1/sandboxes/sb_1/p2p-sessions/p2p_abc/renew":
+            return httpx.Response(200, json={
+                "token": "tok_node_2",
+                "renew_token": "tok_renew_2",
+                "allowed_ports": [8888],
+                "expires_at": "2030-01-01T00:02:00Z",
+                "lease_expires_at": "2030-01-01T01:00:00Z",
+            })
+        return httpx.Response(404, json={"error": "not_found"})
+
+    with _transport_client(handle) as client:
+        updated = client.set_sandbox_exposed_ports("sb_1", [
+            {"port": 8888, "name": "jupyter", "protocol": "http"},
+            {"port": 8000, "protocol": "tcp"},
+        ])
+        assert updated["exposed_ports"] == [
+            {"port": 8888, "name": "jupyter", "protocol": "http"},
+            {"port": 8000, "protocol": "tcp"},
+        ]
+
+        offer = client.create_sandbox_p2p_session("sb_1")
+        assert offer["session_id"] == "p2p_abc"
+        assert offer["allowed_ports"] == [8888, 8000]
+
+        client_ice = {"ufrag": "cu", "pwd": "cp", "candidates": ["candidate:1 1 udp 1 203.0.113.1 41000 typ srflx"]}
+        assert client.connect_sandbox_p2p_session("sb_1", "p2p_abc", client_ice) == {"ok": True}
+
+        renewed = client.renew_sandbox_p2p_session("sb_1", "p2p_abc", "tok_renew_1")
+        assert renewed["token"] == "tok_node_2"
+        assert renewed["allowed_ports"] == [8888]
+
+        with pytest.raises(ValueError, match="sandbox_id"):
+            client.set_sandbox_exposed_ports("../bad", [])
+        with pytest.raises(ValueError, match="session_id"):
+            client.connect_sandbox_p2p_session("sb_1", "../bad", client_ice)
+        with pytest.raises(ValueError, match="renew_token"):
+            client.renew_sandbox_p2p_session("sb_1", "p2p_abc", "bad\ntoken")
+
+    assert seen == [
+        ("PUT", "/compute/v1/sandboxes/sb_1/exposed-ports", {"ports": [
+            {"port": 8888, "name": "jupyter", "protocol": "http"},
+            {"port": 8000, "protocol": "tcp"},
+        ]}),
+        ("POST", "/compute/v1/sandboxes/sb_1/p2p-sessions", {}),
+        ("POST", "/compute/v1/sandboxes/sb_1/p2p-sessions/p2p_abc/connect", {"client_ice": client_ice}),
+        ("POST", "/compute/v1/sandboxes/sb_1/p2p-sessions/p2p_abc/renew", {"token": "tok_renew_1"}),
+    ]
+
+
