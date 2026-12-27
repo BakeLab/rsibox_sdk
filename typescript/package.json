@@ -4,8 +4,10 @@
   "description": "Official TypeScript SDK for the RSIBox public API",
   "type": "module",
   "license": "Apache-2.0",
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
   "engines": {
-    "node": ">=20"
+    "node": ">=20.4.0"
   },
   "exports": {
     ".": {
@@ -15,12 +17,14 @@
   },
   "files": [
     "dist/src",
-    "LICENSE"
+    "LICENSE",
+    "README.md"
   ],
   "scripts": {
     "generate": "openapi-typescript ../openapi/rsibox.openapi.yaml -o src/schema.d.ts",
     "typecheck": "tsc --noEmit",
-    "build": "tsc -p tsconfig.build.json && node -e \"require('node:fs').copyFileSync('src/schema.d.ts', 'dist/src/schema.d.ts')\"",
+    "build": "node -e \"require('node:fs').rmSync('dist/src', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node -e \"require('node:fs').copyFileSync('src/schema.d.ts', 'dist/src/schema.d.ts')\"",
+    "prepublishOnly": "npm run build",
     "test": "tsc && node --test dist/test/*.test.js"
   },
   "devDependencies": {
