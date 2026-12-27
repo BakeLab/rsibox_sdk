@@ -75,6 +75,12 @@ const (
 	Mid  GpuAvailability = "mid"
 )
 
+// Defines values for SandboxExposedPortProtocol.
+const (
+	Http SandboxExposedPortProtocol = "http"
+	Tcp  SandboxExposedPortProtocol = "tcp"
+)
+
 // Defines values for SandboxNetworkMode.
 const (
 	Gateway SandboxNetworkMode = "gateway"
@@ -507,6 +513,11 @@ type NodeEnrollTicketResponse struct {
 	Zone         string `json:"zone"`
 }
 
+// OkResponse defines model for OkResponse.
+type OkResponse struct {
+	Ok bool `json:"ok"`
+}
+
 // OrganizationSummary defines model for OrganizationSummary.
 type OrganizationSummary struct {
 	ByoFleetsEnabled *bool   `json:"byo_fleets_enabled,omitempty"`
@@ -515,6 +526,52 @@ type OrganizationSummary struct {
 	Name             string  `json:"name"`
 	Role             *string `json:"role"`
 	Slug             string  `json:"slug"`
+}
+
+// P2PICEDescription defines model for P2PICEDescription.
+type P2PICEDescription struct {
+	Candidates []string `json:"candidates"`
+	Pwd        string   `json:"pwd"`
+	Ufrag      string   `json:"ufrag"`
+}
+
+// P2PICEServer defines model for P2PICEServer.
+type P2PICEServer struct {
+	Credential *string  `json:"credential,omitempty"`
+	Urls       []string `json:"urls"`
+	Username   *string  `json:"username,omitempty"`
+}
+
+// P2PSessionConnectRequest defines model for P2PSessionConnectRequest.
+type P2PSessionConnectRequest struct {
+	ClientIce P2PICEDescription `json:"client_ice"`
+}
+
+// P2PSessionRenewRequest defines model for P2PSessionRenewRequest.
+type P2PSessionRenewRequest struct {
+	Token string `json:"token"`
+}
+
+// P2PSessionRenewResponse defines model for P2PSessionRenewResponse.
+type P2PSessionRenewResponse struct {
+	AllowedPorts   []int     `json:"allowed_ports"`
+	ExpiresAt      time.Time `json:"expires_at"`
+	LeaseExpiresAt time.Time `json:"lease_expires_at"`
+	RenewToken     string    `json:"renew_token"`
+	Token          string    `json:"token"`
+}
+
+// P2PSessionResponse defines model for P2PSessionResponse.
+type P2PSessionResponse struct {
+	AllowedPorts   []int             `json:"allowed_ports"`
+	ExpiresAt      time.Time         `json:"expires_at"`
+	IceServers     []P2PICEServer    `json:"ice_servers"`
+	LeaseExpiresAt time.Time         `json:"lease_expires_at"`
+	NodeIce        P2PICEDescription `json:"node_ice"`
+	RenewToken     string            `json:"renew_token"`
+	SessionId      string            `json:"session_id"`
+	TlsCertSha256  string            `json:"tls_cert_sha256"`
+	Token          string            `json:"token"`
 }
 
 // PortConnectionRequest defines model for PortConnectionRequest.
@@ -622,6 +679,16 @@ type SandboxCpuSpec struct {
 	Vcpus         *int   `json:"vcpus,omitempty"`
 }
 
+// SandboxExposedPort defines model for SandboxExposedPort.
+type SandboxExposedPort struct {
+	Name     *string                     `json:"name,omitempty"`
+	Port     int                         `json:"port"`
+	Protocol *SandboxExposedPortProtocol `json:"protocol,omitempty"`
+}
+
+// SandboxExposedPortProtocol defines model for SandboxExposedPortProtocol.
+type SandboxExposedPortProtocol string
+
 // SandboxGPUStatus defines model for SandboxGPUStatus.
 type SandboxGPUStatus struct {
 	Devices    []SandboxGPUTelemetry `json:"devices"`
@@ -683,14 +750,15 @@ type SandboxNetworkResponse struct {
 
 // SandboxResponse defines model for SandboxResponse.
 type SandboxResponse struct {
-	AllowedHosts []string           `json:"allowed_hosts"`
-	CreatedMs    int64              `json:"created_ms"`
-	Hardware     *Hardware          `json:"hardware"`
-	Id           string             `json:"id"`
-	LifecycleSeq int64              `json:"lifecycle_seq"`
-	Name         string             `json:"name"`
-	Network      SandboxNetworkMode `json:"network"`
-	ProjectId    string             `json:"project_id"`
+	AllowedHosts []string              `json:"allowed_hosts"`
+	CreatedMs    int64                 `json:"created_ms"`
+	ExposedPorts *[]SandboxExposedPort `json:"exposed_ports,omitempty"`
+	Hardware     *Hardware             `json:"hardware"`
+	Id           string                `json:"id"`
+	LifecycleSeq int64                 `json:"lifecycle_seq"`
+	Name         string                `json:"name"`
+	Network      SandboxNetworkMode    `json:"network"`
+	ProjectId    string                `json:"project_id"`
 
 	// Region Optional placement region identifier (1.4.0+).
 	Region     *string     `json:"region"`
@@ -711,16 +779,17 @@ type SandboxRuntime string
 
 // SandboxSpec defines model for SandboxSpec.
 type SandboxSpec struct {
-	Accelerator               *AcceleratorRequest `json:"accelerator"`
-	AllowGpuDynamicAllocation *bool               `json:"allow_gpu_dynamic_allocation,omitempty"`
-	AllowedHosts              *[]string           `json:"allowed_hosts,omitempty"`
-	Cpu                       SandboxCpuSpec      `json:"cpu"`
-	DiskMb                    int64               `json:"disk_mb"`
-	ExpiresMs                 *int64              `json:"expires_ms,omitempty"`
-	Ingress                   *SandboxIngress     `json:"ingress,omitempty"`
-	Life                      *string             `json:"life,omitempty"`
-	Network                   SandboxNetworkMode  `json:"network"`
-	Runtime                   SandboxRuntime      `json:"runtime"`
+	Accelerator               *AcceleratorRequest   `json:"accelerator"`
+	AllowGpuDynamicAllocation *bool                 `json:"allow_gpu_dynamic_allocation,omitempty"`
+	AllowedHosts              *[]string             `json:"allowed_hosts,omitempty"`
+	Cpu                       SandboxCpuSpec        `json:"cpu"`
+	DiskMb                    int64                 `json:"disk_mb"`
+	ExpiresMs                 *int64                `json:"expires_ms,omitempty"`
+	ExposedPorts              *[]SandboxExposedPort `json:"exposed_ports,omitempty"`
+	Ingress                   *SandboxIngress       `json:"ingress,omitempty"`
+	Life                      *string               `json:"life,omitempty"`
+	Network                   SandboxNetworkMode    `json:"network"`
+	Runtime                   SandboxRuntime        `json:"runtime"`
 }
 
 // SandboxSpecRequest defines model for SandboxSpecRequest.
@@ -728,12 +797,13 @@ type SandboxSpecRequest struct {
 	Accelerator *AcceleratorRequest `json:"accelerator,omitempty"`
 
 	// AllowGpuDynamicAllocation Allow attaching and detaching GPUs dynamically after the sandbox starts (fixed at creation).
-	AllowGpuDynamicAllocation *bool            `json:"allow_gpu_dynamic_allocation,omitempty"`
-	AllowedHosts              *[]string        `json:"allowed_hosts,omitempty"`
-	Cpu                       *CpuRequest      `json:"cpu,omitempty"`
-	DiskMb                    *int64           `json:"disk_mb,omitempty"`
-	Hardware                  *HardwareRequest `json:"hardware,omitempty"`
-	Ingress                   *SandboxIngress  `json:"ingress,omitempty"`
+	AllowGpuDynamicAllocation *bool                 `json:"allow_gpu_dynamic_allocation,omitempty"`
+	AllowedHosts              *[]string             `json:"allowed_hosts,omitempty"`
+	Cpu                       *CpuRequest           `json:"cpu,omitempty"`
+	DiskMb                    *int64                `json:"disk_mb,omitempty"`
+	ExposedPorts              *[]SandboxExposedPort `json:"exposed_ports,omitempty"`
+	Hardware                  *HardwareRequest      `json:"hardware,omitempty"`
+	Ingress                   *SandboxIngress       `json:"ingress,omitempty"`
 
 	// Life Lifetime from first running state (e.g. 30m, 2h, 7d).
 	Life    *string             `json:"life,omitempty"`
@@ -767,6 +837,11 @@ type SetNodeProjectsResponse struct {
 	NodeId   string   `json:"node_id"`
 	Projects []string `json:"projects"`
 	Revision *int64   `json:"revision,omitempty"`
+}
+
+// SetSandboxExposedPortsRequest defines model for SetSandboxExposedPortsRequest.
+type SetSandboxExposedPortsRequest struct {
+	Ports []SandboxExposedPort `json:"ports"`
 }
 
 // UnenrollNodeResponse defines model for UnenrollNodeResponse.
@@ -880,6 +955,12 @@ type ExecSandboxParams struct {
 	IdempotencyKey *IdempotencyKey `json:"Idempotency-Key,omitempty"`
 }
 
+// SetSandboxExposedPortsParams defines parameters for SetSandboxExposedPorts.
+type SetSandboxExposedPortsParams struct {
+	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".
+	XBreadboardProject *ProjectHeader `json:"X-Breadboard-Project,omitempty"`
+}
+
 // GetSandboxFileParams defines parameters for GetSandboxFile.
 type GetSandboxFileParams struct {
 	// Path File path relative to the guest root (for example tmp/example.bin).
@@ -928,6 +1009,24 @@ type GetSandboxGPUStatusParams struct {
 type SetSandboxNetworkParams struct {
 	WaitS *float32 `form:"wait_s,omitempty" json:"wait_s,omitempty"`
 
+	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".
+	XBreadboardProject *ProjectHeader `json:"X-Breadboard-Project,omitempty"`
+}
+
+// CreateSandboxP2PSessionParams defines parameters for CreateSandboxP2PSession.
+type CreateSandboxP2PSessionParams struct {
+	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".
+	XBreadboardProject *ProjectHeader `json:"X-Breadboard-Project,omitempty"`
+}
+
+// ConnectSandboxP2PSessionParams defines parameters for ConnectSandboxP2PSession.
+type ConnectSandboxP2PSessionParams struct {
+	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".
+	XBreadboardProject *ProjectHeader `json:"X-Breadboard-Project,omitempty"`
+}
+
+// RenewSandboxP2PSessionParams defines parameters for RenewSandboxP2PSession.
+type RenewSandboxP2PSessionParams struct {
 	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".
 	XBreadboardProject *ProjectHeader `json:"X-Breadboard-Project,omitempty"`
 }
@@ -1001,6 +1100,9 @@ type CreateSandboxJSONRequestBody = CreateSandboxRequest
 // ExecSandboxJSONRequestBody defines body for ExecSandbox for application/json ContentType.
 type ExecSandboxJSONRequestBody = ExecSandboxRequest
 
+// SetSandboxExposedPortsJSONRequestBody defines body for SetSandboxExposedPorts for application/json ContentType.
+type SetSandboxExposedPortsJSONRequestBody = SetSandboxExposedPortsRequest
+
 // PutSandboxFileMultipartRequestBody defines body for PutSandboxFile for multipart/form-data ContentType.
 type PutSandboxFileMultipartRequestBody PutSandboxFileMultipartBody
 
@@ -1009,6 +1111,12 @@ type CreateSandboxDirectFileTransferJSONRequestBody = DirectFileTransferRequest
 
 // SetSandboxNetworkJSONRequestBody defines body for SetSandboxNetwork for application/json ContentType.
 type SetSandboxNetworkJSONRequestBody = SandboxNetworkRequest
+
+// ConnectSandboxP2PSessionJSONRequestBody defines body for ConnectSandboxP2PSession for application/json ContentType.
+type ConnectSandboxP2PSessionJSONRequestBody = P2PSessionConnectRequest
+
+// RenewSandboxP2PSessionJSONRequestBody defines body for RenewSandboxP2PSession for application/json ContentType.
+type RenewSandboxP2PSessionJSONRequestBody = P2PSessionRenewRequest
 
 // CreateSandboxPortConnectionJSONRequestBody defines body for CreateSandboxPortConnection for application/json ContentType.
 type CreateSandboxPortConnectionJSONRequestBody = PortConnectionRequest
