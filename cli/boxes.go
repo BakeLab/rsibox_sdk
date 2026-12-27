@@ -527,6 +527,7 @@ func boxCommand(a *app) *cobra.Command {
 		boxDownloadCmd(a),
 		boxNetworkCmd(a),
 		boxPackageSetCmd(a),
+		boxPortForwardCmd(a),
 		boxQuiesceCmd(a),
 		boxStopCmd(a),
 	)
