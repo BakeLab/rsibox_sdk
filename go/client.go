@@ -219,6 +219,20 @@ func (c *Client) doJSON(
 	idempotencyKey string,
 	minTimeout time.Duration,
 ) error {
+	return c.doJSONWithRetry(ctx, method, path, query, body, out, compute, idempotencyKey, minTimeout, true)
+}
+
+func (c *Client) doJSONWithRetry(
+	ctx context.Context,
+	method, path string,
+	query url.Values,
+	body any,
+	out any,
+	compute bool,
+	idempotencyKey string,
+	minTimeout time.Duration,
+	retry bool,
+) error {
 	var payload []byte
 	if body != nil {
 		var err error
@@ -234,6 +248,10 @@ func (c *Client) doJSON(
 	}
 
 	hc := c.httpClientFor(minTimeout)
+	maxRetries := c.maxRetries
+	if !retry {
+		maxRetries = 0
+	}
 
 	for attempt := 0; ; attempt++ {
 		var bodyReader io.Reader
@@ -273,7 +291,7 @@ func (c *Client) doJSON(
 		apiErr := parseAPIError(res, idempotencyKey)
 		_ = res.Body.Close()
 
-		if apiErr.IsRetryable() && attempt < c.maxRetries {
+		if apiErr.IsRetryable() && attempt < maxRetries {
 			delay := min(apiErr.RetryAfter, maxRetryWait)
 			if err := sleepContext(ctx, delay); err != nil {
 				return err

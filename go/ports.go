@@ -2,13 +2,11 @@ package rsibox
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -96,53 +94,10 @@ func (c *Client) CreateSandboxPortConnection(
 	}
 	var out gen.PortConnectionResponse
 	path := "/compute/v1/sandboxes/" + url.PathEscape(sandboxID) + "/port-connections"
-	if err := c.doJSONNoRetry(ctx, http.MethodPost, path, reqBody, &out, true); err != nil {
+	if err := c.doJSONWithRetry(ctx, http.MethodPost, path, nil, reqBody, &out, true, "", 0, false); err != nil {
 		return gen.PortConnectionResponse{}, err
 	}
 	return out, nil
-}
-
-func (c *Client) doJSONNoRetry(
-	ctx context.Context,
-	method, path string,
-	body any,
-	out any,
-	compute bool,
-) error {
-	var payload []byte
-	if body != nil {
-		var err error
-		payload, err = json.Marshal(body)
-		if err != nil {
-			return err
-		}
-	}
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "rsibox-go/1.6.0")
-	if compute && c.project != "" {
-		req.Header.Set("X-Breadboard-Project", c.project)
-	}
-	if payload != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	res, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode >= 200 && res.StatusCode < 300 {
-		if out == nil {
-			_, _ = io.Copy(io.Discard, res.Body)
-			return nil
-		}
-		return json.NewDecoder(res.Body).Decode(out)
-	}
-	return parseAPIError(res, "")
 }
 
 // ConnectSandboxPort starts a loopback TCP listener forwarding each accepted
@@ -371,14 +326,14 @@ func (p *SandboxPortConnection) handleLocal(local net.Conn) {
 	}()
 
 	firstErr := <-done
+	if firstErr != nil && !errors.Is(firstErr, context.Canceled) && !errors.Is(firstErr, net.ErrClosed) && !errors.Is(firstErr, io.EOF) {
+		p.recordError(wrapPortError(firstErr))
+	}
 	cancel()
 	_ = local.Close()
 	_ = remoteConn.Close()
 	<-done
 	<-done
-	if firstErr != nil && !errors.Is(firstErr, context.Canceled) && !errors.Is(firstErr, net.ErrClosed) && !errors.Is(firstErr, io.EOF) {
-		p.recordError(wrapPortError(firstErr))
-	}
 }
 
 func (p *SandboxPortConnection) connectRemote(parent context.Context) (net.Conn, *bufio.Reader, gen.PortConnectionResponse, error) {
