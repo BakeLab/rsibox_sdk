@@ -386,11 +386,15 @@ class SandboxPortConnection:
     async def _shutdown(self) -> None:
         if self._server is not None:
             self._server.close()
-            await self._server.wait_closed()
         tasks = list(self._tasks)
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if self._server is not None:
+            if hasattr(self._server, "close_clients"):
+                self._server.close_clients()
+            await self._server.wait_closed()
 
     def close(self) -> None:
         with self._lock:
