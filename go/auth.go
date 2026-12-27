@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -45,8 +46,14 @@ func ResolveOrigin(raw string) (string, error) {
 		raw = DefaultBaseURL
 	}
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.Host == "" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return "", errors.New("RSIBOX_API_URL must be an HTTPS gateway origin (HTTP is allowed on loopback hosts)")
+	}
+	if p := u.Port(); p != "" {
+		portNum, pErr := strconv.Atoi(p)
+		if pErr != nil || portNum < 1 || portNum > 65535 {
+			return "", errors.New("RSIBOX_API_URL has an invalid port")
+		}
 	}
 	if u.EscapedPath() != "" && u.EscapedPath() != "/" {
 		return "", errors.New("RSIBOX_API_URL must be an origin without a path")

@@ -8,9 +8,7 @@ import (
 )
 
 const (
-	BearerAuthScopes       = "bearerAuth.Scopes"
-	ProjectSelectionScopes = "projectSelection.Scopes"
-	UserBearerScopes       = "userBearer.Scopes"
+	BearerAuthScopes = "bearerAuth.Scopes"
 )
 
 // Defines values for AcceleratorClass.
@@ -205,7 +203,7 @@ type CreditsResponse struct {
 	GrantedMicro      *int64               `json:"granted_micro,omitempty"`
 	Ledger            *[]CreditLedgerEntry `json:"ledger,omitempty"`
 	MySpent30dMicro   *int64               `json:"my_spent_30d_micro,omitempty"`
-	NextExpiry        *CreditExpiry        `json:"next_expiry,omitempty"`
+	NextExpiry        *CreditExpiry        `json:"next_expiry"`
 	ProjectId         *string              `json:"project_id,omitempty"`
 	SpentLast24hMicro int64                `json:"spent_last_24h_micro"`
 }
@@ -227,7 +225,7 @@ type Dataset struct {
 // DatasetDetailResponse defines model for DatasetDetailResponse.
 type DatasetDetailResponse struct {
 	Dataset         Dataset           `json:"dataset"`
-	LatestImportJob *DatasetImportJob `json:"latest_import_job,omitempty"`
+	LatestImportJob *DatasetImportJob `json:"latest_import_job"`
 	Versions        []DatasetVersion  `json:"versions"`
 }
 
@@ -490,11 +488,11 @@ type LogSegment struct {
 
 // MeResponse defines model for MeResponse.
 type MeResponse struct {
-	Organization OrganizationSummary `json:"organization"`
-	ProjectId    *string             `json:"project_id"`
-	Staff        *bool               `json:"staff,omitempty"`
-	User         UserSummary         `json:"user"`
-	Via          string              `json:"via"`
+	Organization *OrganizationSummary `json:"organization"`
+	ProjectId    *string              `json:"project_id"`
+	Staff        *bool                `json:"staff,omitempty"`
+	User         *UserSummary         `json:"user"`
+	Via          string               `json:"via"`
 }
 
 // NodeEnrollTicketResponse defines model for NodeEnrollTicketResponse.
@@ -552,7 +550,7 @@ type PortConnectionResponse struct {
 
 // PriceItem defines model for PriceItem.
 type PriceItem struct {
-	Availability *GpuAvailability `json:"availability,omitempty"`
+	Availability *GpuAvailability `json:"availability"`
 	Kind         string           `json:"kind"`
 	Label        string           `json:"label"`
 	MicroPerHour int64            `json:"micro_per_hour"`
@@ -562,7 +560,7 @@ type PriceItem struct {
 
 // PriceListResponse defines model for PriceListResponse.
 type PriceListResponse struct {
-	CreditsPerUsd float32     `json:"credits_per_usd"`
+	CreditsPerUsd float64     `json:"credits_per_usd"`
 	Currency      string      `json:"currency"`
 	Items         []PriceItem `json:"items"`
 }
@@ -687,7 +685,7 @@ type SandboxNetworkResponse struct {
 type SandboxResponse struct {
 	AllowedHosts []string           `json:"allowed_hosts"`
 	CreatedMs    int64              `json:"created_ms"`
-	Hardware     *Hardware          `json:"hardware,omitempty"`
+	Hardware     *Hardware          `json:"hardware"`
 	Id           string             `json:"id"`
 	LifecycleSeq int64              `json:"lifecycle_seq"`
 	Name         string             `json:"name"`
@@ -713,7 +711,7 @@ type SandboxRuntime string
 
 // SandboxSpec defines model for SandboxSpec.
 type SandboxSpec struct {
-	Accelerator               *AcceleratorRequest `json:"accelerator,omitempty"`
+	Accelerator               *AcceleratorRequest `json:"accelerator"`
 	AllowGpuDynamicAllocation *bool               `json:"allow_gpu_dynamic_allocation,omitempty"`
 	AllowedHosts              *[]string           `json:"allowed_hosts,omitempty"`
 	Cpu                       SandboxCpuSpec      `json:"cpu"`

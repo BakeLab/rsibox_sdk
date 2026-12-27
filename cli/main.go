@@ -17,7 +17,7 @@ import (
 	"time"
 	"unicode"
 
-	rsibox "github.com/BakeLab/inf_rsibox_sdk/go"
+	rsibox "github.com/BakeLab/rsibox_sdk/go"
 	"github.com/spf13/cobra"
 )
 
@@ -273,7 +273,11 @@ func parseSizeMiB(raw string) (int64, error) {
 	default:
 		return 0, fmt.Errorf("unsupported size unit %q in %q (use MiB, GiB, GB, TiB, or TB)", unit, raw)
 	}
-	out := int64(math.Round(mib))
+	rounded := math.Round(mib)
+	if math.IsNaN(rounded) || math.IsInf(rounded, 0) || rounded >= float64(math.MaxInt64) {
+		return 0, fmt.Errorf("size %q overflows maximum supported size", raw)
+	}
+	out := int64(rounded)
 	if out < 1 {
 		return 0, fmt.Errorf("size %q must be at least 1 MiB", raw)
 	}

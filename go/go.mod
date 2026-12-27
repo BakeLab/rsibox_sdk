@@ -1,3 +1,3 @@
-module github.com/BakeLab/inf_rsibox_sdk/go
+module github.com/BakeLab/rsibox_sdk/go
 
 go 1.24

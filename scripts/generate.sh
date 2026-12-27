@@ -33,7 +33,13 @@ run_codegen() {
 
 if [ "$CHECK" -eq 1 ]; then
   TMP_DIR="$(mktemp -d)"
-  trap 'rm -rf "$TMP_DIR"' EXIT
+  restore_and_cleanup() {
+    if [ -f "$TMP_DIR/types.gen.go" ]; then cp "$TMP_DIR/types.gen.go" "$ROOT/go/gen/types.gen.go"; fi
+    if [ -f "$TMP_DIR/schema.d.ts" ]; then cp "$TMP_DIR/schema.d.ts" "$ROOT/typescript/src/schema.d.ts"; fi
+    if [ -f "$TMP_DIR/_types.py" ]; then cp "$TMP_DIR/_types.py" "$ROOT/python/rsibox/_types.py"; fi
+    rm -rf "$TMP_DIR"
+  }
+  trap restore_and_cleanup EXIT
   cp "$ROOT/go/gen/types.gen.go" "$TMP_DIR/types.gen.go"
   cp "$ROOT/typescript/src/schema.d.ts" "$TMP_DIR/schema.d.ts"
   cp "$ROOT/python/rsibox/_types.py" "$TMP_DIR/_types.py"

@@ -3,8 +3,8 @@
 Official OpenAPI contract and client SDKs for the public RSIBox API (`https://rsibox.ai`):
 
 - **OpenAPI specification**: [`openapi/rsibox.openapi.yaml`](openapi/rsibox.openapi.yaml) (public operations across `/compute/*`, `/v1/*`, and `/v1/nodes*`)
-- **Go SDK**: [`go/`](go/) (`github.com/BakeLab/inf_rsibox_sdk/go`, Go 1.24+, stdlib only)
-- **Go CLI**: [`cli/`](cli/) (`github.com/BakeLab/inf_rsibox_sdk/cli`, builds the `rsibox` / `rsi` binary on top of `go/`)
+- **Go SDK**: [`go/`](go/) (`github.com/BakeLab/rsibox_sdk/go`, Go 1.24+, stdlib only)
+- **Go CLI**: [`cli/`](cli/) (`github.com/BakeLab/rsibox_sdk/cli`, builds the `rsibox` / `rsi` binary on top of `go/`)
 - **Python SDK & PyPI package**: [`python/`](python/) (`rsibox`, Python 3.11+, bundles the native `rsibox`/`rsi` CLI and HTTP/2-enabled Python SDK powered by `httpx[http2]`, optional `harbor` extra)
 - **TypeScript SDK**: [`typescript/`](typescript/) (`@rsibox/sdk`, Node 20+ / native `fetch`, zero runtime dependencies)
 
@@ -28,8 +28,8 @@ import (
 	"fmt"
 	"log"
 
-	rsibox "github.com/BakeLab/inf_rsibox_sdk/go"
-	"github.com/BakeLab/inf_rsibox_sdk/go/gen"
+	rsibox "github.com/BakeLab/rsibox_sdk/go"
+	"github.com/BakeLab/rsibox_sdk/go/gen"
 )
 
 func main() {
@@ -95,6 +95,17 @@ try {
 
 - **`GET /v1/projects/{slug}/offers`** (`rsibox project offers`): returns per-model `gpus.available[].arch` (e.g. `sm120`, `sm89`, `gfx1201`, `xe2`) and top-level `accelerator_arches` capacity summaries grouped by `(class, arch)`.
 - **Create requests (`spec.accelerator`)**: target a GPU architecture within an accelerator class via `{ "class": "cuda", "arch": "sm120", "count": 1 }` (mutually exclusive with `model`; `arch` requires `class`). In the CLI, pass `--gpu class=cuda,arch=sm120:1`.
+
+## Private Port Forwarding & Jupyter
+
+Forward any guest loopback TCP port over an authenticated, certificate-pinned node connection (works with both `network=gateway` and `network=none`, without public ingress):
+
+```bash
+rsibox box port-forward <BOX_ID> 8080          # Forward 127.0.0.1:8080 -> <BOX_ID>:8080
+rsibox box port-forward <BOX_ID> 0:8888        # Choose a free local port
+rsibox jupyter                                 # Create a sandbox, start Jupyter, and open locally
+rsibox jupyter <BOX_ID> --lab                  # Attach to an existing sandbox with JupyterLab UI
+```
 
 ## Development
 

@@ -51,6 +51,11 @@ check_pattern "aws-access-key" '\bAKIA[0-9A-Z]{16}\b'
 check_pattern "rfc1918-ipv4" '(^|[^0-9.])(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[0-1])\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3})([^0-9.]|$)'
 check_pattern "internal-domain" '\b[a-z0-9-]+\.(internal|local)\b'
 
+# 3. Internal repository/domain identifiers and RFC 6598 CGNAT IPv4 literals
+check_pattern "internal-repo-name" 'inf_rsibox_sdk'
+check_pattern "internal-bb-domain" '\.int\.bb\.pub'
+check_pattern "cgnat-ipv4" '(^|[^0-9.])100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}([^0-9.]|$)'
+
 if [ "$FAIL" -ne 0 ]; then
   echo "check-public-boundary: FAILED" >&2
   exit 1

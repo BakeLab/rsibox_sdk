@@ -592,8 +592,7 @@ paths:
 
   /compute/v1/sandboxes/{sandbox_id}/port-connections:
     post:
-      tags:
-        - Sandboxes
+      tags: [compute]
       summary: Authorize or renew a direct sandbox TCP connection
       description: Requires existing sandbox access. Returns a single-use ticket for HTTP CONNECT to the
         node. Verify the TLS peer certificate DER SHA-256 against tls_cert_sha256 before sending the
@@ -628,9 +627,6 @@ paths:
           $ref: "#/components/responses/ComputeError"
         "500":
           $ref: "#/components/responses/ComputeError"
-      security:
-        - userBearer: []
-          projectSelection: []
 
   # ── Discovery (/v1/*) ───────────────────────────────────────────────────────
 
@@ -1323,7 +1319,8 @@ components:
         cpu:
           $ref: '#/components/schemas/SandboxCpuSpec'
         accelerator:
-          $ref: '#/components/schemas/AcceleratorRequest'
+          allOf:
+            - $ref: '#/components/schemas/AcceleratorRequest'
           nullable: true
         disk_mb:
           type: integer
@@ -1399,7 +1396,8 @@ components:
           items:
             type: string
         hardware:
-          $ref: '#/components/schemas/Hardware'
+          allOf:
+            - $ref: '#/components/schemas/Hardware'
           nullable: true
         tunnels:
           type: array
@@ -1783,10 +1781,12 @@ components:
       required: [user, organization, project_id, via]
       properties:
         user:
-          $ref: '#/components/schemas/UserSummary'
+          allOf:
+            - $ref: '#/components/schemas/UserSummary'
           nullable: true
         organization:
-          $ref: '#/components/schemas/OrganizationSummary'
+          allOf:
+            - $ref: '#/components/schemas/OrganizationSummary'
           nullable: true
         project_id:
           type: string
@@ -1962,7 +1962,8 @@ components:
           type: integer
           format: int64
         availability:
-          $ref: '#/components/schemas/GpuAvailability'
+          allOf:
+            - $ref: '#/components/schemas/GpuAvailability'
           nullable: true
 
     PriceListResponse:
@@ -1973,6 +1974,7 @@ components:
           type: string
         credits_per_usd:
           type: number
+          format: double
         items:
           type: array
           items:
@@ -2031,7 +2033,8 @@ components:
         project_id:
           type: string
         next_expiry:
-          $ref: '#/components/schemas/CreditExpiry'
+          allOf:
+            - $ref: '#/components/schemas/CreditExpiry'
           nullable: true
         balance_micro:
           type: integer
@@ -2441,7 +2444,8 @@ components:
           items:
             $ref: '#/components/schemas/DatasetVersion'
         latest_import_job:
-          $ref: '#/components/schemas/DatasetImportJob'
+          allOf:
+            - $ref: '#/components/schemas/DatasetImportJob'
           nullable: true
 
     DeleteDatasetResponse:

@@ -35,6 +35,7 @@ Contact = "https://bakeai.inc/contact/"
 [project.optional-dependencies]
 harbor = [
     "harbor==0.27.0; python_version >= '3.12'",
+    "PyYAML>=6.0",
 ]
 dev = [
     "pytest>=8.0",

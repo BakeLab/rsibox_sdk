@@ -16,11 +16,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
-	"github.com/BakeLab/inf_rsibox_sdk/go/gen"
+	"github.com/BakeLab/rsibox_sdk/go/gen"
 )
 
 const (
+	// Version is the Go SDK version sent in User-Agent headers.
+	Version = "1.6.0"
+
+	userAgent         = "rsibox-go/" + Version
 	defaultTimeout    = 30 * time.Second
 	defaultMaxRetries = 5
 	maxRetryWait      = 25 * time.Second
@@ -209,6 +214,13 @@ func (c *Client) directStreamHTTPClient() *http.Client {
 	return &clone
 }
 
+func validatePathSegment(val, name string) error {
+	if val == "" || val == "." || val == ".." || strings.IndexFunc(val, unicode.IsControl) >= 0 {
+		return fmt.Errorf("invalid %s", name)
+	}
+	return nil
+}
+
 func (c *Client) doJSON(
 	ctx context.Context,
 	method, path string,
@@ -264,7 +276,7 @@ func (c *Client) doJSONWithRetry(
 		}
 		req.Header.Set("Authorization", "Bearer "+c.token)
 		req.Header.Set("Accept", "application/json")
-		req.Header.Set("User-Agent", "rsibox-go/1.6.0")
+		req.Header.Set("User-Agent", userAgent)
 		if compute && c.project != "" {
 			req.Header.Set("X-Breadboard-Project", c.project)
 		}
@@ -280,12 +292,15 @@ func (c *Client) doJSONWithRetry(
 			return err
 		}
 		if res.StatusCode >= 200 && res.StatusCode < 300 {
-			defer func() { _ = res.Body.Close() }()
+			var decodeErr error
 			if out == nil {
-				_, _ = io.Copy(io.Discard, res.Body)
-				return nil
+				_, _ = io.CopyN(io.Discard, res.Body, 4096)
+			} else {
+				decodeErr = json.NewDecoder(res.Body).Decode(out)
+				_, _ = io.CopyN(io.Discard, res.Body, 4096)
 			}
-			return json.NewDecoder(res.Body).Decode(out)
+			_ = res.Body.Close()
+			return decodeErr
 		}
 
 		apiErr := parseAPIError(res, idempotencyKey)
@@ -377,6 +392,9 @@ func (c *Client) ListSandboxes(ctx context.Context, opts *ListSandboxesOptions) 
 
 // GetSandbox calls GET /compute/v1/sandboxes/{sandbox_id}.
 func (c *Client) GetSandbox(ctx context.Context, sandboxID string) (gen.SandboxResponse, error) {
+	if err := validatePathSegment(sandboxID, "sandbox_id"); err != nil {
+		return gen.SandboxResponse{}, err
+	}
 	var out gen.SandboxResponse
 	path := "/compute/v1/sandboxes/" + url.PathEscape(sandboxID)
 	err := c.doJSON(ctx, http.MethodGet, path, nil, nil, &out, true, "", 0)
@@ -389,6 +407,9 @@ func (c *Client) WaitSandbox(ctx context.Context, sandboxID, whileState string, 
 }
 
 func (c *Client) waitSandbox(ctx context.Context, sandboxID, param, state string, waitS float64) (gen.SandboxResponse, error) {
+	if err := validatePathSegment(sandboxID, "sandbox_id"); err != nil {
+		return gen.SandboxResponse{}, err
+	}
 	q := url.Values{
 		param:    {state},
 		"wait_s": {strconv.FormatFloat(waitS, 'f', -1, 64)},
@@ -405,6 +426,9 @@ func (c *Client) waitSandbox(ctx context.Context, sandboxID, param, state string
 
 // GetSandboxGPUStatus calls GET /compute/v1/sandboxes/{sandbox_id}/gpu.
 func (c *Client) GetSandboxGPUStatus(ctx context.Context, sandboxID string) (gen.SandboxGPUStatus, error) {
+	if err := validatePathSegment(sandboxID, "sandbox_id"); err != nil {
+		return gen.SandboxGPUStatus{}, err
+	}
 	var out gen.SandboxGPUStatus
 	path := "/compute/v1/sandboxes/" + url.PathEscape(sandboxID) + "/gpu"
 	err := c.doJSON(ctx, http.MethodGet, path, nil, nil, &out, true, "", 0)
@@ -413,6 +437,9 @@ func (c *Client) GetSandboxGPUStatus(ctx context.Context, sandboxID string) (gen
 
 // GetSandboxEvents calls GET /compute/v1/sandboxes/{sandbox_id}/events.
 func (c *Client) GetSandboxEvents(ctx context.Context, sandboxID string, afterSeq int64, waitS float64) (gen.SandboxLifecycleEventsResponse, error) {
+	if err := validatePathSegment(sandboxID, "sandbox_id"); err != nil {
+		return gen.SandboxLifecycleEventsResponse{}, err
+	}
 	q := url.Values{
 		"after_seq": {strconv.FormatInt(afterSeq, 10)},
 		"wait_s":    {strconv.FormatFloat(waitS, 'f', -1, 64)},
@@ -426,6 +453,9 @@ func (c *Client) GetSandboxEvents(ctx context.Context, sandboxID string, afterSe
 
 // SetSandboxNetwork calls POST /compute/v1/sandboxes/{sandbox_id}/network.
 func (c *Client) SetSandboxNetwork(ctx context.Context, sandboxID string, req gen.SandboxNetworkRequest, waitS float64) (gen.SandboxNetworkResponse, error) {
+	if err := validatePathSegment(sandboxID, "sandbox_id"); err != nil {
+		return gen.SandboxNetworkResponse{}, err
+	}
 	q := url.Values{"wait_s": {strconv.FormatFloat(waitS, 'f', -1, 64)}}
 	var out gen.SandboxNetworkResponse
 	path := "/compute/v1/sandboxes/" + url.PathEscape(sandboxID) + "/network"
@@ -436,6 +466,9 @@ func (c *Client) SetSandboxNetwork(ctx context.Context, sandboxID string, req ge
 
 // StopSandbox calls POST /compute/v1/sandboxes/{sandbox_id}/stop.
 func (c *Client) StopSandbox(ctx context.Context, sandboxID string) (gen.SandboxStopResponse, error) {
+	if err := validatePathSegment(sandboxID, "sandbox_id"); err != nil {
+		return gen.SandboxStopResponse{}, err
+	}
 	c.direct.forget(sandboxID)
 	var out gen.SandboxStopResponse
 	path := "/compute/v1/sandboxes/" + url.PathEscape(sandboxID) + "/stop"
@@ -446,6 +479,9 @@ func (c *Client) StopSandbox(ctx context.Context, sandboxID string) (gen.Sandbox
 // QuiesceSandbox stops managed workloads and verifies GPU idleness, retaining
 // the VM and its disk. Retry uncertain outcomes with the same idempotency key.
 func (c *Client) QuiesceSandbox(ctx context.Context, sandboxID string, opts ...KeyedOption) (gen.ExecResponse, error) {
+	if err := validatePathSegment(sandboxID, "sandbox_id"); err != nil {
+		return gen.ExecResponse{}, err
+	}
 	key, err := idempotencyKey(opts)
 	if err != nil {
 		return gen.ExecResponse{}, err
@@ -471,6 +507,9 @@ func (c *Client) ExecSandbox(ctx context.Context, sandboxID string, req gen.Exec
 
 // ExecSandboxWithWait requests an inline output page after waiting up to waitS seconds.
 func (c *Client) ExecSandboxWithWait(ctx context.Context, sandboxID string, req gen.ExecSandboxRequest, waitS float64, opts ...KeyedOption) (gen.ExecCreatedResponse, error) {
+	if err := validatePathSegment(sandboxID, "sandbox_id"); err != nil {
+		return gen.ExecCreatedResponse{}, err
+	}
 	if !(waitS >= 0 && waitS <= 25) {
 		return gen.ExecCreatedResponse{}, errors.New("wait_s must be between 0 and 25")
 	}
@@ -492,6 +531,9 @@ func (c *Client) ExecSandboxWithWait(ctx context.Context, sandboxID string, req 
 
 // GetExec calls GET /compute/v1/execs/{exec_id}.
 func (c *Client) GetExec(ctx context.Context, execID string, waitS float64) (gen.ExecResponse, error) {
+	if err := validatePathSegment(execID, "exec_id"); err != nil {
+		return gen.ExecResponse{}, err
+	}
 	q := url.Values{"wait_s": {strconv.FormatFloat(waitS, 'f', -1, 64)}}
 	var out gen.ExecResponse
 	path := "/compute/v1/execs/" + url.PathEscape(execID)
@@ -502,6 +544,9 @@ func (c *Client) GetExec(ctx context.Context, execID string, waitS float64) (gen
 
 // GetExecOutput calls GET /compute/v1/execs/{exec_id}/output.
 func (c *Client) GetExecOutput(ctx context.Context, execID string, stdoutSince, stderrSince int64, waitS float64) (gen.ExecOutputResponse, error) {
+	if err := validatePathSegment(execID, "exec_id"); err != nil {
+		return gen.ExecOutputResponse{}, err
+	}
 	q := url.Values{
 		"stdout_since": {strconv.FormatInt(stdoutSince, 10)},
 		"stderr_since": {strconv.FormatInt(stderrSince, 10)},
@@ -516,6 +561,9 @@ func (c *Client) GetExecOutput(ctx context.Context, execID string, stdoutSince, 
 
 // CreateSandboxDirectFileTransfer calls POST /compute/v1/sandboxes/{sandbox_id}/files/direct-transfer.
 func (c *Client) CreateSandboxDirectFileTransfer(ctx context.Context, sandboxID string, req gen.DirectFileTransferRequest) (gen.DirectFileTransferResponse, error) {
+	if err := validatePathSegment(sandboxID, "sandbox_id"); err != nil {
+		return gen.DirectFileTransferResponse{}, err
+	}
 	// A missing, null, or transient unavailability allows fallback for this request only.
 	var out struct {
 		gen.DirectFileTransferResponse
@@ -550,48 +598,12 @@ func (c *Client) ListProjects(ctx context.Context) (gen.ProjectListResponse, err
 	return out, err
 }
 
-// AvailableGPUOffer describes live capacity and pricing for an offered GPU model.
-type AvailableGPUOffer struct {
-	Model          string   `json:"model"`
-	Label          string   `json:"label"`
-	Class          string   `json:"class"`
-	Arch           *string  `json:"arch,omitempty"`
-	FreeGPUs       int      `json:"free_gpus"`
-	TotalGPUs      int      `json:"total_gpus"`
-	MaxPerNode     int      `json:"max_per_node"`
-	AvailableNodes int      `json:"available_nodes"`
-	CreditsPerHour *float64 `json:"credits_per_hour,omitempty"`
-}
-
-// AvailableAcceleratorArchOffer describes live capacity for an accelerator architecture.
-type AvailableAcceleratorArchOffer = gen.AvailableAcceleratorArchOffer
-
-// ProjectGPUOffersDetail extends gen.ProjectGPUOffers with optional live availability.
-type ProjectGPUOffersDetail struct {
-	gen.ProjectGPUOffers
-	Available []AvailableGPUOffer `json:"available,omitempty"`
-}
-
-// ProjectOffersDetail extends gen.ProjectOffersResponse with optional live GPU availability.
-type ProjectOffersDetail struct {
-	Project           string                          `json:"project"`
-	Gpus              ProjectGPUOffersDetail          `json:"gpus"`
-	AcceleratorArches []AvailableAcceleratorArchOffer `json:"accelerator_arches,omitempty"`
-	Limits            gen.ProjectLimits               `json:"limits"`
-}
-
 // GetProjectOffers calls GET /v1/projects/{slug}/offers.
 func (c *Client) GetProjectOffers(ctx context.Context, slug string) (gen.ProjectOffersResponse, error) {
+	if err := validatePathSegment(slug, "project slug"); err != nil {
+		return gen.ProjectOffersResponse{}, err
+	}
 	var out gen.ProjectOffersResponse
-	path := "/v1/projects/" + url.PathEscape(slug) + "/offers"
-	err := c.doJSON(ctx, http.MethodGet, path, nil, nil, &out, false, "", 0)
-	return out, err
-}
-
-// GetProjectOffersDetail calls GET /v1/projects/{slug}/offers and includes
-// live per-model GPU availability when returned by the gateway.
-func (c *Client) GetProjectOffersDetail(ctx context.Context, slug string) (ProjectOffersDetail, error) {
-	var out ProjectOffersDetail
 	path := "/v1/projects/" + url.PathEscape(slug) + "/offers"
 	err := c.doJSON(ctx, http.MethodGet, path, nil, nil, &out, false, "", 0)
 	return out, err
@@ -631,7 +643,7 @@ func (c *Client) GetCredits(ctx context.Context) (gen.CreditsResponse, error) {
 // CreateNodeEnrollTicket calls POST /v1/nodes/enroll-ticket.
 func (c *Client) CreateNodeEnrollTicket(ctx context.Context, req gen.CreateNodeEnrollTicketRequest) (gen.NodeEnrollTicketResponse, error) {
 	var out gen.NodeEnrollTicketResponse
-	err := c.doJSON(ctx, http.MethodPost, "/v1/nodes/enroll-ticket", nil, req, &out, false, "", 0)
+	err := c.doJSONWithRetry(ctx, http.MethodPost, "/v1/nodes/enroll-ticket", nil, req, &out, false, "", 0, false)
 	return out, err
 }
 
@@ -674,6 +686,9 @@ var regionPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 // SetNodeProjectsWithOptions sends a conditional replacement when Revision is set.
 func (c *Client) SetNodeProjectsWithOptions(ctx context.Context, node string, projects []string, opts SetNodeProjectsOptions) (gen.SetNodeProjectsResponse, error) {
 	var out gen.SetNodeProjectsResponse
+	if err := validatePathSegment(node, "node"); err != nil {
+		return out, err
+	}
 	if opts.Revision != nil && (*opts.Revision < 0 || *opts.Revision > 1<<53-1) {
 		return out, errors.New("revision must be a non-negative safe integer")
 	}
@@ -698,6 +713,9 @@ func (c *Client) SetNodeProjectsWithOptions(ctx context.Context, node string, pr
 
 // UnenrollNode calls DELETE /v1/nodes/{node}.
 func (c *Client) UnenrollNode(ctx context.Context, node, org string) (gen.UnenrollNodeResponse, error) {
+	if err := validatePathSegment(node, "node"); err != nil {
+		return gen.UnenrollNodeResponse{}, err
+	}
 	q := url.Values{}
 	if org != "" {
 		q.Set("org", org)
@@ -713,7 +731,7 @@ func (c *Client) UnenrollNode(ctx context.Context, node, org string) (gen.Unenro
 // ImportDataset calls POST /v1/datasets/import (HTTP 202 Accepted).
 func (c *Client) ImportDataset(ctx context.Context, req gen.ImportDatasetRequest) (gen.ImportDatasetResponse, error) {
 	var out gen.ImportDatasetResponse
-	err := c.doJSON(ctx, http.MethodPost, "/v1/datasets/import", nil, req, &out, false, "", 0)
+	err := c.doJSONWithRetry(ctx, http.MethodPost, "/v1/datasets/import", nil, req, &out, false, "", 0, false)
 	return out, err
 }
 
@@ -726,6 +744,9 @@ func (c *Client) ListDatasets(ctx context.Context) (gen.DatasetListResponse, err
 
 // GetDataset calls GET /v1/datasets/{id}.
 func (c *Client) GetDataset(ctx context.Context, id string) (gen.DatasetDetailResponse, error) {
+	if err := validatePathSegment(id, "dataset id"); err != nil {
+		return gen.DatasetDetailResponse{}, err
+	}
 	var out gen.DatasetDetailResponse
 	path := "/v1/datasets/" + url.PathEscape(id)
 	err := c.doJSON(ctx, http.MethodGet, path, nil, nil, &out, false, "", 0)
@@ -734,6 +755,9 @@ func (c *Client) GetDataset(ctx context.Context, id string) (gen.DatasetDetailRe
 
 // DeleteDataset calls DELETE /v1/datasets/{id}.
 func (c *Client) DeleteDataset(ctx context.Context, id string) (gen.DeleteDatasetResponse, error) {
+	if err := validatePathSegment(id, "dataset id"); err != nil {
+		return gen.DeleteDatasetResponse{}, err
+	}
 	var out gen.DeleteDatasetResponse
 	path := "/v1/datasets/" + url.PathEscape(id)
 	err := c.doJSON(ctx, http.MethodDelete, path, nil, nil, &out, false, "", 0)
@@ -801,7 +825,7 @@ type DeleteGroupResponse struct {
 // CreateGroup calls POST /v1/groups.
 func (c *Client) CreateGroup(ctx context.Context, req CreateGroupRequest) (GroupResponse, error) {
 	var out GroupResponse
-	err := c.doJSON(ctx, http.MethodPost, "/v1/groups", nil, req, &out, true, "", 0)
+	err := c.doJSONWithRetry(ctx, http.MethodPost, "/v1/groups", nil, req, &out, true, "", 0, false)
 	return out, err
 }
 
@@ -818,6 +842,9 @@ func (c *Client) ListGroups(ctx context.Context, projectSlug string) (GroupListR
 
 // GetGroup calls GET /v1/groups/{id}.
 func (c *Client) GetGroup(ctx context.Context, groupID string) (GroupResponse, error) {
+	if err := validatePathSegment(groupID, "group_id"); err != nil {
+		return GroupResponse{}, err
+	}
 	var out GroupResponse
 	path := "/v1/groups/" + url.PathEscape(groupID)
 	err := c.doJSON(ctx, http.MethodGet, path, nil, nil, &out, true, "", 0)
@@ -826,6 +853,9 @@ func (c *Client) GetGroup(ctx context.Context, groupID string) (GroupResponse, e
 
 // DeleteGroup calls DELETE /v1/groups/{id}.
 func (c *Client) DeleteGroup(ctx context.Context, groupID string) (DeleteGroupResponse, error) {
+	if err := validatePathSegment(groupID, "group_id"); err != nil {
+		return DeleteGroupResponse{}, err
+	}
 	var out DeleteGroupResponse
 	path := "/v1/groups/" + url.PathEscape(groupID)
 	err := c.doJSON(ctx, http.MethodDelete, path, nil, nil, &out, true, "", 0)

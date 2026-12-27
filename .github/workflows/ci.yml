@@ -66,6 +66,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Lint embedded Jupyter bootstrap script
+        run: |
+          sh -n cli/jupyter_remote.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -s sh cli/jupyter_remote.sh
+          fi
       - name: Vet & test CLI (-race)
         working-directory: cli
         run: |

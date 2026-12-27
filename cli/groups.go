@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
-	rsibox "github.com/BakeLab/inf_rsibox_sdk/go"
-	"github.com/BakeLab/inf_rsibox_sdk/go/gen"
+	rsibox "github.com/BakeLab/rsibox_sdk/go"
+	"github.com/BakeLab/rsibox_sdk/go/gen"
 	"github.com/spf13/cobra"
 )
 

@@ -35,6 +35,8 @@ function pyType(schema) {
   let base;
   if (schema.$ref) {
     base = refName(schema.$ref);
+  } else if (Array.isArray(schema.allOf) && schema.allOf.length === 1) {
+    base = pyType(schema.allOf[0]);
   } else if (schema.enum) {
     base = `Literal[${schema.enum.map((v) => JSON.stringify(v)).join(", ")}]`;
   } else if (schema.type === "string") {

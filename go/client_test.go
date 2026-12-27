@@ -21,8 +21,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	rsibox "github.com/BakeLab/inf_rsibox_sdk/go"
-	"github.com/BakeLab/inf_rsibox_sdk/go/gen"
+	rsibox "github.com/BakeLab/rsibox_sdk/go"
+	"github.com/BakeLab/rsibox_sdk/go/gen"
 )
 
 func sampleSandbox(id, state string, netMode gen.SandboxNetworkMode, hosts []string) gen.SandboxResponse {
@@ -373,7 +373,7 @@ func TestAll25Operations(t *testing.T) {
 	}
 
 	// Discovery (6)
-	if me, err := c.GetMe(ctx); err != nil || me.Organization.Slug != "acme" {
+	if me, err := c.GetMe(ctx); err != nil || me.Organization == nil || me.Organization.Slug != "acme" {
 		t.Fatalf("GetMe: %+v, %v", me, err)
 	}
 	if projs, err := c.ListProjects(ctx); err != nil || len(projs.Items) != 1 {
@@ -1442,17 +1442,6 @@ func TestAcceleratorArchOffersAndCreate(t *testing.T) {
 		t.Fatalf("unexpected GetProjectOffers accelerator_arches: %+v", offers.AcceleratorArches)
 	}
 
-	detail, err := c.GetProjectOffersDetail(context.Background(), "default")
-	if err != nil {
-		t.Fatalf("GetProjectOffersDetail: %v", err)
-	}
-	if len(detail.Gpus.Available) != 1 || detail.Gpus.Available[0].Arch == nil || *detail.Gpus.Available[0].Arch != "sm120" {
-		t.Fatalf("unexpected detail available: %+v", detail.Gpus.Available)
-	}
-	if len(detail.AcceleratorArches) != 1 || detail.AcceleratorArches[0].Arch != "sm120" || detail.AcceleratorArches[0].FreeGpus != 4 {
-		t.Fatalf("unexpected detail accelerator_arches: %+v", detail.AcceleratorArches)
-	}
-
 	box, err := c.CreateSandbox(context.Background(), gen.CreateSandboxRequest{
 		Spec: &gen.SandboxSpecRequest{
 			Accelerator: &gen.AcceleratorRequest{
@@ -1470,5 +1459,178 @@ func TestAcceleratorArchOffersAndCreate(t *testing.T) {
 	}
 	if box.Spec.Accelerator == nil || box.Spec.Accelerator.Arch == nil || *box.Spec.Accelerator.Arch != "sm120" {
 		t.Fatalf("unexpected response accelerator: %+v", box.Spec.Accelerator)
+	}
+}
+
+func TestPackageSetSetEqualityAndRestoreOnOpenFailure(t *testing.T) {
+	var netCalls []gen.SandboxNetworkRequest
+	failFirstOpen := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/sandboxes/sb_pkg":
+			_ = json.NewEncoder(w).Encode(sampleSandbox("sb_pkg", "running", gen.None, nil))
+		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes/sb_pkg/network":
+			var req gen.SandboxNetworkRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			netCalls = append(netCalls, req)
+			if failFirstOpen && len(netCalls) == 1 {
+				// Simulate timeout/mismatch after gateway opened so defer MUST restore none.
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"sandbox_id":    "sb_pkg",
+					"network":       "gateway",
+					"allowed_hosts": []string{"unexpected.example"},
+				})
+				return
+			}
+			// Return allowed_hosts in reversed order to verify order-insensitive set comparison.
+			hosts := []string{}
+			if req.AllowedHosts != nil {
+				hosts = slices.Clone(*req.AllowedHosts)
+				slices.Reverse(hosts)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sandbox_id":    "sb_pkg",
+				"network":       req.Network,
+				"allowed_hosts": hosts,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes/sb_pkg/exec":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"exec_id": "ex_pkg", "run_id": "run_pkg",
+				"exec":            map[string]any{"exec_id": "ex_pkg", "run_id": "run_pkg", "sandbox_id": "sb_pkg", "state": "done", "exit_code": 0, "oom_killed": false},
+				"stdout":          map[string]any{"segments": []any{}, "next_since": 0},
+				"stderr":          map[string]any{"segments": []any{}, "next_since": 0},
+				"output_complete": true,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := rsibox.NewClient(rsibox.WithBaseURL(srv.URL), rsibox.WithAPIKey("rsi_test_go_token_123456"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Order-insensitive AllowedHosts succeeds.
+	if _, err := c.PackageSet(t.Context(), "sb_pkg", "docker"); err != nil {
+		t.Fatalf("PackageSet reversed hosts failed: %v", err)
+	}
+	if len(netCalls) != 2 || netCalls[0].Network != gen.Gateway || netCalls[1].Network != gen.None {
+		t.Fatalf("unexpected network transitions: %+v", netCalls)
+	}
+
+	// 2. Failure during gateway open still restores network to none.
+	netCalls = nil
+	failFirstOpen = true
+	if _, err := c.PackageSet(t.Context(), "sb_pkg", "docker"); err == nil {
+		t.Fatal("expected error when open network response mismatches")
+	}
+	if len(netCalls) != 2 || netCalls[0].Network != gen.Gateway || netCalls[1].Network != gen.None {
+		t.Fatalf("expected restore to none after failed open, got %+v", netCalls)
+	}
+}
+
+func TestNonIdempotentPostsNeverAutoRetry(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"error":"service_busy","message":"busy"}`)
+	}))
+	defer srv.Close()
+
+	c, err := rsibox.NewClient(rsibox.WithBaseURL(srv.URL), rsibox.WithAPIKey("rsi_test_go_token_123456"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := c.CreateGroup(t.Context(), rsibox.CreateGroupRequest{Name: "g"}); err == nil {
+		t.Fatal("expected error")
+	}
+	if _, err := c.ImportDataset(t.Context(), gen.ImportDatasetRequest{Name: "d", SourceType: gen.DatasetSourceTypeURL, SourceUri: "https://example.com/a"}); err == nil {
+		t.Fatal("expected error")
+	}
+	if _, err := c.CreateNodeEnrollTicket(t.Context(), gen.CreateNodeEnrollTicketRequest{Name: "n1"}); err == nil {
+		t.Fatal("expected error")
+	}
+	if got := hits.Load(); got != 3 {
+		t.Fatalf("non-idempotent POSTs retried: got %d requests, want 3", got)
+	}
+}
+
+func TestOriginPathValidationAndDirectTicketGuards(t *testing.T) {
+	for _, bad := range []string{"https://:443", "https://example.com:0", "https://example.com:99999"} {
+		if _, err := rsibox.ResolveOrigin(bad); err == nil {
+			t.Fatalf("ResolveOrigin(%q) succeeded, want error", bad)
+		}
+	}
+
+	var legacyUploads atomic.Int32
+	var ticketBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/files/direct-transfer"):
+			_, _ = io.WriteString(w, ticketBody)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/files"):
+			legacyUploads.Add(1)
+			part, _, _ := r.FormFile("file")
+			data, _ := io.ReadAll(part)
+			_ = part.Close()
+			sum := sha256.Sum256(data)
+			_ = json.NewEncoder(w).Encode(gen.FilePutResponse{Size: int64(len(data)), Sha256: hex.EncodeToString(sum[:])})
+		default:
+			w.Header().Set("Retry-After", "NaN")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":{"code":"busy","detail":"retry nan"}}`)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := rsibox.NewClient(rsibox.WithBaseURL(srv.URL), rsibox.WithAPIKey("rsi_test_go_token_123456"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, badID := range []string{"", ".", "..", "sb\x001", "sb\n1"} {
+		if _, err := c.GetSandbox(t.Context(), badID); err == nil {
+			t.Fatalf("GetSandbox(%q) succeeded, want validation error", badID)
+		}
+		if _, err := c.GetExec(t.Context(), badID, 0); err == nil {
+			t.Fatalf("GetExec(%q) succeeded, want validation error", badID)
+		}
+		if _, err := c.GetGroup(t.Context(), badID); err == nil {
+			t.Fatalf("GetGroup(%q) succeeded, want validation error", badID)
+		}
+		if _, err := c.GetDataset(t.Context(), badID); err == nil {
+			t.Fatalf("GetDataset(%q) succeeded, want validation error", badID)
+		}
+	}
+
+	// Retry-After: NaN must not be considered retryable or overflow.
+	_, err = c.GetSandbox(t.Context(), "sb_nan")
+	var apiErr *rsibox.APIError
+	if !errors.As(err, &apiErr) || apiErr.HasRetryAfter || apiErr.IsRetryable() {
+		t.Fatalf("expected non-retryable NaN Retry-After, got %+v", apiErr)
+	}
+
+	// Expired direct-transfer ticket and max_bytes smaller than upload size fall back to /files.
+	payload := bytes.Repeat([]byte("z"), 64<<10)
+	for _, tc := range []string{
+		`{"available":true,"url":"` + srv.URL + `/direct","method":"PUT","token":"tok1","expires_at":"2000-01-01T00:00:00Z"}`,
+		`{"available":true,"url":"` + srv.URL + `/direct","method":"PUT","token":"tok1","max_bytes":1024}`,
+		`{"available":true,"url":"https://:443/direct","method":"PUT","token":"tok1"}`,
+	} {
+		ticketBody = tc
+		if _, err := c.UploadFile(t.Context(), "sb_guard", "tmp/f.bin", bytes.NewReader(payload)); err != nil {
+			t.Fatalf("UploadFile fallback failed for %s: %v", tc, err)
+		}
+	}
+	if legacyUploads.Load() != 3 {
+		t.Fatalf("expected 3 fallbacks to /files, got %d", legacyUploads.Load())
 	}
 }

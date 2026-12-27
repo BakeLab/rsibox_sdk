@@ -17,8 +17,8 @@ import (
 	"text/tabwriter"
 	"time"
 
-	rsibox "github.com/BakeLab/inf_rsibox_sdk/go"
-	"github.com/BakeLab/inf_rsibox_sdk/go/gen"
+	rsibox "github.com/BakeLab/rsibox_sdk/go"
+	"github.com/BakeLab/rsibox_sdk/go/gen"
 	"github.com/spf13/cobra"
 )
 
@@ -43,15 +43,15 @@ func selectGPUInteractive(ctx context.Context, c *rsibox.Client, a *app, in io.R
 	if err != nil {
 		return nil, err
 	}
-	offers, err := c.GetProjectOffersDetail(ctx, slug)
+	offers, err := c.GetProjectOffers(ctx, slug)
 	if err != nil {
 		return nil, err
 	}
 
-	var choices []rsibox.AvailableGPUOffer
-	if len(offers.Gpus.Available) > 0 {
-		for _, g := range offers.Gpus.Available {
-			if g.FreeGPUs > 0 {
+	var choices []gen.AvailableGpuOffer
+	if offers.Gpus.Available != nil && len(*offers.Gpus.Available) > 0 {
+		for _, g := range *offers.Gpus.Available {
+			if g.FreeGpus > 0 {
 				choices = append(choices, g)
 			}
 		}
@@ -60,7 +60,7 @@ func selectGPUInteractive(ctx context.Context, c *rsibox.Client, a *app, in io.R
 		}
 	} else if len(offers.Gpus.Models) > 0 {
 		for _, m := range offers.Gpus.Models {
-			choices = append(choices, rsibox.AvailableGPUOffer{Model: m})
+			choices = append(choices, gen.AvailableGpuOffer{Model: m})
 		}
 	} else {
 		return nil, fmt.Errorf("no GPUs available for project %q", slug)
@@ -71,13 +71,13 @@ func selectGPUInteractive(ctx context.Context, c *rsibox.Client, a *app, in io.R
 	}
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	for i, g := range choices {
-		if g.TotalGPUs > 0 {
+		if g.TotalGpus > 0 {
 			priceStr := "-"
 			if g.CreditsPerHour != nil {
 				priceStr = fmt.Sprintf("%.2f credits/hr", *g.CreditsPerHour)
 			}
 			if _, err := fmt.Fprintf(tw, "  %d)\t%s\t%s\t%d/%d free\tmax %d/node\t%s\n",
-				i+1, g.Model, dash(g.Label), g.FreeGPUs, g.TotalGPUs, g.MaxPerNode, priceStr); err != nil {
+				i+1, g.Model, dash(g.Label), g.FreeGpus, g.TotalGpus, g.MaxPerNode, priceStr); err != nil {
 				return nil, err
 			}
 		} else {
@@ -122,8 +122,8 @@ func selectGPUInteractive(ctx context.Context, c *rsibox.Client, a *app, in io.R
 	chosen := choices[idx-1]
 
 	maxCount := chosen.MaxPerNode
-	if chosen.FreeGPUs > 0 && (maxCount == 0 || chosen.FreeGPUs < maxCount) {
-		maxCount = chosen.FreeGPUs
+	if chosen.FreeGpus > 0 && (maxCount == 0 || chosen.FreeGpus < maxCount) {
+		maxCount = chosen.FreeGpus
 	}
 	if maxCount > 0 {
 		if _, err := fmt.Fprintf(out, "GPU count for %s [1-%d, default 1]: ", chosen.Model, maxCount); err != nil {
@@ -1201,8 +1201,10 @@ func boxUploadCmd(a *app) *cobra.Command {
 				return fmt.Errorf("%s is a directory; upload expects a regular file", localPath)
 			}
 			opts := []rsibox.UploadOption{
-				rsibox.WithFileSize(info.Size()),
 				rsibox.WithFilename(filepath.Base(localPath)),
+			}
+			if info.Mode().IsRegular() {
+				opts = append(opts, rsibox.WithFileSize(info.Size()))
 			}
 			if modeStr != "" {
 				parsed, err := strconv.ParseInt(modeStr, 8, 32)

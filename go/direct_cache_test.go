@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/BakeLab/inf_rsibox_sdk/go/gen"
+	"github.com/BakeLab/rsibox_sdk/go/gen"
 )
 
 func TestDirectTransferCapabilityCacheTTLExpires(t *testing.T) {

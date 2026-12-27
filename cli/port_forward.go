@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	rsibox "github.com/BakeLab/inf_rsibox_sdk/go"
+	rsibox "github.com/BakeLab/rsibox_sdk/go"
 	"github.com/spf13/cobra"
 )
 

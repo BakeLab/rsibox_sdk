@@ -641,7 +641,7 @@ export interface components {
         SandboxSpec: {
             runtime: components["schemas"]["SandboxRuntime"];
             cpu: components["schemas"]["SandboxCpuSpec"];
-            accelerator?: components["schemas"]["AcceleratorRequest"];
+            accelerator?: components["schemas"]["AcceleratorRequest"] | null;
             /** Format: int64 */
             disk_mb: number;
             network: components["schemas"]["SandboxNetworkMode"];
@@ -671,7 +671,7 @@ export interface components {
             retry_count: number;
             network: components["schemas"]["SandboxNetworkMode"];
             allowed_hosts: string[];
-            hardware?: components["schemas"]["Hardware"];
+            hardware?: components["schemas"]["Hardware"] | null;
             tunnels?: components["schemas"]["SandboxTunnel"][];
             /** @description Optional placement region identifier (1.4.0+). */
             region?: string | null;
@@ -846,8 +846,8 @@ export interface components {
             fleets_visible?: boolean;
         };
         MeResponse: {
-            user: components["schemas"]["UserSummary"];
-            organization: components["schemas"]["OrganizationSummary"];
+            user: components["schemas"]["UserSummary"] | null;
+            organization: components["schemas"]["OrganizationSummary"] | null;
             project_id: string | null;
             via: string;
             staff?: boolean;
@@ -923,10 +923,11 @@ export interface components {
             unit: string;
             /** Format: int64 */
             micro_per_hour: number;
-            availability?: components["schemas"]["GpuAvailability"];
+            availability?: components["schemas"]["GpuAvailability"] | null;
         };
         PriceListResponse: {
             currency: string;
+            /** Format: double */
             credits_per_usd: number;
             items: components["schemas"]["PriceItem"][];
         };
@@ -954,7 +955,7 @@ export interface components {
         };
         CreditsResponse: {
             project_id?: string;
-            next_expiry?: components["schemas"]["CreditExpiry"];
+            next_expiry?: components["schemas"]["CreditExpiry"] | null;
             /** Format: int64 */
             balance_micro?: number;
             /** Format: int64 */
@@ -1114,7 +1115,7 @@ export interface components {
         DatasetDetailResponse: {
             dataset: components["schemas"]["Dataset"];
             versions: components["schemas"]["DatasetVersion"][];
-            latest_import_job?: components["schemas"]["DatasetImportJob"];
+            latest_import_job?: components["schemas"]["DatasetImportJob"] | null;
         };
         DeleteDatasetResponse: {
             id: string;

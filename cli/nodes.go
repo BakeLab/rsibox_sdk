@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -10,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	rsibox "github.com/BakeLab/inf_rsibox_sdk/go"
-	"github.com/BakeLab/inf_rsibox_sdk/go/gen"
+	rsibox "github.com/BakeLab/rsibox_sdk/go"
+	"github.com/BakeLab/rsibox_sdk/go/gen"
 	"github.com/spf13/cobra"
 )
 
@@ -80,6 +81,14 @@ func enrollCommand(a *app) *cobra.Command {
 	return cmd
 }
 
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // enrollmentBootstrap follows BB's ticket bootstrap protocol; the ticket is
 // passed through stdin to curl and the updater, never their process arguments.
 func enrollmentBootstrap(endpoint, ticket string) (string, error) {
@@ -87,11 +96,14 @@ func enrollmentBootstrap(endpoint, ticket string) (string, error) {
 		return "", errors.New("enrollment returned an invalid one-time ticket")
 	}
 	u, err := url.Parse(endpoint)
-	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(endpoint, "\r\n") {
+	if err != nil || u.Host == "" || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(endpoint, "\r\n") {
 		return "", errors.New("enrollment returned an invalid control endpoint")
 	}
+	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		return "", errors.New("enrollment control endpoint must use https except on loopback hosts")
+	}
 	endpoint = strings.TrimRight(endpoint, "/")
-	tls := "--proto '=https' --tlsv1.3 "
+	tls := "--proto '=https' --proto-redir '=https' --tlsv1.3 "
 	if u.Scheme == "http" {
 		tls = ""
 	}

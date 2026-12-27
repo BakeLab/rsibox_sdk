@@ -31,6 +31,43 @@ jobs:
             | tar -xz -C /usr/local/bin gitleaks
           gitleaks git --redact --verbose --config .gitleaks.toml .
 
+  verify-tests:
+    name: Codegen check & unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Verify generated files have zero drift
+        run: |
+          (cd typescript && npm ci)
+          bash scripts/generate.sh --check
+      - name: Lint embedded Jupyter bootstrap script
+        run: |
+          sh -n cli/jupyter_remote.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -s sh cli/jupyter_remote.sh
+          fi
+      - name: Go SDK & CLI tests (-race)
+        run: |
+          (cd go && go vet ./... && go test -race ./...)
+          (cd cli && go vet ./... && go test -race ./...)
+      - name: Python SDK tests
+        working-directory: python
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+          pytest -v
+
   build-wheels:
     name: Build & test wheel (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -134,6 +171,8 @@ jobs:
           for script in expected:
               assert any(n.endswith(f".data/scripts/{script}") for n in names), f"missing {script} in {names}"
           assert "rsibox/__init__.py" in names, "missing rsibox/__init__.py"
+          for lf in ("LICENSE", "THIRD_PARTY_NOTICES"):
+              assert any(n.endswith(f".dist-info/licenses/{lf}") for n in names), f"missing {lf} in {wheels[0]}"
           print(f"Verified {wheels[0]} ({len(names)} entries)")
           PY
 
@@ -206,6 +245,18 @@ jobs:
           mkdir -p dist
           python -m build --sdist --no-isolation --outdir dist python
           ls -lh dist/
+      - name: Verify sdist archive entries
+        run: |
+          python - <<'PY'
+          import glob, tarfile
+          sdists = glob.glob("dist/rsibox-*.tar.gz")
+          assert len(sdists) == 1, f"expected 1 sdist, got {sdists}"
+          with tarfile.open(sdists[0]) as tf:
+              names = tf.getnames()
+          for req in ("LICENSE", "THIRD_PARTY_NOTICES", "rsibox/__init__.py"):
+              assert any(n.endswith(f"/{req}") for n in names), f"missing {req} in {sdists[0]}"
+          print(f"Verified {sdists[0]} ({len(names)} entries)")
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: dist-sdist
@@ -214,7 +265,7 @@ jobs:
 
   publish:
     name: Publish to PyPI
-    needs: [verify-boundary, build-wheels, build-sdist]
+    needs: [verify-boundary, verify-tests, build-wheels, build-sdist]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
     runs-on: ubuntu-latest
     environment:
@@ -223,6 +274,9 @@ jobs:
     permissions:
       id-token: write
     steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
       - uses: actions/download-artifact@v4
         with:
           pattern: dist-*
@@ -230,6 +284,26 @@ jobs:
           path: dist
       - name: List release artifacts
         run: ls -lh dist/
+      - name: Validate distributions with twine and verify license files
+        run: |
+          python -m pip install --upgrade pip twine
+          python -m twine check dist/*.whl dist/*.tar.gz
+          python - <<'PY'
+          import glob, tarfile, zipfile
+          wheels = sorted(glob.glob("dist/rsibox-*.whl"))
+          sdists = sorted(glob.glob("dist/rsibox-*.tar.gz"))
+          assert wheels and len(sdists) == 1, f"unexpected dists: wheels={wheels} sdists={sdists}"
+          for whl in wheels:
+              with zipfile.ZipFile(whl) as zf:
+                  names = zf.namelist()
+              for lf in ("LICENSE", "THIRD_PARTY_NOTICES"):
+                  assert any(n.endswith(f".dist-info/licenses/{lf}") for n in names), f"missing {lf} in {whl}"
+          with tarfile.open(sdists[0]) as tf:
+              names = tf.getnames()
+          for lf in ("LICENSE", "THIRD_PARTY_NOTICES"):
+              assert any(n.endswith(f"/{lf}") for n in names), f"missing {lf} in {sdists[0]}"
+          print(f"Verified twine + licenses for {len(wheels)} wheels and 1 sdist")
+          PY
       - name: Publish to PyPI via OIDC Trusted Publishing
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
