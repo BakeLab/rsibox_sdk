@@ -7,6 +7,11 @@ import {
   resolveConfig,
 } from "./auth.js";
 import { ExecWaitTimeout, parseAPIError, QuiesceError, RsiboxAPIError } from "./errors.js";
+import {
+  PortConnectionError,
+  SandboxPortConnection,
+  type SandboxPortConnectionOptions,
+} from "./ports.js";
 import type { components } from "./schema.js";
 
 export type AcceleratorClass = components["schemas"]["AcceleratorClass"];
@@ -34,6 +39,8 @@ export type FilePutResponse = components["schemas"]["FilePutResponse"];
 export type FileDownloadReceipt = components["schemas"]["FileDownloadReceipt"];
 export type DirectFileTransferRequest = components["schemas"]["DirectFileTransferRequest"];
 export type DirectFileTransferResponse = components["schemas"]["DirectFileTransferResponse"];
+export type PortConnectionRequest = components["schemas"]["PortConnectionRequest"];
+export type PortConnectionResponse = components["schemas"]["PortConnectionResponse"];
 export type MeResponse = components["schemas"]["MeResponse"];
 export type ProjectGPUOffers = components["schemas"]["ProjectGPUOffers"];
 export type ProjectListResponse = components["schemas"]["ProjectListResponse"];
@@ -456,6 +463,8 @@ export class RsiboxClient {
   private readonly maxRetries: number;
   private readonly now: () => number;
   private readonly directUnavailable = new Map<string, number>();
+  private readonly portConnections = new Set<SandboxPortConnection>();
+  private closed = false;
   private configPromise: Promise<ResolvedConfig> | null = null;
 
   constructor(options: RsiboxClientOptions = {}) {
@@ -513,6 +522,7 @@ export class RsiboxClient {
       idempotencyKey?: string;
       timeoutMs?: number;
       signal?: AbortSignal;
+      retry?: boolean;
     },
   ): Promise<T> {
     const cfg = await this.getConfig();
@@ -533,7 +543,8 @@ export class RsiboxClient {
       headers["Content-Type"] = "application/json";
     }
 
-    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+    const attempts = opts.retry === false ? 0 : this.maxRetries;
+    for (let attempt = 0; attempt <= attempts; attempt++) {
       const res = await this.fetchImpl(url, {
         method,
         headers,
@@ -545,7 +556,7 @@ export class RsiboxClient {
         return (await res.json()) as T;
       }
       const err = await parseAPIError(res, opts.idempotencyKey);
-      if (err.isRetryable && attempt < this.maxRetries) {
+      if (err.isRetryable && attempt < attempts) {
         const delay = Math.min(err.retryAfterMs ?? 0, MAX_RETRY_WAIT_MS);
         await sleep(delay, opts.signal);
         continue;
@@ -751,6 +762,81 @@ export class RsiboxClient {
       timeoutMs: Math.max(this.timeoutMs, (waitS + 15) * 1000),
       signal,
     });
+  }
+
+  createSandboxPortConnection(
+    sandboxId: string,
+    port: number,
+    opts?: { token?: string; timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<PortConnectionResponse> {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new RangeError("port must be an integer from 1 to 65535");
+    }
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(sandboxId)) {
+      throw new Error("sandboxId must be a canonical sandbox ID");
+    }
+    const body: PortConnectionRequest =
+      opts?.token !== undefined ? { port, token: opts.token } : { port };
+    return this.requestJson<PortConnectionResponse>(
+      "POST",
+      `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/port-connections`,
+      {
+        compute: true,
+        body,
+        timeoutMs: opts?.timeoutMs,
+        signal: opts?.signal,
+        retry: false,
+      },
+    );
+  }
+
+  async connectSandboxPort(
+    sandboxId: string,
+    port: number,
+    opts?: Omit<SandboxPortConnectionOptions, "renewTicket">,
+  ): Promise<SandboxPortConnection> {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new RangeError("port must be an integer from 1 to 65535");
+    }
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(sandboxId)) {
+      throw new Error("sandboxId must be a canonical sandbox ID");
+    }
+    if (this.closed) {
+      throw new Error("RsiboxClient is closed");
+    }
+    const connectTimeoutMs = opts?.connectTimeoutMs ?? 10_000;
+    const connection = new SandboxPortConnection(
+      () => this.createSandboxPortConnection(sandboxId, port, { timeoutMs: connectTimeoutMs }),
+      `${sandboxId}:${port}`,
+      {
+        connectTimeoutMs,
+        localPort: opts?.localPort,
+        renewTicket: (previous) =>
+          this.createSandboxPortConnection(sandboxId, port, {
+            token: previous.renew_token,
+            timeoutMs: connectTimeoutMs,
+          }),
+        onClose: () => {
+          this.portConnections.delete(connection);
+        },
+      },
+    );
+    this.portConnections.add(connection);
+    try {
+      await connection.start();
+    } catch (err) {
+      this.portConnections.delete(connection);
+      await connection.close();
+      throw err;
+    }
+    return connection;
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    const active = Array.from(this.portConnections);
+    this.portConnections.clear();
+    await Promise.allSettled(active.map((conn) => conn.close()));
   }
 
   createSandboxDirectFileTransfer(
@@ -1290,4 +1376,5 @@ export class RsiboxClient {
   }
 }
 
-export { RsiboxAPIError, ExecWaitTimeout, QuiesceError };
+export { RsiboxAPIError, ExecWaitTimeout, QuiesceError, PortConnectionError, SandboxPortConnection };
+export type { SandboxPortConnectionOptions };
