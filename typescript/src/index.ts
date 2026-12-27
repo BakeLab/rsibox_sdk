@@ -8,7 +8,7 @@ export {
   RsiboxAPIError,
 } from "./errors.js";
 export type { GpuRatioDetails } from "./errors.js";
-export { RsiboxClient } from "./client.js";
+export { PortConnectionError, RsiboxClient, SandboxPortConnection } from "./client.js";
 export type {
   AcceleratorClass,
   AcceleratorRequest,
@@ -46,6 +46,8 @@ export type {
   ImportDatasetResponse,
   MeResponse,
   NodeEnrollTicketResponse,
+  PortConnectionRequest,
+  PortConnectionResponse,
   PriceListResponse,
   ProjectGPUOffers,
   ProjectListResponse,
@@ -58,6 +60,7 @@ export type {
   SandboxNetworkMode,
   SandboxNetworkRequest,
   SandboxNetworkResponse,
+  SandboxPortConnectionOptions,
   SandboxResponse,
   SandboxRuntime,
   SandboxSpecRequest,
