@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/BakeLab/inf_rsibox_sdk/go/gen"
+	"github.com/BakeLab/rsibox_sdk/go/gen"
 )
 
 func TestNodesProjectsConditionalWrite(t *testing.T) {
@@ -173,6 +173,9 @@ UPDATER
 			if arch == "x86_64" {
 				suffix = "amd64"
 			}
+			if !strings.Contains(curlArgs, "--proto-redir\n=https\n") {
+				t.Fatalf("missing --proto-redir =https in curl args: %q", curlArgs)
+			}
 			if !strings.Contains(curlArgs, endpoint+"/v1/nodes/assets/bootstrap/bb-node-update-linux-"+suffix+"\n") {
 				t.Fatal("incorrect bootstrap asset URL")
 			}
@@ -195,9 +198,18 @@ func TestEnrollmentBootstrapRejectsUnsafeResponse(t *testing.T) {
 			t.Fatal("invalid ticket accepted")
 		}
 	}
-	for _, endpoint := range []string{"", "file:///tmp/x", "https://user:password@cp.example.test", "https://cp.example.test?x=1", "https://cp.example.test#fragment", "https://cp.example.test\n"} {
+	for _, endpoint := range []string{"", "file:///tmp/x", "http://cp.example.test", "https://:443", "https://user:password@cp.example.test", "https://cp.example.test?x=1", "https://cp.example.test#fragment", "https://cp.example.test\n"} {
 		if _, err := enrollmentBootstrap(endpoint, "bbe_placeholder"); err == nil {
-			t.Fatal("invalid endpoint accepted")
+			t.Fatalf("invalid endpoint accepted: %q", endpoint)
+		}
+	}
+	for _, loopback := range []string{"http://127.0.0.1:8080", "http://localhost:8080"} {
+		snippet, err := enrollmentBootstrap(loopback, "bbe_placeholder")
+		if err != nil {
+			t.Fatalf("loopback endpoint %q rejected: %v", loopback, err)
+		}
+		if strings.Contains(snippet, "--proto-redir") {
+			t.Fatalf("loopback HTTP snippet should not force https proto: %s", snippet)
 		}
 	}
 }

@@ -56,10 +56,12 @@ from ._types import (
     SetNodeProjectsResponse,
     UnenrollNodeResponse,
 )
+from ._version import __version__
 from .auth import IDEMPOTENCY_KEY_RE, _is_loopback, _token_valid, resolve_config
 from .errors import ExecWaitTimeout, RsiboxAPIError, parse_api_error
 from .ports import SandboxPortConnection
 
+_USER_AGENT = f"rsibox-python/{__version__}"
 _TERMINAL_SANDBOX_STATES = frozenset({"failed", "terminated"})
 _MAX_RETRY_WAIT_S = 25.0
 _CHUNK_SIZE = 65536
@@ -108,14 +110,19 @@ def _raise_transport_error(exc: Exception) -> NoReturn:
     raise urllib.error.URLError(str(exc)) from exc
 
 
-def _run_transport_retry(fn: Callable[[], _T], *, on_retry: Callable[[], bool] | None = None) -> _T:
+def _run_transport_retry(
+    fn: Callable[[], _T],
+    *,
+    retry: bool = True,
+    on_retry: Callable[[], bool] | None = None,
+) -> _T:
     for attempt in range(2):
         try:
             return fn()
         except TimeoutError:
             raise
         except _TRANSIENT_TRANSPORT_ERRORS as exc:
-            if attempt == 0 and (on_retry is None or on_retry()):
+            if retry and attempt == 0 and (on_retry is None or on_retry()):
                 continue
             _raise_transport_error(exc)
         except httpx.HTTPError as exc:
@@ -262,9 +269,18 @@ def _validate_direct_transfer_url(
     raw_url: str,
     base_scheme: str,
 ) -> urllib.parse.SplitResult | None:
-    parsed = urllib.parse.urlsplit(raw_url.strip())
+    stripped = raw_url.strip()
+    if not stripped or any(ch <= " " or ch == "\x7f" for ch in stripped):
+        return None
+    parsed = urllib.parse.urlsplit(stripped)
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
     if (
         not parsed.netloc
+        or not parsed.hostname
+        or (port is not None and not (1 <= port <= 65535))
         or parsed.username is not None
         or parsed.password is not None
         or parsed.fragment
@@ -431,6 +447,8 @@ class RsiboxClient:
         timeout_s: float = 30.0,
         max_retries: int = 5,
     ) -> None:
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+            raise ValueError("max_retries must be a non-negative integer")
         cfg = resolve_config(base_url=base_url, api_key=api_key, project=project)
         self.base_url = cfg.base_url
         self._token = cfg.token
@@ -509,9 +527,18 @@ class RsiboxClient:
         stream = holder[0]
         if not (200 <= resp.status_code < 300):
             raise parse_api_error(resp.status_code, resp.headers, resp.content)
-        receipt = json.loads(resp.content.decode("utf-8"))
+        try:
+            receipt = json.loads(resp.content.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError("invalid upload receipt JSON") from exc
         actual_sha = stream.digest.hexdigest()
-        if receipt.get("size") != stream.sent_bytes or str(receipt.get("sha256", "")).lower() != actual_sha:
+        if (
+            not isinstance(receipt, dict)
+            or type(receipt.get("size")) is not int
+            or not isinstance(receipt.get("sha256"), str)
+            or receipt["size"] != stream.sent_bytes
+            or receipt["sha256"].lower() != actual_sha
+        ):
             raise ValueError("upload receipt does not match source size and SHA-256; reconcile destination before retrying")
         return {"size": stream.sent_bytes, "sha256": actual_sha}
 
@@ -523,7 +550,7 @@ class RsiboxClient:
     ) -> dict[str, str]:
         headers = {
             "Authorization": f"Bearer {self._token}",
-            "User-Agent": "rsibox-python/1.6.0",
+            "User-Agent": _USER_AGENT,
         }
         if compute and self.project:
             headers["X-Breadboard-Project"] = self.project
@@ -579,12 +606,17 @@ class RsiboxClient:
             req_headers["Content-Type"] = "application/json"
             req_headers["Content-Length"] = str(len(payload))
 
+        allow_transport_retry = retry is True and (
+            method.upper() in ("GET", "HEAD", "PUT", "DELETE", "OPTIONS")
+            or idempotency_key is not None
+        )
         retries = self.max_retries if retry else 0
         url = f"{self.base_url}{target}"
         eff_timeout = self.timeout_s if timeout_s is None else timeout_s
         for attempt in range(retries + 1):
             resp = _run_transport_retry(
-                lambda: self._get_http_client().request(method, url, headers=req_headers, content=payload, timeout=eff_timeout)
+                lambda: self._get_http_client().request(method, url, headers=req_headers, content=payload, timeout=eff_timeout),
+                retry=allow_transport_retry,
             )
             if 200 <= resp.status_code < 300:
                 return json.loads(resp.content.decode("utf-8")) if resp.content else None
@@ -853,9 +885,9 @@ class RsiboxClient:
     ) -> SandboxPortConnection:
         """Return a loopback TCP forwarding context using direct node connections.
 
-        The node must be reachable (for example over NetBird); no CP data relay
-        or NAT traversal is attempted. Each local connection obtains a fresh
-        ticket. Use the context's check() method to surface background failures.
+        The node must be directly reachable; no CP data relay or NAT traversal
+        is attempted. Each local connection obtains a fresh ticket. Use the
+        context's check() method to surface background failures.
         """
         if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
             raise ValueError("port must be an integer from 1 to 65535")
@@ -979,7 +1011,7 @@ class RsiboxClient:
         # Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
         headers: dict[str, str] = {
             "Authorization": f"Bearer {ticket_token}",
-            "User-Agent": "rsibox-python/1.6.0",
+            "User-Agent": _USER_AGENT,
             "Accept": "application/json",
             "Content-Type": "application/octet-stream",
         }
@@ -1009,8 +1041,12 @@ class RsiboxClient:
     ) -> FilePutResponse:
         """Stream a file upload (direct-first with fallback) and verify the returned receipt."""
         guest_path = _normalize_guest_path(path)
-        if mode is not None and (mode < 0 or mode > 0o777):
+        if mode is not None and (isinstance(mode, bool) or not isinstance(mode, int) or mode < 0 or mode > 0o777):
             raise ValueError("file mode must be between 0 and 0o777")
+        if size is not None and (isinstance(size, bool) or not isinstance(size, int) or size < 0):
+            raise ValueError("file size must be a non-negative integer")
+        if filename is not None and any(ch in filename for ch in ("\r", "\n", "\x00")):
+            raise ValueError("filename must not contain CR, LF, or NUL characters")
 
         direct = (
             None
@@ -1029,7 +1065,11 @@ class RsiboxClient:
 
         sid = urllib.parse.quote(sandbox_id, safe="")
         boundary = f"rsibox{secrets.token_hex(16)}"
-        part_name = (filename or posixpath.basename(guest_path) or "file").replace('"', "_")
+        part_name = (
+            (filename or posixpath.basename(guest_path) or "file")
+            .replace("\\", "_")
+            .replace('"', "_")
+        )
         preamble = (
             f"--{boundary}\r\n"
             f'Content-Disposition: form-data; name="file"; filename="{part_name}"\r\n'
@@ -1104,7 +1144,7 @@ class RsiboxClient:
                 # Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
                 headers = {
                     "Authorization": f"Bearer {ticket_token}",
-                    "User-Agent": "rsibox-python/1.6.0",
+                    "User-Agent": _USER_AGENT,
                     "Accept": "multipart/mixed",
                 }
             else:
@@ -1172,7 +1212,9 @@ class RsiboxClient:
             body["project"] = project
         if reissue is not None:
             body["reissue"] = reissue
-        return self._request_json("POST", "/v1/nodes/enroll-ticket", body=body, compute=False)
+        return self._request_json(
+            "POST", "/v1/nodes/enroll-ticket", body=body, compute=False, retry=False
+        )
 
     def list_enrolled_nodes(
         self,
@@ -1247,6 +1289,7 @@ class RsiboxClient:
             "/v1/datasets/import",
             body=body,
             compute=False,
+            retry=False,
         )
 
     def list_datasets(self) -> DatasetListResponse:

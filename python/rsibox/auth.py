@@ -45,9 +45,20 @@ def _token_valid(token: str) -> bool:
 
 def resolve_origin(raw: str | None = None) -> str:
     value = (raw if raw is not None else os.environ.get("RSIBOX_API_URL")) or DEFAULT_BASE_URL
-    parsed = urlsplit(value.strip())
+    stripped = value.strip()
+    if any(ch <= " " or ch == "\x7f" for ch in stripped):
+        raise ValueError(
+            "RSIBOX_API_URL must be an HTTPS gateway origin (HTTP is allowed on loopback hosts)"
+        )
+    parsed = urlsplit(stripped)
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("RSIBOX_API_URL has an invalid port") from None
     if (
         not parsed.netloc
+        or not parsed.hostname
+        or (port is not None and not (1 <= port <= 65535))
         or parsed.username is not None
         or parsed.password is not None
         or parsed.query

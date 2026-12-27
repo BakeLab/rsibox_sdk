@@ -5,12 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/BakeLab/inf_rsibox_sdk/go/gen"
+	"github.com/BakeLab/rsibox_sdk/go/gen"
 )
 
 // ErrExecWaitTimeout is returned when waiting for an exec exceeds its deadline.
@@ -74,11 +75,15 @@ func (e *APIError) IsRetryable() bool {
 }
 
 func parseRetryAfter(raw string) (time.Duration, bool) {
+	const maxRetryAfter = 365 * 24 * time.Hour
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return 0, false
 	}
-	if secs, err := strconv.ParseFloat(raw, 64); err == nil && secs >= 0 {
+	if secs, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(secs) && !math.IsInf(secs, 0) && secs >= 0 {
+		if secs >= maxRetryAfter.Seconds() {
+			return maxRetryAfter, true
+		}
 		return time.Duration(secs * float64(time.Second)), true
 	}
 	if when, err := http.ParseTime(raw); err == nil {

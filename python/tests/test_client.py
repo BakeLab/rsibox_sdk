@@ -1731,3 +1731,86 @@ def test_accelerator_arch_offers_and_create() -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_transport_retry_gated_for_non_idempotent_posts() -> None:
+    calls = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.RemoteProtocolError("drop")
+        return httpx.Response(200, json={"ok": True})
+
+    with _transport_client(handle) as client:
+        # POST without idempotency key must NOT transport-retry.
+        with pytest.raises(urllib.error.URLError, match="drop"):
+            client.stop_sandbox("sb_1")
+        assert calls == 1
+
+        # retry=False must NOT transport-retry even for GET.
+        calls = 0
+        with pytest.raises(urllib.error.URLError, match="drop"):
+            client._request_json("GET", "/compute/healthz", retry=False)
+        assert calls == 1
+
+        # GET with retry=True DOES transport-retry.
+        calls = 0
+        assert client.compute_health()["ok"] is True
+        assert calls == 2
+
+        # POST with idempotency_key DOES transport-retry.
+        calls = 0
+        res = client._request_json("POST", "/compute/v1/sandboxes", body={}, idempotency_key="k1")
+        assert res["ok"] is True and calls == 2
+
+
+def test_client_validation_errors_and_user_agent() -> None:
+    from rsibox import __version__
+    from rsibox.auth import resolve_origin
+    from rsibox.client import _validate_direct_transfer_url
+    from rsibox.errors import parse_retry_after
+
+    for bad_retries in (-1, True, False):
+        with pytest.raises(ValueError, match="max_retries"):
+            RsiboxClient(base_url="http://127.0.0.1:1", api_key="rsi_tok", max_retries=bad_retries)
+
+    for bad_origin in ("https://:443", "https://example.com:0", "https://example.com:99999", "https://ex ample.com"):
+        with pytest.raises(ValueError):
+            resolve_origin(bad_origin)
+
+    for bad_direct in ("https://:443/f", "https://example.com:0/f", "https://example.com:99999/f"):
+        assert _validate_direct_transfer_url(bad_direct, "https") is None
+
+    for bad_ra in ("nan", "NaN", "inf", "-inf", "-1"):
+        assert parse_retry_after(bad_ra) is None
+
+    captured_ua: list[str] = []
+    captured_body: list[bytes] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        captured_ua.append(request.headers["user-agent"])
+        if request.url.path.endswith("/direct-transfer"):
+            return httpx.Response(404)
+        body = request.read()
+        captured_body.append(body)
+        return httpx.Response(200, json={"size": True, "sha256": hashlib.sha256(b"x").hexdigest()})
+
+    with _transport_client(handle) as client:
+        for bad_name in ("a\r\nb", "a\nb", "a\x00b"):
+            with pytest.raises(ValueError, match="filename"):
+                client.upload_file("sb_1", "tmp/f", io.BytesIO(b"x"), filename=bad_name)
+        with pytest.raises(ValueError, match="mode"):
+            client.upload_file("sb_1", "tmp/f", io.BytesIO(b"x"), mode=True)
+        with pytest.raises(ValueError, match="size"):
+            client.upload_file("sb_1", "tmp/f", io.BytesIO(b"x"), size=-1)
+        with pytest.raises(ValueError, match="size"):
+            client.upload_file("sb_1", "tmp/f", io.BytesIO(b"x"), size=True)
+
+        # Bool size in upload receipt must be rejected; backslashes & quotes in filename sanitized.
+        with pytest.raises(ValueError, match="receipt"):
+            client.upload_file("sb_1", "tmp/f", io.BytesIO(b"x"), size=1, filename='a\\b"c.txt')
+        assert captured_ua[-1] == f"rsibox-python/{__version__}"
+        assert b'filename="a_b_c.txt"' in captured_body[-1]
+

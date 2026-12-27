@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/BakeLab/inf_rsibox_sdk/go/gen"
+	"github.com/BakeLab/rsibox_sdk/go/gen"
 	"github.com/spf13/cobra"
 )
 

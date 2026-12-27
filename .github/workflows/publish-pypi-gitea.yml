@@ -63,6 +63,16 @@ jobs:
                       metadata = email.message_from_bytes(archive.extractfile('rsibox-' + tag[1:] + '/PKG-INFO').read())
               assert metadata['Name'] == 'rsibox' and metadata['Version'] == tag[1:]
               print('Verified metadata:', name)
+          expected_dists = {n for n in names if n != 'SHA256SUMS'}
+          listed_dists = []
+          for line in pathlib.Path('dist', 'SHA256SUMS').read_text(encoding='utf-8').splitlines():
+              if not line.strip():
+                  continue
+              parts = line.split(None, 1)
+              assert len(parts) == 2 and re.fullmatch(r'[0-9a-fA-F]{64}', parts[0]), f'Malformed SHA256SUMS line: {line!r}'
+              listed_dists.append(parts[1].lstrip(' *'))
+          assert len(listed_dists) == len(expected_dists) == 5, f'Expected 5 entries in SHA256SUMS, got {len(listed_dists)}'
+          assert set(listed_dists) == expected_dists, f'SHA256SUMS mismatch: {set(listed_dists)} != {expected_dists}'
           PY
           (cd dist && sha256sum --strict --check SHA256SUMS)
       - name: Validate distributions

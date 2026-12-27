@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,8 +19,8 @@ import (
 	"syscall"
 	"time"
 
-	rsibox "github.com/BakeLab/inf_rsibox_sdk/go"
-	"github.com/BakeLab/inf_rsibox_sdk/go/gen"
+	rsibox "github.com/BakeLab/rsibox_sdk/go"
+	"github.com/BakeLab/rsibox_sdk/go/gen"
 	"github.com/spf13/cobra"
 )
 
@@ -37,8 +39,11 @@ const (
 )
 
 var (
-	jupyterTokenRe   = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	jupyterBrowserOp = openLocalBrowser
+	jupyterTokenRe          = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	jupyterQueryTokenRe     = regexp.MustCompile(`(?i)([?&]token=)([^&\s"']+)`)
+	jupyterKVTokenRe        = regexp.MustCompile(`(?i)(token["']?\s*[:=]\s*["']?)([A-Za-z0-9._-]{8,})`)
+	jupyterAuthHeaderTokRe  = regexp.MustCompile(`(?i)(Authorization:\s*(?:Bearer|token)\s+)(\S+)`)
+	jupyterBrowserOp        = openLocalBrowser
 )
 
 type jupyterReadyPayload struct {
@@ -101,6 +106,9 @@ func jupyterCommand(a *app) *cobra.Command {
 			}
 			if localPort < 0 || localPort > 65535 {
 				return fmt.Errorf("--local-port must be between 0 and 65535 (got %d)", localPort)
+			}
+			if connectTimeout <= 0 || connectTimeout > 60*time.Second {
+				return fmt.Errorf("--connect-timeout must be greater than 0 and at most 60s (got %s)", connectTimeout)
 			}
 			cleanedWorkspace, err := cleanJupyterAbsPath(workspace, "--workspace")
 			if err != nil {
@@ -304,7 +312,7 @@ func jupyterCommand(a *app) *cobra.Command {
 				}
 				_, _ = fmt.Fprintf(diag, "Press Ctrl-C to disconnect. The sandbox keeps running.\nStop: %s box stop %s\n", invokedName(), box.Id)
 				if !noBrowser {
-					if err := jupyterBrowserOp(ctx, browserURL); err != nil {
+					if err := jupyterBrowserOp(browserURL); err != nil {
 						_, _ = fmt.Fprintf(diag, "Could not open browser: %v. Open the printed URL manually.\n", err)
 					}
 				}
@@ -354,6 +362,24 @@ func cleanJupyterAbsPath(raw, flagName string) (string, error) {
 	return cleaned, nil
 }
 
+func generateJupyterToken() (string, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate jupyter token: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func redactJupyterTokens(s, token string) string {
+	if token != "" {
+		s = strings.ReplaceAll(s, token, "[REDACTED]")
+	}
+	s = jupyterQueryTokenRe.ReplaceAllString(s, "${1}[REDACTED]")
+	s = jupyterAuthHeaderTokRe.ReplaceAllString(s, "${1}[REDACTED]")
+	s = jupyterKVTokenRe.ReplaceAllString(s, "${1}[REDACTED]")
+	return s
+}
+
 func bootstrapRemoteJupyter(
 	ctx context.Context,
 	c *rsibox.Client,
@@ -361,10 +387,18 @@ func bootstrapRemoteJupyter(
 	port int,
 	workspace, installMode, serverKind, pythonPath string,
 ) (jupyterReadyPayload, error) {
+	token, err := generateJupyterToken()
+	if err != nil {
+		return jupyterReadyPayload{}, err
+	}
 	timeoutS := jupyterBootstrapTimeoutS
 	user := "root"
 	cwd := "/"
-	env := map[string]string{"HOME": "/root", "NO_COLOR": "1"}
+	env := map[string]string{
+		"HOME":                "/root",
+		"NO_COLOR":            "1",
+		"RSIBOX_JUPYTER_TOKEN": token,
+	}
 	req := gen.ExecSandboxRequest{
 		Cmd: []string{
 			"sh", "-c", jupyterRemoteScript, "rsibox-jupyter",
@@ -380,7 +414,7 @@ func bootstrapRemoteJupyter(
 		return jupyterReadyPayload{}, err
 	}
 	if res.ExitCode != nil && *res.ExitCode != 0 {
-		detail := strings.TrimSpace(res.Stderr)
+		detail := redactJupyterTokens(strings.TrimSpace(res.Stderr), token)
 		if detail != "" {
 			return jupyterReadyPayload{}, fmt.Errorf("jupyter bootstrap exited with code %d: %s", *res.ExitCode, detail)
 		}
@@ -422,15 +456,20 @@ func parseJupyterReadyOutput(raw string) (jupyterReadyPayload, error) {
 	return payload, nil
 }
 
-func openLocalBrowser(ctx context.Context, rawURL string) error {
+func openLocalBrowser(rawURL string) error {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = exec.CommandContext(ctx, "open", rawURL)
+		cmd = exec.Command("open", rawURL)
 	case "windows":
-		cmd = exec.CommandContext(ctx, "rundll32", "url.dll,FileProtocolHandler", rawURL)
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL)
 	default:
-		cmd = exec.CommandContext(ctx, "xdg-open", rawURL)
+		cmd = exec.Command("xdg-open", rawURL)
 	}
-	return cmd.Start()
+	cmd.Env = sanitizedChildEnv()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }

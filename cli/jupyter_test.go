@@ -18,6 +18,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -56,6 +60,8 @@ func TestJupyterCLIFlagValidation(t *testing.T) {
 		{[]string{"jupyter", "--python", "python3"}, "absolute POSIX path"},
 		{[]string{"jupyter", "--gpu", "class=mps:1"}, "class=mps requires macOS"},
 		{[]string{"jupyter", "--network", "public"}, "invalid --network"},
+		{[]string{"jupyter", "--connect-timeout", "0s"}, "--connect-timeout"},
+		{[]string{"jupyter", "--connect-timeout", "61s"}, "--connect-timeout"},
 	} {
 		cmd := newRootCmd()
 		cmd.SetOut(io.Discard)
@@ -133,6 +139,7 @@ func TestJupyterCLIAttachOverPrivatePort(t *testing.T) {
 
 	readyTok := strings.Repeat("b", 64)
 	var gotExecCmd []string
+	var gotExecEnv map[string]string
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -157,10 +164,12 @@ func TestJupyterCLIAttachOverPrivatePort(t *testing.T) {
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes/sb_jup_1/exec":
 			var body struct {
-				Cmd []string `json:"cmd"`
+				Cmd []string          `json:"cmd"`
+				Env map[string]string `json:"env"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			gotExecCmd = body.Cmd
+			gotExecEnv = body.Env
 			w.WriteHeader(http.StatusAccepted)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"exec_id": "ex_jup_1",
@@ -233,6 +242,9 @@ func TestJupyterCLIAttachOverPrivatePort(t *testing.T) {
 	if len(gotExecCmd) < 9 || gotExecCmd[7] != "lab" || gotExecCmd[8] != "/opt/venv/bin/python" {
 		t.Fatalf("unexpected bootstrap args: %v", gotExecCmd)
 	}
+	if !jupyterTokenRe.MatchString(gotExecEnv["RSIBOX_JUPYTER_TOKEN"]) {
+		t.Fatalf("expected 64-hex RSIBOX_JUPYTER_TOKEN in env, got %q", gotExecEnv["RSIBOX_JUPYTER_TOKEN"])
+	}
 
 	// Hit the forwarded local loopback URL and verify it reaches the mocked remote Jupyter server.
 	resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(out.URL + "/api/status")
@@ -248,5 +260,133 @@ func TestJupyterCLIAttachOverPrivatePort(t *testing.T) {
 	cancel()
 	if err := <-errCh; err != nil {
 		t.Fatalf("jupyter command returned error: %v", err)
+	}
+}
+
+func TestJupyterTokenRedactionAndScriptContract(t *testing.T) {
+	tok := strings.Repeat("c", 64)
+	raw := "http://127.0.0.1:8888/lab?token=" + tok + "\nAuthorization: token abcdef123456\n" + `{"token":"secret_val_999"}` + "\nbare " + tok
+	redacted := redactJupyterTokens(raw, tok)
+	for _, secret := range []string{tok, "abcdef123456", "secret_val_999"} {
+		if strings.Contains(redacted, secret) {
+			t.Fatalf("secret %q leaked in redacted output: %s", secret, redacted)
+		}
+	}
+	if !strings.Contains(redacted, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] placeholder in %s", redacted)
+	}
+	for _, mustHave := range []string{
+		"umask 077",
+		"mkdir -m 700 -p \"$STATE_DIR\"",
+		"--noproxy '*'",
+		"ProxyHandler({})",
+		"jupyter-server>=2.14.0,<3",
+		"port-${PORT}.meta",
+		"mktemp \"$STATE_DIR/.port-${PORT}.token.XXXXXX\"",
+		"RSIBOX_JUPYTER_TOKEN",
+	} {
+		if !strings.Contains(jupyterRemoteScript, mustHave) {
+			t.Fatalf("embedded jupyter_remote.sh missing hardened invariant %q", mustHave)
+		}
+	}
+}
+
+func TestJupyterRemoteScriptFreshStartReattachAndMismatch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("jupyter_remote.sh targets POSIX shell")
+	}
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, "state")
+	wsA := filepath.Join(dir, "ws-a")
+	wsB := filepath.Join(dir, "ws-b")
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	healthyFlag := filepath.Join(dir, "healthy")
+	fakePy := filepath.Join(binDir, "fake-python")
+	fakePy2 := filepath.Join(binDir, "fake-python2")
+	pyBody := `#!/bin/sh
+if [ "${1:-}" = "-c" ]; then
+  exit 0
+fi
+touch "$TEST_HEALTHY_FLAG"
+sleep 30
+`
+	for _, p := range []string{fakePy, fakePy2} {
+		if err := os.WriteFile(p, []byte(pyBody), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fakeCurl := filepath.Join(binDir, "curl")
+	curlBody := `#!/bin/sh
+cat >/dev/null
+if [ -f "$TEST_HEALTHY_FLAG" ]; then
+  printf '200'
+else
+  printf '000'
+fi
+`
+	if err := os.WriteFile(fakeCurl, []byte(curlBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := strings.Replace(jupyterRemoteScript, `STATE_DIR="/run/rsibox-jupyter"`, `STATE_DIR="`+stateDir+`"`, 1)
+	cliTok := strings.Repeat("d", 64)
+
+	runScript := func(ws, kind, py, tokEnv string) (string, error) {
+		cmd := exec.Command("sh", "-c", script, "rsibox-jupyter", "8899", ws, "no-install", kind, py)
+		cmd.Env = []string{
+			"PATH=" + binDir + ":/usr/bin:/bin",
+			"TEST_HEALTHY_FLAG=" + healthyFlag,
+			"RSIBOX_JUPYTER_TOKEN=" + tokEnv,
+		}
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	t.Cleanup(func() {
+		if b, err := os.ReadFile(filepath.Join(stateDir, "port-8899.pid")); err == nil {
+			_ = exec.Command("kill", strings.TrimSpace(string(b))).Run()
+		}
+	})
+
+	// 1. Fresh start honors RSIBOX_JUPYTER_TOKEN and writes .token + .meta with 0600 perms.
+	out, err := runScript(wsA, "server", fakePy, cliTok)
+	if err != nil {
+		t.Fatalf("fresh start failed: %v\n%s", err, out)
+	}
+	payload, err := parseJupyterReadyOutput(out)
+	if err != nil || payload.Token != cliTok || payload.Reused {
+		t.Fatalf("fresh start payload = %+v, err = %v", payload, err)
+	}
+	info, err := os.Stat(filepath.Join(stateDir, "port-8899.token"))
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("token file stat = %v, err = %v", info, err)
+	}
+
+	// 2. Re-attach with matching mode/workspace/python reuses original token (ignores new RSIBOX_JUPYTER_TOKEN).
+	out, err = runScript(wsA, "server", fakePy, strings.Repeat("e", 64))
+	if err != nil {
+		t.Fatalf("re-attach failed: %v\n%s", err, out)
+	}
+	reused, err := parseJupyterReadyOutput(out)
+	if err != nil || reused.Token != cliTok || !reused.Reused {
+		t.Fatalf("re-attach payload = %+v, err = %v", reused, err)
+	}
+
+	// 3. Re-attach with mismatched mode, workspace, or explicit python exits 1 with actionable message.
+	for _, tc := range []struct {
+		name, ws, kind, py string
+	}{
+		{"mode-mismatch", wsA, "lab", fakePy},
+		{"workspace-mismatch", wsB, "server", fakePy},
+		{"python-mismatch", wsA, "server", fakePy2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runScript(tc.ws, tc.kind, tc.py, "")
+			if err == nil || !strings.Contains(out, "--port") {
+				t.Fatalf("expected mismatch error suggesting --port, got err=%v out=%q", err, out)
+			}
+		})
 	}
 }

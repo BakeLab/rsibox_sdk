@@ -11,18 +11,20 @@ import asyncio
 import io
 import json
 import math
+import os
 import posixpath
 import re
 import shlex
 import stat
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import tomllib
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -203,6 +205,7 @@ class RsiboxEnvironment(BaseEnvironment):
             raise ValueError("RSIBox Harbor environment does not support stream=True")
         self._region = region
         self._system_packages = list(system_packages or [])
+        self._owns_client = client is None
         self._client = (
             client
             if client is not None
@@ -241,13 +244,20 @@ class RsiboxEnvironment(BaseEnvironment):
         _exc: BaseException | None,
         _tb: Any,
     ) -> None:
-        if exc_type is None:
-            await self.stop(delete=True)
-            return
         try:
-            await self.stop(delete=True)
-        except Exception:
-            self.logger.exception("Failed to stop RSIBox sandbox during context exit")
+            if exc_type is None:
+                await self.stop(delete=True)
+            else:
+                try:
+                    await self.stop(delete=True)
+                except Exception:
+                    self.logger.exception("Failed to stop RSIBox sandbox during context exit")
+        finally:
+            if self._owns_client:
+                try:
+                    await asyncio.to_thread(self._client.close)
+                except Exception:
+                    self.logger.exception("Failed to close RSIBox client during context exit")
 
     @property
     def default_user(self) -> str | int | None:
@@ -1212,7 +1222,7 @@ class RsiboxEnvironment(BaseEnvironment):
     async def upload_file(self, source_path: Path | str, target_path: str) -> None:
         source = Path(source_path)
         data, mode = await asyncio.to_thread(
-            lambda: (source.read_bytes(), stat.S_IMODE(source.stat().st_mode))
+            lambda: (source.read_bytes(), stat.S_IMODE(source.stat().st_mode) & 0o777)
         )
         state = self._require_state()
         if state.docker is not None:
@@ -1273,7 +1283,15 @@ class RsiboxEnvironment(BaseEnvironment):
 
         def write() -> None:
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
+            fd, tmp_name = tempfile.mkstemp(prefix=".rsibox-dl-", dir=target.parent)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                os.replace(tmp_name, target)
+            except BaseException:
+                with suppress(OSError):
+                    os.unlink(tmp_name)
+                raise
 
         await asyncio.to_thread(write)
 

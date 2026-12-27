@@ -883,3 +883,43 @@ def test_non_docker_sandbox_passes_exact_memory_limit_without_overhead(make_env:
         "memory_mb": 4096 + overhead,
         "memory_limit_mb": 4096 + overhead,
     }
+
+
+def test_harbor_upload_mode_mask_atomic_download_and_client_ownership(
+    make_env: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build_env, _ = make_env
+    client = FakeClient(state="running")
+    client.close = Mock()  # type: ignore[attr-defined]
+    env = build_env(client)
+    _bind_state(env, "sb_1")
+
+    # 1. upload_file masks special bits (e.g. setgid/sticky) to 0o777.
+    src = tmp_path / "script.sh"
+    src.write_bytes(b"#!/bin/sh\n")
+    real_stat = Path.stat
+    monkeypatch.setattr(
+        Path,
+        "stat",
+        lambda self, *a, **kw: types.SimpleNamespace(st_mode=0o104755)
+        if self == src
+        else real_stat(self, *a, **kw),
+    )
+    asyncio.run(env.upload_file(src, "/tmp/script.sh"))
+    assert client.log["put"][-1][2] == 0o755
+
+    # 2. _download_guest_file writes atomically without leaving temp files behind.
+    dst = tmp_path / "out" / "file.bin"
+    asyncio.run(env._download_guest_file("/tmp/file.bin", dst))
+    assert dst.read_bytes() == b"archive"
+    assert [p.name for p in dst.parent.iterdir()] == ["file.bin"]
+
+    # 3. Caller-provided client is NOT closed in __aexit__; owned client IS closed.
+    env._state = None
+    asyncio.run(env.__aexit__(None, None, None))
+    client.close.assert_not_called()
+
+    env._owns_client = True
+    asyncio.run(env.__aexit__(None, None, None))
+    client.close.assert_called_once()
+

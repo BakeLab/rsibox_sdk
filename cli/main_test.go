@@ -2153,3 +2153,28 @@ func TestBoxCreateS3MountAuthenticatedAndPublic(t *testing.T) {
 		t.Fatalf("expected helpful missing mount-s3 error mentioning sb_new_1, got: %v", err)
 	}
 }
+
+func TestParseSizeMiBOverflowAndAuthRedirectGuards(t *testing.T) {
+	for _, raw := range []string{"1e30GiB", "9223372036854775808MiB", "100000000000000TiB"} {
+		if got, err := parseSizeMiB(raw); err == nil {
+			t.Fatalf("parseSizeMiB(%q) = %d, want overflow error", raw, got)
+		}
+	}
+
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("cross-origin redirect target unexpectedly received request with auth=%q", r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer other.Close()
+
+	orig := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer orig.Close()
+
+	hc := newAuthHTTPClient(5 * time.Second)
+	err := authPostJSON(t.Context(), hc, orig.URL, "/api/auth/sign-out", "sess_secret_token", struct{}{}, nil)
+	if err == nil || !strings.Contains(err.Error(), "cross-origin redirect") {
+		t.Fatalf("expected cross-origin redirect error, got %v", err)
+	}
+}

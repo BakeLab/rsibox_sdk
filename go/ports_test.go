@@ -25,18 +25,21 @@ import (
 	"testing"
 	"time"
 
-	rsibox "github.com/BakeLab/inf_rsibox_sdk/go"
-	"github.com/BakeLab/inf_rsibox_sdk/go/gen"
+	rsibox "github.com/BakeLab/rsibox_sdk/go"
+	"github.com/BakeLab/rsibox_sdk/go/gen"
 )
 
 type mockPortNode struct {
-	ln            net.Listener
-	certPin       string
-	connectCalls  atomic.Int32
-	renewCalls    atomic.Int32
-	sawToken      atomic.Bool
-	rejectRenew   atomic.Bool
-	preloadBanner string
+	ln               net.Listener
+	certPin          string
+	connectCalls     atomic.Int32
+	renewCalls       atomic.Int32
+	sawToken         atomic.Bool
+	rejectRenew      atomic.Bool
+	eofFirstRenew    atomic.Bool
+	oversizedConnect atomic.Bool
+	badStatusConnect atomic.Bool
+	preloadBanner    string
 
 	mu    sync.Mutex
 	conns []net.Conn
@@ -140,6 +143,14 @@ func (n *mockPortNode) handle(c net.Conn) {
 	switch parts[0] {
 	case http.MethodConnect:
 		n.connectCalls.Add(1)
+		if n.oversizedConnect.Load() {
+			_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nX-Pad: "+strings.Repeat("a", 9000)+"\r\n\r\n")
+			return
+		}
+		if n.badStatusConnect.Load() {
+			_, _ = io.WriteString(c, "HTTP/1.1 +20 OK\r\n\r\n")
+			return
+		}
 		if !strings.HasPrefix(headers["proxy-authorization"], "Bearer tok_") {
 			_, _ = io.WriteString(c, "HTTP/1.1 401 Unauthorized\r\n\r\n")
 			return
@@ -147,7 +158,10 @@ func (n *mockPortNode) handle(c net.Conn) {
 		_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\nCache-Control: no-store\r\n\r\n"+n.preloadBanner)
 		_, _ = io.Copy(c, br)
 	case http.MethodPost:
-		n.renewCalls.Add(1)
+		call := n.renewCalls.Add(1)
+		if n.eofFirstRenew.Load() && call == 1 {
+			return
+		}
 		if n.rejectRenew.Load() {
 			_, _ = io.WriteString(c, "HTTP/1.1 409 Conflict\r\n\r\n")
 			return
@@ -369,4 +383,177 @@ func TestConnectSandboxPortRenewsLeaseAndClosesOnFailure(t *testing.T) {
 	if err := fwd.Check(); err == nil || !strings.Contains(err.Error(), "409") {
 		t.Fatalf("Check() = %v, want 409 error", err)
 	}
+}
+
+func TestPortConnectionHardeningAndErrorHygiene(t *testing.T) {
+	// 1. Oversized header and non-3-digit status code are rejected safely.
+	for _, tc := range []struct {
+		name      string
+		oversized bool
+		badStatus bool
+		wantSub   string
+	}{
+		{"oversized-header", true, false, "too large"},
+		{"non-3-digit-status", false, true, "invalid node HTTP response"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := startMockPortNode(t, "")
+			node.oversizedConnect.Store(tc.oversized)
+			node.badStatusConnect.Store(tc.badStatus)
+			fwd, err := rsibox.NewSandboxPortConnection(
+				t.Context(),
+				"sb_demo:8888",
+				func(context.Context) (gen.PortConnectionResponse, error) {
+					now := time.Now().UTC()
+					return gen.PortConnectionResponse{
+						Url:            node.url(),
+						TlsCertSha256:  node.certPin,
+						Authority:      "sb_demo:8888",
+						Token:          "tok_hdr",
+						RenewToken:     "rtok_hdr",
+						ConnectionId:   "conn_hdr",
+						ExpiresAt:      now.Add(5 * time.Minute),
+						LeaseExpiresAt: now.Add(30 * time.Minute),
+					}, nil
+				},
+				nil,
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = fwd.Close() }()
+			conn, err := net.DialTimeout("tcp", fwd.Addr(), 3*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close() }()
+			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+			var b [1]byte
+			_, _ = conn.Read(b[:])
+			deadline := time.Now().Add(2 * time.Second)
+			for fwd.Check() == nil && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if err := fwd.Check(); err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("Check() = %v, want substring %q", err, tc.wantSub)
+			}
+		})
+	}
+
+	// 2. Empty renew_token is rejected.
+	t.Run("missing-renew-token", func(t *testing.T) {
+		node := startMockPortNode(t, "")
+		fwd, err := rsibox.NewSandboxPortConnection(
+			t.Context(),
+			"sb_demo:8888",
+			func(context.Context) (gen.PortConnectionResponse, error) {
+				now := time.Now().UTC()
+				return gen.PortConnectionResponse{
+					Url:            node.url(),
+					TlsCertSha256:  node.certPin,
+					Authority:      "sb_demo:8888",
+					Token:          "tok_valid",
+					RenewToken:     "",
+					ConnectionId:   "conn_1",
+					ExpiresAt:      now.Add(5 * time.Minute),
+					LeaseExpiresAt: now.Add(30 * time.Minute),
+				}, nil
+			},
+			nil,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = fwd.Close() }()
+		conn, err := net.DialTimeout("tcp", fwd.Addr(), 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var b [1]byte
+		_, _ = conn.Read(b[:])
+		deadline := time.Now().Add(2 * time.Second)
+		for fwd.Check() == nil && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if fwd.Check() == nil {
+			t.Fatal("expected error for empty renew_token")
+		}
+		if node.connectCalls.Load() != 0 {
+			t.Fatal("node should not be dialed when ticket validation fails")
+		}
+	})
+
+	// 3. Close() and local RST do not poison Check(); transient EOF during renewal recovers.
+	t.Run("close-rst-and-eof-renew-retry", func(t *testing.T) {
+		node := startMockPortNode(t, "")
+		node.eofFirstRenew.Store(true)
+		var renewCount atomic.Int32
+		fwd, err := rsibox.NewSandboxPortConnection(
+			t.Context(),
+			"sb_demo:8888",
+			func(context.Context) (gen.PortConnectionResponse, error) {
+				now := time.Now().UTC()
+				return gen.PortConnectionResponse{
+					Url:            node.url(),
+					TlsCertSha256:  node.certPin,
+					Authority:      "sb_demo:8888",
+					Token:          "tok_initial",
+					RenewToken:     "rtok_0",
+					ConnectionId:   "conn_eof",
+					ExpiresAt:      now.Add(5 * time.Minute),
+					LeaseExpiresAt: now.Add(2500 * time.Millisecond),
+				}, nil
+			},
+			func(_ context.Context, prev gen.PortConnectionResponse) (gen.PortConnectionResponse, error) {
+				n := renewCount.Add(1)
+				now := time.Now().UTC()
+				return gen.PortConnectionResponse{
+					Url:            prev.Url,
+					TlsCertSha256:  prev.TlsCertSha256,
+					Authority:      prev.Authority,
+					Token:          fmt.Sprintf("tok_renew_%d", n),
+					RenewToken:     fmt.Sprintf("rtok_%d", n),
+					ConnectionId:   prev.ConnectionId,
+					ExpiresAt:      now.Add(5 * time.Minute),
+					LeaseExpiresAt: now.Add(5 * time.Minute),
+				}, nil
+			},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Local client abruptly resets connection (SO_LINGER=0) -> Check() stays nil.
+		rstConn, err := net.DialTimeout("tcp", fwd.Addr(), 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc, ok := rstConn.(*net.TCPConn); ok {
+			_ = tc.SetLinger(0)
+		}
+		_, _ = io.WriteString(rstConn, "hi")
+		_ = rstConn.Close()
+
+		// Second connection survives transient EOF on first renewal and succeeds on second.
+		conn, err := net.DialTimeout("tcp", fwd.Addr(), 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = conn.Close() }()
+		deadline := time.Now().Add(4 * time.Second)
+		for node.renewCalls.Load() < 2 && time.Now().Before(deadline) {
+			time.Sleep(25 * time.Millisecond)
+		}
+		if node.renewCalls.Load() < 2 {
+			t.Fatalf("expected retry after EOF renewal, renewCalls=%d err=%v", node.renewCalls.Load(), fwd.Check())
+		}
+		if err := fwd.Close(); err != nil {
+			t.Fatalf("Close() = %v", err)
+		}
+		if err := fwd.Check(); err != nil {
+			t.Fatalf("Check() after clean Close() and local RST = %v, want nil", err)
+		}
+	})
 }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import email.utils
 import json
+import math
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -57,7 +58,7 @@ def parse_retry_after(value: str | None) -> float | None:
         return None
     try:
         secs = float(raw)
-        return secs if secs >= 0 else None
+        return secs if math.isfinite(secs) and secs >= 0 else None
     except ValueError:
         pass
     try:

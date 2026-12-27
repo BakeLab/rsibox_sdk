@@ -17,9 +17,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
-	"github.com/BakeLab/inf_rsibox_sdk/go/gen"
+	"github.com/BakeLab/rsibox_sdk/go/gen"
 )
 
 const (
@@ -255,11 +256,13 @@ func (p *SandboxPortConnection) Close() error {
 }
 
 func (p *SandboxPortConnection) recordError(err error) {
-	if err == nil {
+	if err == nil || errors.Is(err, context.Canceled) {
 		return
 	}
 	p.mu.Lock()
-	p.lastErr = err
+	if !p.closed && p.ctx.Err() == nil {
+		p.lastErr = err
+	}
 	p.mu.Unlock()
 }
 
@@ -287,6 +290,32 @@ func (p *SandboxPortConnection) acceptLoop() {
 	}
 }
 
+func isLocalDisconnect(err error) bool {
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, net.ErrClosed)
+}
+
+func isIgnorableTunnelErr(err error) bool {
+	return err == nil || errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF)
+}
+
+func copyTunnel(dst io.Writer, src io.Reader) (readErr, writeErr error) {
+	buf := make([]byte, 32*1024)
+	for {
+		n, rErr := src.Read(buf)
+		if n > 0 {
+			if _, wErr := dst.Write(buf[:n]); wErr != nil {
+				return nil, wErr
+			}
+		}
+		if rErr != nil {
+			if errors.Is(rErr, io.EOF) {
+				return nil, nil
+			}
+			return rErr, nil
+		}
+	}
+}
+
 func (p *SandboxPortConnection) handleLocal(local net.Conn) {
 	defer func() {
 		_ = local.Close()
@@ -301,39 +330,90 @@ func (p *SandboxPortConnection) handleLocal(local net.Conn) {
 
 	remoteConn, remoteReader, ticket, err := p.connectRemote(connCtx)
 	if err != nil {
-		p.recordError(wrapPortError(err))
+		if !errors.Is(err, context.Canceled) && p.ctx.Err() == nil {
+			p.recordError(wrapPortError(err))
+		}
 		return
 	}
 	defer func() { _ = remoteConn.Close() }()
 
-	stop := context.AfterFunc(connCtx, func() {
+	stop := context.AfterFunc(p.ctx, func() {
 		_ = local.Close()
 		_ = remoteConn.Close()
 	})
 	defer stop()
 
-	done := make(chan error, 3)
+	localDone := make(chan error, 1)
+	remoteDone := make(chan error, 1)
+	leaseDone := make(chan error, 1)
 	go func() {
-		_, copyErr := io.Copy(remoteConn, local)
-		done <- copyErr
+		rErr, wErr := copyTunnel(remoteConn, local)
+		if rErr != nil && !isLocalDisconnect(rErr) {
+			localDone <- rErr
+			return
+		}
+		localDone <- wErr
 	}()
 	go func() {
-		_, copyErr := io.Copy(local, remoteReader)
-		done <- copyErr
+		rErr, wErr := copyTunnel(local, remoteReader)
+		if wErr != nil && !isLocalDisconnect(wErr) {
+			remoteDone <- wErr
+			return
+		}
+		remoteDone <- rErr
 	}()
 	go func() {
-		done <- p.maintainLease(connCtx, ticket)
+		leaseDone <- p.maintainLease(connCtx, ticket)
 	}()
 
-	firstErr := <-done
-	if firstErr != nil && !errors.Is(firstErr, context.Canceled) && !errors.Is(firstErr, net.ErrClosed) && !errors.Is(firstErr, io.EOF) {
-		p.recordError(wrapPortError(firstErr))
+	var (
+		localErr  error
+		remoteErr error
+		leaseErr  error
+		gotLocal  bool
+		gotRemote bool
+		gotLease  bool
+	)
+	select {
+	case localErr = <-localDone:
+		gotLocal = true
+	case remoteErr = <-remoteDone:
+		gotRemote = true
+	case leaseErr = <-leaseDone:
+		gotLease = true
 	}
+
 	cancel()
-	_ = local.Close()
 	_ = remoteConn.Close()
-	<-done
-	<-done
+	if !gotLease {
+		leaseErr = <-leaseDone
+		gotLease = true
+	}
+
+	recorded := false
+	for _, cand := range []error{leaseErr, localErr, remoteErr} {
+		if !isIgnorableTunnelErr(cand) {
+			p.recordError(wrapPortError(cand))
+			recorded = true
+			break
+		}
+	}
+
+	_ = local.Close()
+	if !gotLocal {
+		localErr = <-localDone
+	}
+	if !gotRemote {
+		remoteErr = <-remoteDone
+	}
+	if !recorded {
+		for _, cand := range []error{localErr, remoteErr} {
+			if !isIgnorableTunnelErr(cand) {
+				p.recordError(wrapPortError(cand))
+				break
+			}
+		}
+	}
 }
 
 func (p *SandboxPortConnection) connectRemote(parent context.Context) (net.Conn, *bufio.Reader, gen.PortConnectionResponse, error) {
@@ -394,6 +474,8 @@ func (p *SandboxPortConnection) renewOnce(parent context.Context, prev gen.PortC
 		return gen.PortConnectionResponse{}, err
 	}
 	defer func() { _ = conn.Close() }()
+	stopRenew := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopRenew()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
@@ -496,7 +578,7 @@ func validatePortTicket(ticket gen.PortConnectionResponse, authority string, now
 		return parsedPortTicket{}, invalid
 	}
 	if ticket.Authority != authority || !pinHexPattern.MatchString(ticket.TlsCertSha256) ||
-		!ValidToken(ticket.Token) || !connectionIDPattern.MatchString(ticket.ConnectionId) ||
+		!ValidToken(ticket.Token) || !ValidToken(ticket.RenewToken) || !connectionIDPattern.MatchString(ticket.ConnectionId) ||
 		ticket.ExpiresAt.IsZero() || !ticket.ExpiresAt.After(now) {
 		return parsedPortTicket{}, invalid
 	}
@@ -540,17 +622,34 @@ func dialPinnedTLS(ctx context.Context, hostPort, serverName string, expectedPin
 	return dialer.DialContext(ctx, "tcp", hostPort)
 }
 
+func readBoundedLine(br *bufio.Reader, remaining *int) (string, error) {
+	var line []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		*remaining -= len(frag)
+		if *remaining < 0 {
+			return "", &PortConnectionError{Message: "node HTTP response header too large"}
+		}
+		if len(line) == 0 && err == nil {
+			return string(frag), nil
+		}
+		line = append(line, frag...)
+		if err == nil {
+			return string(line), nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return "", &PortConnectionError{Message: "invalid node HTTP response", Err: err}
+		}
+	}
+}
+
 func readNodeHTTPStatus(br *bufio.Reader, expected int) error {
-	var total int
+	remaining := maxNodeHeaderBytes
 	firstLine := ""
 	for {
-		line, err := br.ReadString('\n')
+		line, err := readBoundedLine(br, &remaining)
 		if err != nil {
-			return &PortConnectionError{Message: "invalid node HTTP response", Err: err}
-		}
-		total += len(line)
-		if total > maxNodeHeaderBytes {
-			return &PortConnectionError{Message: "node HTTP response header too large"}
+			return err
 		}
 		if !strings.HasSuffix(line, "\r\n") {
 			return &PortConnectionError{Message: "invalid node HTTP response"}
@@ -568,13 +667,15 @@ func readNodeHTTPStatus(br *bufio.Reader, expected int) error {
 		}
 	}
 	parts := strings.SplitN(firstLine, " ", 3)
-	if len(parts) < 2 || parts[0] != "HTTP/1.1" {
+	if len(parts) < 2 || parts[0] != "HTTP/1.1" || len(parts[1]) != 3 {
 		return &PortConnectionError{Message: "invalid node HTTP response"}
 	}
-	status, err := strconv.Atoi(parts[1])
-	if err != nil {
-		return &PortConnectionError{Message: "invalid node HTTP response"}
+	for i := range 3 {
+		if parts[1][i] < '0' || parts[1][i] > '9' {
+			return &PortConnectionError{Message: "invalid node HTTP response"}
+		}
 	}
+	status, _ := strconv.Atoi(parts[1])
 	if status != expected {
 		return &PortConnectionError{
 			Message: fmt.Sprintf("node refused the port connection request (HTTP %d)", status),
@@ -607,7 +708,7 @@ func isTransientPortError(err error) bool {
 			return false
 		}
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
 	var netErr net.Error

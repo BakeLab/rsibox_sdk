@@ -9,7 +9,8 @@ import (
 	"strconv"
 	"strings"
 
-	rsibox "github.com/BakeLab/inf_rsibox_sdk/go"
+	rsibox "github.com/BakeLab/rsibox_sdk/go"
+	"github.com/BakeLab/rsibox_sdk/go/gen"
 	"github.com/spf13/cobra"
 )
 
@@ -64,7 +65,7 @@ func gpusCommand(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			offers, err := c.GetProjectOffersDetail(cmd.Context(), slug)
+			offers, err := c.GetProjectOffers(cmd.Context(), slug)
 			if err != nil {
 				return err
 			}
@@ -177,7 +178,7 @@ func projectCommand(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			offers, err := c.GetProjectOffersDetail(cmd.Context(), slug)
+			offers, err := c.GetProjectOffers(cmd.Context(), slug)
 			if err != nil {
 				return err
 			}
@@ -200,10 +201,14 @@ func formatCreditsPerHour(v *float64) string {
 	return fmt.Sprintf("%.2f", *v)
 }
 
-func printGPUTable(w io.Writer, gpus rsibox.ProjectGPUOffersDetail) error {
-	if len(gpus.Available) > 0 {
+func printGPUTable(w io.Writer, gpus gen.ProjectGPUOffers) error {
+	var avail []gen.AvailableGpuOffer
+	if gpus.Available != nil {
+		avail = *gpus.Available
+	}
+	if len(avail) > 0 {
 		hasArch := false
-		for _, g := range gpus.Available {
+		for _, g := range avail {
 			if strings.TrimSpace(derefStr(g.Arch)) != "" {
 				hasArch = true
 				break
@@ -211,13 +216,13 @@ func printGPUTable(w io.Writer, gpus rsibox.ProjectGPUOffersDetail) error {
 		}
 		if hasArch {
 			headers := []string{"MODEL", "LABEL", "ARCH", "FREE / TOTAL", "MAX/NODE", "NODES", "CREDITS/HR"}
-			rows := make([][]string, 0, len(gpus.Available))
-			for _, g := range gpus.Available {
+			rows := make([][]string, 0, len(avail))
+			for _, g := range avail {
 				rows = append(rows, []string{
 					g.Model,
 					dash(g.Label),
 					dash(derefStr(g.Arch)),
-					fmt.Sprintf("%d / %d", g.FreeGPUs, g.TotalGPUs),
+					fmt.Sprintf("%d / %d", g.FreeGpus, g.TotalGpus),
 					strconv.Itoa(g.MaxPerNode),
 					strconv.Itoa(g.AvailableNodes),
 					formatCreditsPerHour(g.CreditsPerHour),
@@ -226,12 +231,12 @@ func printGPUTable(w io.Writer, gpus rsibox.ProjectGPUOffersDetail) error {
 			return writeTable(w, headers, rows)
 		}
 		headers := []string{"MODEL", "LABEL", "FREE / TOTAL", "MAX/NODE", "NODES", "CREDITS/HR"}
-		rows := make([][]string, 0, len(gpus.Available))
-		for _, g := range gpus.Available {
+		rows := make([][]string, 0, len(avail))
+		for _, g := range avail {
 			rows = append(rows, []string{
 				g.Model,
 				dash(g.Label),
-				fmt.Sprintf("%d / %d", g.FreeGPUs, g.TotalGPUs),
+				fmt.Sprintf("%d / %d", g.FreeGpus, g.TotalGpus),
 				strconv.Itoa(g.MaxPerNode),
 				strconv.Itoa(g.AvailableNodes),
 				formatCreditsPerHour(g.CreditsPerHour),
@@ -247,7 +252,7 @@ func printGPUTable(w io.Writer, gpus rsibox.ProjectGPUOffersDetail) error {
 	return writeTable(w, headers, rows)
 }
 
-func printAcceleratorArchesTable(w io.Writer, arches []rsibox.AvailableAcceleratorArchOffer) error {
+func printAcceleratorArchesTable(w io.Writer, arches []gen.AvailableAcceleratorArchOffer) error {
 	headers := []string{"CLASS", "ARCH", "FREE / TOTAL", "MAX/NODE", "NODES", "MODELS"}
 	rows := make([][]string, 0, len(arches))
 	for _, a := range arches {
@@ -263,19 +268,20 @@ func printAcceleratorArchesTable(w io.Writer, arches []rsibox.AvailableAccelerat
 	return writeTable(w, headers, rows)
 }
 
-func printAvailableGPUs(w io.Writer, offers rsibox.ProjectOffersDetail) error {
-	if len(offers.Gpus.Available) == 0 && len(offers.Gpus.Models) == 0 {
+func printAvailableGPUs(w io.Writer, offers gen.ProjectOffersResponse) error {
+	hasAvail := offers.Gpus.Available != nil && len(*offers.Gpus.Available) > 0
+	if !hasAvail && len(offers.Gpus.Models) == 0 {
 		_, err := fmt.Fprintf(w, "No GPUs available for project %s\n", offers.Project)
 		return err
 	}
 	return printGPUTable(w, offers.Gpus)
 }
 
-func printProjectOffers(w io.Writer, offers rsibox.ProjectOffersDetail) error {
+func printProjectOffers(w io.Writer, offers gen.ProjectOffersResponse) error {
 	if _, err := fmt.Fprintf(w, "Project: %s\n", offers.Project); err != nil {
 		return err
 	}
-	if len(offers.Gpus.Available) > 0 {
+	if offers.Gpus.Available != nil && len(*offers.Gpus.Available) > 0 {
 		if _, err := fmt.Fprintln(w, "Available GPUs:"); err != nil {
 			return err
 		}
@@ -301,11 +307,11 @@ func printProjectOffers(w io.Writer, offers rsibox.ProjectOffersDetail) error {
 			}
 		}
 	}
-	if len(offers.AcceleratorArches) > 0 {
+	if offers.AcceleratorArches != nil && len(*offers.AcceleratorArches) > 0 {
 		if _, err := fmt.Fprintln(w, "Accelerator architectures:"); err != nil {
 			return err
 		}
-		if err := printAcceleratorArchesTable(w, offers.AcceleratorArches); err != nil {
+		if err := printAcceleratorArchesTable(w, *offers.AcceleratorArches); err != nil {
 			return err
 		}
 	}

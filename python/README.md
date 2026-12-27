@@ -60,6 +60,9 @@ rsibox box create --gpu rtx5080:1 --cores 4 --memory 16GiB --disk 50GiB
 rsibox box create --gpu class=cuda,arch=sm120:1 --cores 4 --memory 16GiB --disk 50GiB
 rsibox box ls
 rsibox box exec <BOX_ID> -- nvidia-smi
+rsibox box port-forward <BOX_ID> 8080          # Forward 127.0.0.1:8080 -> <BOX_ID>:8080
+rsibox jupyter                                 # Create a sandbox, start Jupyter, and forward locally
+rsibox jupyter <BOX_ID> --lab                  # Attach to an existing sandbox with JupyterLab UI
 ```
 
 `rsi` is installed alongside `rsibox` as a short alias (`rsi --version`, `rsi box ls`).
@@ -87,13 +90,19 @@ Both the CLI and SDK resolve credentials in the same order:
 2. **Bearer token**: explicit option → `RSIBOX_API_KEY` → `~/.config/rsibox/session-<sha256(origin)>.json`
 3. **Project slug**: explicit option / `--project` → `RSIBOX_PROJECT` → `~/.config/rsibox/project-<sha256(scope)>.json`
 
-### Private sandbox port forwarding (unreleased)
+### Private sandbox port forwarding & Jupyter
 
-The upcoming private-port API creates a loopback listener for an authorized
-sandbox TCP port. It requires the corresponding gateway/control-plane/node
-support and direct reachability to the node, such as an existing NetBird network.
-It is not part of the published 1.4 API and does not provide NAT traversal or a
-control-plane data relay.
+Private port forwarding creates a loopback listener on `127.0.0.1` for an
+authorized sandbox TCP port using an authenticated, certificate-pinned direct
+node connection. It works with both `network=gateway` and `network=none` and
+does not expose public ingress or relay traffic through the control plane.
+
+```bash
+rsibox box port-forward <BOX_ID> 8080          # Bind 127.0.0.1:8080 -> <BOX_ID>:8080
+rsibox box port-forward <BOX_ID> 0:8888        # Bind an ephemeral local port
+rsibox jupyter                                 # Create a Linux sandbox and launch Jupyter
+rsibox jupyter <BOX_ID> --lab                  # Attach with JupyterLab UI
+```
 
 ```python
 import urllib.request
@@ -117,15 +126,15 @@ the affected stream; call `connection.check()` to surface the latest background
 error. The SDK does not replay application bytes or transparently reconnect an
 existing stream. An application's new connection obtains a new ticket.
 
-This first implementation does **not** support independent TCP half-close over
-TLS: either direction reaching EOF closes the stream. Ordinary HTTP and WebSocket
-connections work, but protocols that send a client FIN and then wait for a
-response are unsupported. Received response bytes are drained before remote EOF
-closes the local connection. This is not a claim of full TCP socket semantics.
+Independent TCP half-close over TLS is not supported: either direction reaching
+EOF closes the stream. Ordinary HTTP and WebSocket connections work, but
+protocols that send a client FIN and then wait for a response are unsupported.
+Received response bytes are drained before remote EOF closes the local
+connection.
 
 Use the context manager or `connection.close()` to close the listener and active
 streams. `client.close()` also closes its port contexts. Neither operation stops
-the sandbox. There is no new CLI command or dependency on Jupyter.
+the sandbox.
 
 Port tickets have a five-minute admission window. Active streams have a thirty-minute
 node-enforced lease; the SDK renews every ten minutes without reconnecting. Temporary

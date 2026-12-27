@@ -18,7 +18,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/BakeLab/inf_rsibox_sdk/go/gen"
+	"github.com/BakeLab/rsibox_sdk/go/gen"
 )
 
 var (
@@ -322,7 +322,7 @@ func (c *Client) PackageSet(ctx context.Context, sandboxID, preset string, opts 
 		if mode == gen.None {
 			wantHosts = nil
 		}
-		if applied.Network != mode || !slices.Equal(applied.AllowedHosts, wantHosts) {
+		if applied.Network != mode || !sameHostSet(applied.AllowedHosts, wantHosts) {
 			return errors.New("sandbox has not confirmed the requested network policy")
 		}
 		return nil
@@ -334,18 +334,43 @@ func (c *Client) PackageSet(ctx context.Context, sandboxID, preset string, opts 
 			tempHosts = append(tempHosts, h)
 		}
 	}
-	if err := applyNetwork(ctx, gen.Gateway, tempHosts); err != nil {
-		return RunResult{}, err
-	}
+	mutated := false
 	defer func() {
+		if !mutated {
+			return
+		}
 		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
 		defer cancel()
 		if restoreErr := applyNetwork(restoreCtx, box.Network, origHosts); restoreErr != nil {
 			err = errors.Join(err, fmt.Errorf("restore sandbox network to %s: %w", box.Network, restoreErr))
 		}
 	}()
+	mutated = true
+	if err = applyNetwork(ctx, gen.Gateway, tempHosts); err != nil {
+		return RunResult{}, err
+	}
 
 	return c.RunCommand(ctx, sandboxID, execReq, runOpts...)
+}
+
+func sameHostSet(a, b []string) bool {
+	setA := make(map[string]struct{}, len(a))
+	for _, h := range a {
+		setA[h] = struct{}{}
+	}
+	setB := make(map[string]struct{}, len(b))
+	for _, h := range b {
+		setB[h] = struct{}{}
+	}
+	if len(setA) != len(setB) {
+		return false
+	}
+	for h := range setA {
+		if _, ok := setB[h]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func hostsSatisfied(allowed, required []string) bool {
@@ -468,8 +493,14 @@ func (d *directTransferCache) forget(sandboxID string) {
 
 func validateDirectTransferURL(rawURL, baseURL string) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
+	if err != nil || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
 		return false
+	}
+	if p := u.Port(); p != "" {
+		portNum, pErr := strconv.Atoi(p)
+		if pErr != nil || portNum < 1 || portNum > 65535 {
+			return false
+		}
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":
@@ -481,7 +512,7 @@ func validateDirectTransferURL(rawURL, baseURL string) bool {
 	}
 }
 
-func (c *Client) tryDirectFileTransfer(ctx context.Context, sandboxID string, req gen.DirectFileTransferRequest) (directURL, token string, ok bool, err error) {
+func (c *Client) tryDirectFileTransfer(ctx context.Context, sandboxID string, req gen.DirectFileTransferRequest, size *int64) (directURL, token string, ok bool, err error) {
 	if c.direct.disabled(sandboxID) {
 		return "", "", false, nil
 	}
@@ -502,6 +533,12 @@ func (c *Client) tryDirectFileTransfer(ctx context.Context, sandboxID string, re
 		return "", "", false, nil
 	}
 	if ticket.Method != nil && !strings.EqualFold(string(*ticket.Method), string(req.Op)) {
+		return "", "", false, nil
+	}
+	if ticket.ExpiresAt != nil && !ticket.ExpiresAt.After(time.Now()) {
+		return "", "", false, nil
+	}
+	if ticket.MaxBytes != nil && (*ticket.MaxBytes < 1 || (size != nil && *size > *ticket.MaxBytes)) {
 		return "", "", false, nil
 	}
 	trimmedURL := strings.TrimSpace(*ticket.Url)
@@ -556,7 +593,7 @@ func (c *Client) uploadFileDirect(ctx context.Context, directURL, token string, 
 	// Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "rsibox-go/1.6.0")
+	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Content-Type", "application/octet-stream")
 	if uo.size != nil {
 		req.ContentLength = *uo.size
@@ -664,6 +701,9 @@ func WithFilename(name string) UploadOption {
 // UploadFile verifies the size and SHA-256 receipt against the transmitted bytes.
 // Known sizes under 64 KiB skip the direct ticket and go straight to the gateway.
 func (c *Client) UploadFile(ctx context.Context, sandboxID, guestPath string, src io.Reader, opts ...UploadOption) (gen.FilePutResponse, error) {
+	if err := validatePathSegment(sandboxID, "sandbox_id"); err != nil {
+		return gen.FilePutResponse{}, err
+	}
 	dest, err := normalizeGuestPath(guestPath)
 	if err != nil {
 		return gen.FilePutResponse{}, err
@@ -689,7 +729,7 @@ func (c *Client) UploadFile(ctx context.Context, sandboxID, guestPath string, sr
 	if uo.size == nil || *uo.size >= directUploadMinBytes {
 		directURL, token, ok, err := c.tryDirectFileTransfer(ctx, sandboxID, gen.DirectFileTransferRequest{
 			Op: gen.Put, Path: dest, Mode: uo.mode,
-		})
+		}, uo.size)
 		if err != nil {
 			return gen.FilePutResponse{}, err
 		}
@@ -718,7 +758,7 @@ func (c *Client) UploadFile(ctx context.Context, sandboxID, guestPath string, sr
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "rsibox-go/1.6.0")
+	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("X-BB-File-Path", dest)
 	if c.project != "" {
@@ -773,6 +813,9 @@ func (c *Client) UploadFile(ctx context.Context, sandboxID, guestPath string, sr
 // when available, falling back transparently to GET /compute/v1/sandboxes/{sandbox_id}/files,
 // and strictly verifies the trailing multipart/mixed JSON {size, sha256} receipt.
 func (c *Client) DownloadFile(ctx context.Context, sandboxID, guestPath string, dst io.Writer) (gen.FileDownloadReceipt, error) {
+	if err := validatePathSegment(sandboxID, "sandbox_id"); err != nil {
+		return gen.FileDownloadReceipt{}, err
+	}
 	source, err := normalizeGuestPath(guestPath)
 	if err != nil {
 		return gen.FileDownloadReceipt{}, err
@@ -781,7 +824,7 @@ func (c *Client) DownloadFile(ctx context.Context, sandboxID, guestPath string, 
 	if directURL, ticketToken, ok, err := c.tryDirectFileTransfer(ctx, sandboxID, gen.DirectFileTransferRequest{
 		Op:   gen.Get,
 		Path: source,
-	}); err != nil {
+	}, nil); err != nil {
 		return gen.FileDownloadReceipt{}, err
 	} else if ok {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, directURL, nil)
@@ -791,7 +834,7 @@ func (c *Client) DownloadFile(ctx context.Context, sandboxID, guestPath string, 
 		// Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
 		req.Header.Set("Authorization", "Bearer "+ticketToken)
 		req.Header.Set("Accept", "multipart/mixed")
-		req.Header.Set("User-Agent", "rsibox-go/1.6.0")
+		req.Header.Set("User-Agent", userAgent)
 
 		res, err := c.directStreamHTTPClient().Do(req)
 		if err != nil {
@@ -808,7 +851,7 @@ func (c *Client) DownloadFile(ctx context.Context, sandboxID, guestPath string, 
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", "multipart/mixed")
-	req.Header.Set("User-Agent", "rsibox-go/1.6.0")
+	req.Header.Set("User-Agent", userAgent)
 	if c.project != "" {
 		req.Header.Set("X-Breadboard-Project", c.project)
 	}

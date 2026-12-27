@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import ipaddress
 import math
 import re
 import ssl
@@ -18,6 +19,8 @@ from typing import Any, Self
 
 from .auth import _token_valid
 from .errors import RsiboxAPIError
+
+_MAX_NODE_HEADER_BYTES = 8192
 
 
 class PortConnectionError(RuntimeError):
@@ -41,16 +44,33 @@ def _lease_remaining(ticket: Mapping[str, Any]) -> float:
         raise PortConnectionError("Invalid or expired connection lease") from None
 
 
+def _sni_hostname(host: str) -> str:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    return ""
+
+
 def _ticket_fields(ticket: Mapping[str, Any], authority: str) -> tuple[str, int, str, str]:
     try:
-        url = urllib.parse.urlsplit(ticket["url"])
+        raw_url = ticket["url"]
+        if (
+            not isinstance(raw_url, str)
+            or not raw_url
+            or any(ch <= " " or ch == "\x7f" or ch in "?#" for ch in raw_url)
+        ):
+            raise ValueError
+        url = urllib.parse.urlsplit(raw_url)
         pin, token = ticket["tls_cert_sha256"], ticket["token"]
         expiry = datetime.fromisoformat(ticket["expires_at"].replace("Z", "+00:00"))
+        port = url.port
         valid = (
             url.scheme == "https"
-            and url.hostname
+            and bool(url.hostname)
             and not url.path
-            and url.port is not None
+            and port is not None
+            and 1 <= port <= 65535
             and not url.query
             and not url.fragment
             and url.username is None
@@ -66,10 +86,9 @@ def _ticket_fields(ticket: Mapping[str, Any], authority: str) -> tuple[str, int,
             and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", ticket["connection_id"])
             and _lease_remaining(ticket) > 0
         )
-        port = url.port or 443
     except (KeyError, TypeError, ValueError, AttributeError):
         raise PortConnectionError("Invalid or expired node connection ticket") from None
-    if not valid:
+    if not valid or port is None:
         raise PortConnectionError("Invalid or expired node connection ticket")
     return str(url.hostname), port, pin, token
 
@@ -160,7 +179,8 @@ class SandboxPortConnection:
     def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         if len(self._tasks) >= 32:
             writer.close()
-            self._error = PortConnectionError("Too many concurrent local port connections")
+            with self._lock:
+                self._error = PortConnectionError("Too many concurrent local port connections")
             return
         task = self._loop.create_task(self._connection(reader, writer))
         self._tasks.add(task)
@@ -177,7 +197,7 @@ class SandboxPortConnection:
             host,
             port,
             ssl=context,
-            server_hostname=host,
+            server_hostname=_sni_hostname(host),
             limit=65536,
             ssl_handshake_timeout=self._timeout,
             ssl_shutdown_timeout=1,
@@ -198,12 +218,35 @@ class SandboxPortConnection:
 
     @staticmethod
     async def _status(reader: asyncio.StreamReader, expected: int) -> None:
-        header = await reader.readuntil(b"\r\n\r\n")
-        status = header.split(b"\r\n", 1)[0].split(b" ", 2)
-        if len(status) < 2 or status[0] != b"HTTP/1.1" or not status[1].isdigit():
+        buf = bytearray()
+        while True:
+            try:
+                line = await reader.readuntil(b"\n")
+            except asyncio.LimitOverrunError:
+                raise PortConnectionError("Node HTTP response header too large") from None
+            except asyncio.IncompleteReadError:
+                raise PortConnectionError("Invalid node HTTP response") from None
+            buf.extend(line)
+            if len(buf) > _MAX_NODE_HEADER_BYTES:
+                raise PortConnectionError("Node HTTP response header too large")
+            if not line.endswith(b"\r\n"):
+                raise PortConnectionError("Invalid node HTTP response")
+            if line == b"\r\n":
+                if len(buf) == 2:
+                    raise PortConnectionError("Invalid node HTTP response")
+                break
+        first_line = bytes(buf).split(b"\r\n", 1)[0]
+        parts = first_line.split(b" ", 2)
+        if (
+            len(parts) < 2
+            or parts[0] != b"HTTP/1.1"
+            or len(parts[1]) != 3
+            or not all(48 <= b <= 57 for b in parts[1])
+        ):
             raise PortConnectionError("Invalid node HTTP response")
-        if int(status[1]) != expected:
-            raise _NodeResponseError(int(status[1]))
+        code = int(parts[1])
+        if code != expected:
+            raise _NodeResponseError(code)
 
     async def _connect(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, Mapping[str, Any]]:
         ticket = await asyncio.to_thread(self._mint_ticket)
@@ -282,14 +325,32 @@ class SandboxPortConnection:
         try:
             remote_reader, remote, ticket = await asyncio.wait_for(self._connect(), self._timeout)
 
-            async def copy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-                while data := await reader.read(65536):
-                    writer.write(data)
-                    await writer.drain()
+            async def copy(
+                reader: asyncio.StreamReader,
+                writer: asyncio.StreamWriter,
+                *,
+                local_read: bool,
+            ) -> None:
+                while True:
+                    try:
+                        data = await reader.read(65536)
+                    except (ConnectionResetError, BrokenPipeError):
+                        if local_read:
+                            return
+                        raise
+                    if not data:
+                        return
+                    try:
+                        writer.write(data)
+                        await writer.drain()
+                    except (ConnectionResetError, BrokenPipeError):
+                        if not local_read:
+                            return
+                        raise
 
             pumps = [
-                asyncio.create_task(copy(local_reader, remote)),
-                asyncio.create_task(copy(remote_reader, local)),
+                asyncio.create_task(copy(local_reader, remote, local_read=True)),
+                asyncio.create_task(copy(remote_reader, local, local_read=False)),
                 asyncio.create_task(self._maintain_lease(ticket)),
             ]
             # TLS cannot represent independent TCP half-closes. EOF closes this
@@ -300,13 +361,15 @@ class SandboxPortConnection:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self._error = (
+            err: Exception = (
                 exc
                 if isinstance(exc, (PortConnectionError, RsiboxAPIError))
                 else PortConnectionError(
                     "Sandbox port connection failed; check node reachability and authorization"
                 )
             )
+            with self._lock:
+                self._error = err
         finally:
             for task in pumps:
                 task.cancel()

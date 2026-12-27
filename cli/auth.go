@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	rsibox "github.com/BakeLab/inf_rsibox_sdk/go"
+	rsibox "github.com/BakeLab/rsibox_sdk/go"
 	"github.com/spf13/cobra"
 )
 
@@ -154,6 +154,24 @@ func authPostJSON(ctx context.Context, hc *http.Client, origin, path, bearer str
 	return ae
 }
 
+func newAuthHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if len(via) > 0 {
+				prev := via[0].URL
+				if !strings.EqualFold(prev.Scheme, req.URL.Scheme) || !strings.EqualFold(prev.Host, req.URL.Host) {
+					return errors.New("refusing cross-origin redirect with credentials")
+				}
+			}
+			return nil
+		},
+	}
+}
+
 func sameOrigin(a, b string) bool {
 	ua, errA := url.Parse(a)
 	ub, errB := url.Parse(b)
@@ -193,7 +211,8 @@ func loginCommand() *cobra.Command {
 
 			// Fetch account identity so project preferences persist across re-logins.
 			if c, err := rsibox.NewClient(rsibox.WithBaseURL(origin), rsibox.WithAPIKey(session.AccessToken)); err == nil {
-				if me, err := c.GetMe(ctx); err == nil && accountIDRe.MatchString(me.User.Id) && accountIDRe.MatchString(me.Organization.Id) {
+				if me, err := c.GetMe(ctx); err == nil && me.User != nil && me.Organization != nil &&
+					accountIDRe.MatchString(me.User.Id) && accountIDRe.MatchString(me.Organization.Id) {
 					session.Account = me.User.Id + "/" + me.Organization.Id
 				}
 			}
@@ -212,7 +231,7 @@ func loginCommand() *cobra.Command {
 }
 
 func runDeviceLogin(ctx context.Context, origin string, errOut io.Writer) (rsibox.SavedSession, error) {
-	hc := &http.Client{Timeout: 30 * time.Second}
+	hc := newAuthHTTPClient(30 * time.Second)
 	var device struct {
 		DeviceCode      string `json:"device_code"`
 		UserCode        string `json:"user_code"`
@@ -313,7 +332,7 @@ func logoutCommand() *cobra.Command {
 			if readErr == nil {
 				revokeCtx, cancel := context.WithTimeout(cmd.Context(), 15*time.Second)
 				defer cancel()
-				hc := &http.Client{Timeout: 15 * time.Second}
+				hc := newAuthHTTPClient(15 * time.Second)
 				err := authPostJSON(revokeCtx, hc, origin, "/api/auth/sign-out", session.AccessToken, struct{}{}, nil)
 				var ae *authAPIError
 				if err != nil && !(errors.As(err, &ae) && ae.status == http.StatusUnauthorized) {
@@ -433,9 +452,17 @@ func runDoctorChecks(ctx context.Context, a *app) []doctorCheck {
 			Hint: fmt.Sprintf("Run '%s login' or verify RSIBOX_API_KEY", bin),
 		})
 	} else {
+		userEmail := "unknown"
+		if me.User != nil && me.User.Email != "" {
+			userEmail = me.User.Email
+		}
+		orgSlug := "unknown"
+		if me.Organization != nil && me.Organization.Slug != "" {
+			orgSlug = me.Organization.Slug
+		}
 		checks = append(checks, doctorCheck{
 			Name: "auth", Status: "ok",
-			Detail:    fmt.Sprintf("%s (%s via %s)", me.User.Email, me.Organization.Slug, me.Via),
+			Detail:    fmt.Sprintf("%s (%s via %s)", userEmail, orgSlug, me.Via),
 			LatencyMs: &meMs,
 		})
 	}

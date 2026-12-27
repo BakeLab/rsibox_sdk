@@ -380,3 +380,56 @@ def test_concurrent_enter_close_and_double_close_no_loop_crash():
         assert conn._closed and not conn._thread.is_alive()
         with pytest.raises(RuntimeError, match="not open"):
             _ = conn.url
+
+
+def test_ports_ip_sni_suppression_ticket_url_and_header_guards(node):
+    import asyncio
+    import struct
+
+    from rsibox.ports import _sni_hostname
+
+    assert _sni_hostname("127.0.0.1") == ""
+    assert _sni_hostname("::1") == ""
+    assert _sni_hostname("node.example.com") == "node.example.com"
+
+    server, _, mint = node
+    seen_sni: list[str | None] = []
+    server.socket.context.sni_callback = lambda _sock, name, _ctx: seen_sni.append(name) or None
+
+    with SandboxPortConnection(mint, "sb_test:1234", connect_timeout_s=2) as connection:
+        with socket.create_connection((connection.host, connection.port), timeout=3) as stream:
+            assert stream.recv(5) == b"ready"
+        # Abrupt local TCP RST must not poison connection.check().
+        rst = socket.create_connection((connection.host, connection.port), timeout=3)
+        assert rst.recv(5) == b"ready"
+        rst.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        rst.close()
+        time.sleep(0.05)
+        connection.check()
+    assert seen_sni and all(name is None for name in seen_sni)
+
+    for bad_url in (
+        "https://127.0.0.1:0",
+        "https://127.0.0.1:443?",
+        "https://127.0.0.1:443#",
+        " https://127.0.0.1:443",
+        "https://127.0.0.1:443\r\n",
+    ):
+        with pytest.raises(PortConnectionError):
+            _ticket_fields({**mint(), "url": bad_url}, "sb_test:1234")
+
+    async def check_status(raw: bytes) -> None:
+        reader = asyncio.StreamReader(limit=65536)
+        reader.feed_data(raw)
+        reader.feed_eof()
+        await SandboxPortConnection._status(reader, 200)
+
+    for bad_resp in (
+        b"HTTP/1.1 200 OK\n\n",
+        b"HTTP/1.1 +20 OK\r\n\r\n",
+        b"HTTP/1.1 2000 OK\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nX-Pad: " + b"a" * 9000 + b"\r\n\r\n",
+    ):
+        with pytest.raises(PortConnectionError):
+            asyncio.run(check_status(bad_resp))
+

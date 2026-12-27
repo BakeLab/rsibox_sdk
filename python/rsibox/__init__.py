@@ -86,11 +86,10 @@ from ._types import (
     UnenrollNodeResponse,
     UserSummary,
 )
+from ._version import __version__
 from .client import RsiboxClient, RunResult, upload_local_file
 from .errors import ExecWaitTimeout, RsiboxAPIError
 from .ports import PortConnectionError, SandboxPortConnection
-
-__version__ = "1.6.0"
 
 __all__ = [
     "AcceleratorClass",
