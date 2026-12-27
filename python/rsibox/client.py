@@ -41,10 +41,15 @@ from ._types import (
     ImportDatasetResponse,
     MeResponse,
     NodeEnrollTicketResponse,
+    OkResponse,
+    P2PICEDescription,
+    P2PSessionRenewResponse,
+    P2PSessionResponse,
     PortConnectionResponse,
     PriceListResponse,
     ProjectListResponse,
     ProjectOffersResponse,
+    SandboxExposedPort,
     SandboxGPUStatus,
     SandboxLifecycleEventsResponse,
     SandboxListResponse,
@@ -79,6 +84,20 @@ _TRANSIENT_TRANSPORT_ERRORS = (
 )
 _ARCH_X86_HOSTS = ("geo.mirror.pkgbuild.com", "archive.archlinux.org")
 _ARCH_ARM_HOSTS = ("mirror.archlinuxarm.org", "*.mirror.archlinuxarm.org")
+_SANDBOX_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
+def _validate_sandbox_id(sandbox_id: str) -> str:
+    if not isinstance(sandbox_id, str) or not _SANDBOX_ID_RE.fullmatch(sandbox_id):
+        raise ValueError("sandbox_id must be a canonical sandbox ID")
+    return urllib.parse.quote(sandbox_id, safe="")
+
+
+def _validate_session_id(session_id: str) -> str:
+    if not isinstance(session_id, str) or not _SESSION_ID_RE.fullmatch(session_id):
+        raise ValueError("session_id must be a canonical P2P session ID")
+    return urllib.parse.quote(session_id, safe="")
 
 
 @dataclass(slots=True)
@@ -871,13 +890,85 @@ class RsiboxClient:
         """Authorize a private TCP connection, or renew it using its opaque renewal token."""
         if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
             raise ValueError("port must be an integer from 1 to 65535")
-        if not isinstance(sandbox_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", sandbox_id):
-            raise ValueError("sandbox_id must be a canonical sandbox ID")
-        sid = urllib.parse.quote(sandbox_id, safe="")
+        sid = _validate_sandbox_id(sandbox_id)
         return self._request_json(
             "POST", f"/compute/v1/sandboxes/{sid}/port-connections",
             body={"port": port, **({"token": token} if token is not None else {})},
             compute=True, timeout_s=timeout_s, retry=False,
+        )
+
+    def set_sandbox_exposed_ports(
+        self,
+        sandbox_id: str,
+        ports: Sequence[SandboxExposedPort | Mapping[str, Any]],
+    ) -> SandboxResponse:
+        """Replace the user-declared exposed ports on a sandbox for direct P2P access."""
+        sid = _validate_sandbox_id(sandbox_id)
+        return self._request_json(
+            "PUT",
+            f"/compute/v1/sandboxes/{sid}/exposed-ports",
+            body={"ports": [dict(p) for p in ports]},
+            compute=True,
+        )
+
+    def create_sandbox_p2p_session(
+        self,
+        sandbox_id: str,
+        *,
+        timeout_s: float | None = None,
+    ) -> P2PSessionResponse:
+        """Allocate a multiplexed P2P ICE+QUIC session offer for a sandbox's exposed ports."""
+        sid = _validate_sandbox_id(sandbox_id)
+        eff_timeout = max(self.timeout_s, 25.0) if timeout_s is None else timeout_s
+        return self._request_json(
+            "POST",
+            f"/compute/v1/sandboxes/{sid}/p2p-sessions",
+            body={},
+            compute=True,
+            timeout_s=eff_timeout,
+            retry=False,
+        )
+
+    def connect_sandbox_p2p_session(
+        self,
+        sandbox_id: str,
+        session_id: str,
+        client_ice: P2PICEDescription | Mapping[str, Any],
+        *,
+        timeout_s: float | None = None,
+    ) -> OkResponse:
+        """Deliver local ICE candidates to complete signaling for a P2P session."""
+        sid = _validate_sandbox_id(sandbox_id)
+        sess_id = _validate_session_id(session_id)
+        return self._request_json(
+            "POST",
+            f"/compute/v1/sandboxes/{sid}/p2p-sessions/{sess_id}/connect",
+            body={"client_ice": dict(client_ice)},
+            compute=True,
+            timeout_s=timeout_s,
+            retry=False,
+        )
+
+    def renew_sandbox_p2p_session(
+        self,
+        sandbox_id: str,
+        session_id: str,
+        renew_token: str,
+        *,
+        timeout_s: float | None = None,
+    ) -> P2PSessionRenewResponse:
+        """Renew an active P2P session lease using its opaque renew_token."""
+        sid = _validate_sandbox_id(sandbox_id)
+        sess_id = _validate_session_id(session_id)
+        if not isinstance(renew_token, str) or not _token_valid(renew_token):
+            raise ValueError("renew_token must be a valid opaque renewal token")
+        return self._request_json(
+            "POST",
+            f"/compute/v1/sandboxes/{sid}/p2p-sessions/{sess_id}/renew",
+            body={"token": renew_token},
+            compute=True,
+            timeout_s=timeout_s,
+            retry=False,
         )
 
     def connect_sandbox_port(
@@ -891,8 +982,7 @@ class RsiboxClient:
         """
         if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
             raise ValueError("port must be an integer from 1 to 65535")
-        if not isinstance(sandbox_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", sandbox_id):
-            raise ValueError("sandbox_id must be a canonical sandbox ID")
+        _validate_sandbox_id(sandbox_id)
         with self._lock:
             if self._state.closed:
                 raise RuntimeError("RsiboxClient is closed")

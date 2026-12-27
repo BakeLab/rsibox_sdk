@@ -28,6 +28,16 @@ export type SandboxNetworkMode = components["schemas"]["SandboxNetworkMode"];
 export type SandboxNetworkRequest = components["schemas"]["SandboxNetworkRequest"];
 export type SandboxNetworkResponse = components["schemas"]["SandboxNetworkResponse"];
 export type SandboxStopResponse = components["schemas"]["SandboxStopResponse"];
+export type SandboxExposedPort = components["schemas"]["SandboxExposedPort"];
+export type SandboxExposedPortProtocol = components["schemas"]["SandboxExposedPortProtocol"];
+export type SetSandboxExposedPortsRequest = components["schemas"]["SetSandboxExposedPortsRequest"];
+export type OkResponse = components["schemas"]["OkResponse"];
+export type P2PICEServer = components["schemas"]["P2PICEServer"];
+export type P2PICEDescription = components["schemas"]["P2PICEDescription"];
+export type P2PSessionResponse = components["schemas"]["P2PSessionResponse"];
+export type P2PSessionConnectRequest = components["schemas"]["P2PSessionConnectRequest"];
+export type P2PSessionRenewRequest = components["schemas"]["P2PSessionRenewRequest"];
+export type P2PSessionRenewResponse = components["schemas"]["P2PSessionRenewResponse"];
 export type SandboxGPUStatus = components["schemas"]["SandboxGPUStatus"];
 export type SandboxLifecycleEventsResponse = components["schemas"]["SandboxLifecycleEventsResponse"];
 export type ExecSandboxRequest = components["schemas"]["ExecSandboxRequest"];
@@ -113,6 +123,22 @@ const CACHEABLE_DIRECT_UNAVAILABLE_REASONS = new Set([
 ]);
 const ARCH_X86_HOSTS = ["geo.mirror.pkgbuild.com", "archive.archlinux.org"];
 const ARCH_ARM_HOSTS = ["mirror.archlinuxarm.org", "*.mirror.archlinuxarm.org"];
+const SANDBOX_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+function validateSandboxId(sandboxId: string): string {
+  if (!SANDBOX_ID_RE.test(sandboxId)) {
+    throw new Error("sandboxId must be a canonical sandbox ID");
+  }
+  return encodeURIComponent(sandboxId);
+}
+
+function validateSessionId(sessionId: string): string {
+  if (!SESSION_ID_RE.test(sessionId)) {
+    throw new Error("sessionId must be a canonical P2P session ID");
+  }
+  return encodeURIComponent(sessionId);
+}
 
 function randomHex(bytes: number): string {
   const arr = new Uint8Array(bytes);
@@ -795,14 +821,91 @@ export class RsiboxClient {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new RangeError("port must be an integer from 1 to 65535");
     }
-    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(sandboxId)) {
-      throw new Error("sandboxId must be a canonical sandbox ID");
-    }
+    const sid = validateSandboxId(sandboxId);
     const body: PortConnectionRequest =
       opts?.token !== undefined ? { port, token: opts.token } : { port };
     return this.requestJson<PortConnectionResponse>(
       "POST",
-      `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/port-connections`,
+      `/compute/v1/sandboxes/${sid}/port-connections`,
+      {
+        compute: true,
+        body,
+        timeoutMs: opts?.timeoutMs,
+        signal: opts?.signal,
+        retry: false,
+      },
+    );
+  }
+
+  setSandboxExposedPorts(
+    sandboxId: string,
+    ports: SandboxExposedPort[],
+    signal?: AbortSignal,
+  ): Promise<SandboxResponse> {
+    const sid = validateSandboxId(sandboxId);
+    const body: SetSandboxExposedPortsRequest = { ports };
+    return this.requestJson<SandboxResponse>("PUT", `/compute/v1/sandboxes/${sid}/exposed-ports`, {
+      compute: true,
+      body,
+      signal,
+    });
+  }
+
+  createSandboxP2PSession(
+    sandboxId: string,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<P2PSessionResponse> {
+    const sid = validateSandboxId(sandboxId);
+    return this.requestJson<P2PSessionResponse>(
+      "POST",
+      `/compute/v1/sandboxes/${sid}/p2p-sessions`,
+      {
+        compute: true,
+        body: {},
+        timeoutMs: opts?.timeoutMs ?? Math.max(this.timeoutMs, 25_000),
+        signal: opts?.signal,
+        retry: false,
+      },
+    );
+  }
+
+  connectSandboxP2PSession(
+    sandboxId: string,
+    sessionId: string,
+    clientIce: P2PICEDescription,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<OkResponse> {
+    const sid = validateSandboxId(sandboxId);
+    const sessId = validateSessionId(sessionId);
+    const body: P2PSessionConnectRequest = { client_ice: clientIce };
+    return this.requestJson<OkResponse>(
+      "POST",
+      `/compute/v1/sandboxes/${sid}/p2p-sessions/${sessId}/connect`,
+      {
+        compute: true,
+        body,
+        timeoutMs: opts?.timeoutMs,
+        signal: opts?.signal,
+        retry: false,
+      },
+    );
+  }
+
+  renewSandboxP2PSession(
+    sandboxId: string,
+    sessionId: string,
+    renewToken: string,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<P2PSessionRenewResponse> {
+    const sid = validateSandboxId(sandboxId);
+    const sessId = validateSessionId(sessionId);
+    if (!isValidToken(renewToken)) {
+      throw new Error("renewToken must be a valid opaque renewal token");
+    }
+    const body: P2PSessionRenewRequest = { token: renewToken };
+    return this.requestJson<P2PSessionRenewResponse>(
+      "POST",
+      `/compute/v1/sandboxes/${sid}/p2p-sessions/${sessId}/renew`,
       {
         compute: true,
         body,
@@ -822,9 +925,7 @@ export class RsiboxClient {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new RangeError("port must be an integer from 1 to 65535");
     }
-    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(sandboxId)) {
-      throw new Error("sandboxId must be a canonical sandbox ID");
-    }
+    validateSandboxId(sandboxId);
     const connectTimeoutMs = opts?.connectTimeoutMs ?? 10_000;
     const connection = new SandboxPortConnection(
       (signal) =>

@@ -1194,4 +1194,94 @@ describe("RsiboxClient (TypeScript)", () => {
     );
     assert.equal(netCalls, 2);
   });
+
+  it("manages exposed ports and P2P session signaling endpoints", async (t) => {
+    const clientIce = {
+      ufrag: "cu",
+      pwd: "cp",
+      candidates: ["candidate:1 1 udp 1 203.0.113.1 41000 typ srflx"],
+    };
+    const { client, requests: gwReqs } = await gateway(
+      t,
+      {
+        body: {
+          ...sampleSandbox("sb_1"),
+          exposed_ports: [
+            { port: 8888, name: "jupyter", protocol: "http" },
+            { port: 8000, protocol: "tcp" },
+          ],
+        },
+      },
+      {
+        body: {
+          session_id: "p2p_abc",
+          ice_servers: [{ urls: ["stun:198.51.100.1:3478"] }],
+          node_ice: {
+            ufrag: "nu",
+            pwd: "np",
+            candidates: ["candidate:1 1 udp 1 198.51.100.1 40000 typ srflx"],
+          },
+          tls_cert_sha256: "a".repeat(64),
+          token: "tok_node_1",
+          renew_token: "tok_renew_1",
+          allowed_ports: [8888, 8000],
+          expires_at: "2030-01-01T00:01:00Z",
+          lease_expires_at: "2030-01-01T00:30:00Z",
+        },
+      },
+      { body: { ok: true } },
+      {
+        body: {
+          token: "tok_node_2",
+          renew_token: "tok_renew_2",
+          allowed_ports: [8888],
+          expires_at: "2030-01-01T00:02:00Z",
+          lease_expires_at: "2030-01-01T01:00:00Z",
+        },
+      },
+    );
+
+    const updated = await client.setSandboxExposedPorts("sb_1", [
+      { port: 8888, name: "jupyter", protocol: "http" },
+      { port: 8000, protocol: "tcp" },
+    ]);
+    assert.deepEqual(updated.exposed_ports, [
+      { port: 8888, name: "jupyter", protocol: "http" },
+      { port: 8000, protocol: "tcp" },
+    ]);
+
+    const offer = await client.createSandboxP2PSession("sb_1");
+    assert.equal(offer.session_id, "p2p_abc");
+    assert.deepEqual(offer.allowed_ports, [8888, 8000]);
+
+    const connected = await client.connectSandboxP2PSession("sb_1", "p2p_abc", clientIce);
+    assert.deepEqual(connected, { ok: true });
+
+    const renewed = await client.renewSandboxP2PSession("sb_1", "p2p_abc", "tok_renew_1");
+    assert.equal(renewed.token, "tok_node_2");
+    assert.deepEqual(renewed.allowed_ports, [8888]);
+
+    assert.throws(() => client.setSandboxExposedPorts("../bad", []), /sandboxId/);
+    assert.throws(() => client.connectSandboxP2PSession("sb_1", "../bad", clientIce), /sessionId/);
+    assert.throws(() => client.renewSandboxP2PSession("sb_1", "p2p_abc", "bad\ntoken"), /renewToken/);
+
+    assert.deepEqual(
+      gwReqs.map((r) => [r.method, r.url, JSON.parse(r.body)]),
+      [
+        [
+          "PUT",
+          "/compute/v1/sandboxes/sb_1/exposed-ports",
+          {
+            ports: [
+              { port: 8888, name: "jupyter", protocol: "http" },
+              { port: 8000, protocol: "tcp" },
+            ],
+          },
+        ],
+        ["POST", "/compute/v1/sandboxes/sb_1/p2p-sessions", {}],
+        ["POST", "/compute/v1/sandboxes/sb_1/p2p-sessions/p2p_abc/connect", { client_ice: clientIce }],
+        ["POST", "/compute/v1/sandboxes/sb_1/p2p-sessions/p2p_abc/renew", { token: "tok_renew_1" }],
+      ],
+    );
+  });
 });
