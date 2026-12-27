@@ -527,6 +527,7 @@ func boxCommand(a *app) *cobra.Command {
 		boxDownloadCmd(a),
 		boxNetworkCmd(a),
 		boxPackageSetCmd(a),
+		boxExposeCmd(a),
 		boxPortForwardCmd(a),
 		boxQuiesceCmd(a),
 		boxStopCmd(a),
@@ -548,6 +549,7 @@ func boxCreateCmd(a *app) *cobra.Command {
 		allowHosts                []string
 		ingressPorts              []int
 		ingressCIDRs              []string
+		exposeSpecs               []string
 		s3Mounts                  []string
 		s3Endpoint                string
 		s3Region                  string
@@ -633,6 +635,14 @@ func boxCreateCmd(a *app) *cobra.Command {
 					Ports:      ingressPorts,
 					AllowCidrs: cidrs,
 				}
+			}
+
+			if len(exposeSpecs) > 0 {
+				exposed, err := parseExposeSpecs(exposeSpecs)
+				if err != nil {
+					return err
+				}
+				spec.ExposedPorts = &exposed
 			}
 
 			var (
@@ -739,6 +749,7 @@ func boxCreateCmd(a *app) *cobra.Command {
 	fs.StringArrayVar(&allowHosts, "allow-host", nil, "Allowed egress hostname pattern (repeatable)")
 	fs.IntSliceVar(&ingressPorts, "ingress-port", nil, "Guest loopback TCP port exposed via TLS tunnel (repeatable)")
 	fs.StringArrayVar(&ingressCIDRs, "ingress-allow-cidr", nil, "IPv4 CIDR allowed to access ingress ports (repeatable)")
+	fs.StringArrayVar(&exposeSpecs, "expose", nil, "Expose guest TCP port for direct P2P access: PORT[:NAME][:tcp|http] (repeatable)")
 	fs.StringArrayVar(&s3Mounts, "s3-mount", nil, "Mount an S3 bucket inside the guest via mount-s3: s3://<bucket>[/<prefix>]:<guest_mount_path>[:ro|rw] (repeatable)")
 	fs.StringVar(&s3Endpoint, "s3-endpoint", "", "Custom S3-compatible endpoint URL for --s3-mount (e.g. Cloudflare R2, Aliyun OSS, MinIO)")
 	fs.StringVar(&s3Region, "s3-region", "", "S3 region for --s3-mount (defaults to AWS_REGION / AWS_DEFAULT_REGION)")

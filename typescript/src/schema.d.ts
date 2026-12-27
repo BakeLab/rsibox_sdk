@@ -290,6 +290,80 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/compute/v1/sandboxes/{sandbox_id}/exposed-ports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Replace a sandbox's declared exposed ports
+         * @description Replaces the set of guest TCP ports exposed for direct P2P sessions. Pass an empty ports array to unexpose all ports.
+         */
+        put: operations["setSandboxExposedPorts"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/compute/v1/sandboxes/{sandbox_id}/p2p-sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create a multiplexed P2P ICE+QUIC session for exposed sandbox ports
+         * @description Authorizes a direct P2P ICE+QUIC session to the sandbox's declared exposed_ports. Returns STUN/TURN servers, node ICE offer, pinned node TLS DER SHA-256 fingerprint, single-use capability ticket, and gateway renew_token.
+         */
+        post: operations["createSandboxP2PSession"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/compute/v1/sandboxes/{sandbox_id}/p2p-sessions/{session_id}/connect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Submit the client's ICE description to complete P2P signaling */
+        post: operations["connectSandboxP2PSession"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/compute/v1/sandboxes/{sandbox_id}/p2p-sessions/{session_id}/renew": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Renew a live P2P session ticket with current exposed_ports */
+        post: operations["renewSandboxP2PSession"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/me": {
         parameters: {
             query?: never;
@@ -625,6 +699,7 @@ export interface components {
             allow_gpu_dynamic_allocation?: boolean;
             hardware?: components["schemas"]["HardwareRequest"];
             ingress?: components["schemas"]["SandboxIngress"];
+            exposed_ports?: components["schemas"]["SandboxExposedPort"][];
         };
         CreateSandboxRequest: {
             name?: string;
@@ -651,6 +726,7 @@ export interface components {
             /** Format: int64 */
             expires_ms?: number;
             ingress?: components["schemas"]["SandboxIngress"];
+            exposed_ports?: components["schemas"]["SandboxExposedPort"][];
         };
         SandboxResponse: {
             id: string;
@@ -673,6 +749,7 @@ export interface components {
             allowed_hosts: string[];
             hardware?: components["schemas"]["Hardware"] | null;
             tunnels?: components["schemas"]["SandboxTunnel"][];
+            exposed_ports?: components["schemas"]["SandboxExposedPort"][];
             /** @description Optional placement region identifier (1.4.0+). */
             region?: string | null;
             spec: components["schemas"]["SandboxSpec"];
@@ -810,6 +887,57 @@ export interface components {
              * Format: date-time
              * @description Node-enforced thirty-minute lease. Renew every ten minutes without reconnecting.
              */
+            lease_expires_at: string;
+        };
+        OkResponse: {
+            ok: boolean;
+        };
+        /** @enum {string} */
+        SandboxExposedPortProtocol: "tcp" | "http";
+        SandboxExposedPort: {
+            port: number;
+            name?: string;
+            protocol?: components["schemas"]["SandboxExposedPortProtocol"];
+        };
+        SetSandboxExposedPortsRequest: {
+            ports: components["schemas"]["SandboxExposedPort"][];
+        };
+        P2PICEServer: {
+            urls: string[];
+            username?: string;
+            credential?: string;
+        };
+        P2PICEDescription: {
+            ufrag: string;
+            pwd: string;
+            candidates: string[];
+        };
+        P2PSessionResponse: {
+            session_id: string;
+            ice_servers: components["schemas"]["P2PICEServer"][];
+            node_ice: components["schemas"]["P2PICEDescription"];
+            tls_cert_sha256: string;
+            token: string;
+            renew_token: string;
+            allowed_ports: number[];
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: date-time */
+            lease_expires_at: string;
+        };
+        P2PSessionConnectRequest: {
+            client_ice: components["schemas"]["P2PICEDescription"];
+        };
+        P2PSessionRenewRequest: {
+            token: string;
+        };
+        P2PSessionRenewResponse: {
+            token: string;
+            renew_token: string;
+            allowed_ports: number[];
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: date-time */
             lease_expires_at: string;
         };
         /** @description Requests a short-lived direct-to-node file transfer ticket for a running sandbox. */
@@ -1732,6 +1860,149 @@ export interface operations {
             };
             400: components["responses"]["ComputeError"];
             401: components["responses"]["ComputeError"];
+            403: components["responses"]["ComputeError"];
+            404: components["responses"]["ComputeError"];
+            409: components["responses"]["ComputeError"];
+            500: components["responses"]["ComputeError"];
+        };
+    };
+    setSandboxExposedPorts: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description RSIBox project slug. Defaults to the key's bound project or "default". */
+                "X-Breadboard-Project"?: components["parameters"]["ProjectHeader"];
+            };
+            path: {
+                sandbox_id: components["parameters"]["SandboxID"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetSandboxExposedPortsRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated sandbox with current exposed_ports. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxResponse"];
+                };
+            };
+            400: components["responses"]["ComputeError"];
+            401: components["responses"]["ComputeError"];
+            403: components["responses"]["ComputeError"];
+            404: components["responses"]["ComputeError"];
+            409: components["responses"]["ComputeError"];
+            500: components["responses"]["ComputeError"];
+        };
+    };
+    createSandboxP2PSession: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description RSIBox project slug. Defaults to the key's bound project or "default". */
+                "X-Breadboard-Project"?: components["parameters"]["ProjectHeader"];
+            };
+            path: {
+                sandbox_id: components["parameters"]["SandboxID"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description P2P session offer and capability ticket; never cache. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["P2PSessionResponse"];
+                };
+            };
+            400: components["responses"]["ComputeError"];
+            401: components["responses"]["ComputeError"];
+            402: components["responses"]["ComputeError"];
+            403: components["responses"]["ComputeError"];
+            404: components["responses"]["ComputeError"];
+            409: components["responses"]["ComputeError"];
+            429: components["responses"]["ComputeError"];
+            500: components["responses"]["ComputeError"];
+            504: components["responses"]["ComputeError"];
+        };
+    };
+    connectSandboxP2PSession: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description RSIBox project slug. Defaults to the key's bound project or "default". */
+                "X-Breadboard-Project"?: components["parameters"]["ProjectHeader"];
+            };
+            path: {
+                sandbox_id: components["parameters"]["SandboxID"];
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["P2PSessionConnectRequest"];
+            };
+        };
+        responses: {
+            /** @description Client ICE description delivered to node. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OkResponse"];
+                };
+            };
+            400: components["responses"]["ComputeError"];
+            401: components["responses"]["ComputeError"];
+            402: components["responses"]["ComputeError"];
+            403: components["responses"]["ComputeError"];
+            404: components["responses"]["ComputeError"];
+            409: components["responses"]["ComputeError"];
+            500: components["responses"]["ComputeError"];
+        };
+    };
+    renewSandboxP2PSession: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description RSIBox project slug. Defaults to the key's bound project or "default". */
+                "X-Breadboard-Project"?: components["parameters"]["ProjectHeader"];
+            };
+            path: {
+                sandbox_id: components["parameters"]["SandboxID"];
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["P2PSessionRenewRequest"];
+            };
+        };
+        responses: {
+            /** @description Renewed P2P session ticket reflecting current exposed_ports; never cache. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["P2PSessionRenewResponse"];
+                };
+            };
+            400: components["responses"]["ComputeError"];
+            401: components["responses"]["ComputeError"];
+            402: components["responses"]["ComputeError"];
             403: components["responses"]["ComputeError"];
             404: components["responses"]["ComputeError"];
             409: components["responses"]["ComputeError"];

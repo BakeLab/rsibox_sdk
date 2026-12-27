@@ -39,11 +39,11 @@ const (
 )
 
 var (
-	jupyterTokenRe          = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	jupyterQueryTokenRe     = regexp.MustCompile(`(?i)([?&]token=)([^&\s"']+)`)
-	jupyterKVTokenRe        = regexp.MustCompile(`(?i)(token["']?\s*[:=]\s*["']?)([A-Za-z0-9._-]{8,})`)
-	jupyterAuthHeaderTokRe  = regexp.MustCompile(`(?i)(Authorization:\s*(?:Bearer|token)\s+)(\S+)`)
-	jupyterBrowserOp        = openLocalBrowser
+	jupyterTokenRe         = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	jupyterQueryTokenRe    = regexp.MustCompile(`(?i)([?&]token=)([^&\s"']+)`)
+	jupyterKVTokenRe       = regexp.MustCompile(`(?i)(token["']?\s*[:=]\s*["']?)([A-Za-z0-9._-]{8,})`)
+	jupyterAuthHeaderTokRe = regexp.MustCompile(`(?i)(Authorization:\s*(?:Bearer|token)\s+)(\S+)`)
+	jupyterBrowserOp       = openLocalBrowser
 )
 
 type jupyterReadyPayload struct {
@@ -62,6 +62,7 @@ type jupyterOutput struct {
 	Region     string `json:"region,omitempty"`
 	Workspace  string `json:"workspace"`
 	Mode       string `json:"mode"`
+	Transport  string `json:"transport,omitempty"`
 	Created    bool   `json:"created"`
 	Reused     bool   `json:"reused"`
 }
@@ -89,6 +90,7 @@ func jupyterCommand(a *app) *cobra.Command {
 		noInstall      bool
 		noBrowser      bool
 		asJSON         bool
+		transport      string
 		connectTimeout time.Duration
 	)
 	cmd := &cobra.Command{
@@ -109,6 +111,9 @@ func jupyterCommand(a *app) *cobra.Command {
 			}
 			if connectTimeout <= 0 || connectTimeout > 60*time.Second {
 				return fmt.Errorf("--connect-timeout must be greater than 0 and at most 60s (got %s)", connectTimeout)
+			}
+			if err := validateTransportFlag(transport); err != nil {
+				return err
 			}
 			cleanedWorkspace, err := cleanJupyterAbsPath(workspace, "--workspace")
 			if err != nil {
@@ -174,15 +179,19 @@ func jupyterCommand(a *app) *cobra.Command {
 				if boxName == "" {
 					boxName = "jupyter"
 				}
+				jName := "jupyter"
+				jProto := gen.Http
+				exposedPorts := []gen.SandboxExposedPort{{Port: port, Name: &jName, Protocol: &jProto}}
 				createReq = gen.CreateSandboxRequest{
 					Name: &boxName,
 					Spec: &gen.SandboxSpecRequest{
-						Runtime:     &rt,
-						Network:     &netMode,
-						Life:        &life,
-						Cpu:         &gen.CpuRequest{Vcpus: &cores, MemoryMb: &memMiB},
-						DiskMb:      &diskMiB,
-						Accelerator: acc,
+						Runtime:      &rt,
+						Network:      &netMode,
+						Life:         &life,
+						Cpu:          &gen.CpuRequest{Vcpus: &cores, MemoryMb: &memMiB},
+						DiskMb:       &diskMiB,
+						Accelerator:  acc,
+						ExposedPorts: &exposedPorts,
 					},
 				}
 			}
@@ -258,20 +267,22 @@ func jupyterCommand(a *app) *cobra.Command {
 					box.Id, err, invokedName(), box.Id)
 			}
 
-			fwd, err := c.ConnectSandboxPort(
-				ctx,
-				box.Id,
-				port,
-				rsibox.WithLocalPort(localPort),
-				rsibox.WithConnectTimeout(connectTimeout),
-			)
+			if transport != "private" {
+				jName, jProto := "jupyter", gen.Http
+				if err := ensureSandboxPortsExposed(ctx, c, box, []gen.SandboxExposedPort{{Port: port, Name: &jName, Protocol: &jProto}}); err != nil && transport == "p2p" {
+					return fmt.Errorf("expose jupyter port on %s: %w (sandbox remains running)", box.Id, err)
+				}
+			}
+
+			active, err := openSandboxForwards(ctx, c, box.Id, []portMapping{{localPort, port}}, connectTimeout, transport)
 			if err != nil {
 				return fmt.Errorf("connect jupyter port on %s: %w (sandbox remains running)", box.Id, err)
 			}
-			defer func() { _ = fwd.Close() }()
+			defer func() { _ = active.closeFn() }()
+			fwd := active.items[0]
 
-			baseURL := fwd.URL()
-			wsURL := "ws://" + fwd.Addr()
+			baseURL := fwd.URL
+			wsURL := "ws://" + strings.TrimPrefix(fwd.URL, "http://")
 			browserPath := "/?token=" + ready.Token
 			if labUI {
 				browserPath = "/lab?token=" + ready.Token
@@ -288,11 +299,12 @@ func jupyterCommand(a *app) *cobra.Command {
 				WSURL:      wsURL,
 				BrowserURL: browserURL,
 				Token:      ready.Token,
-				LocalPort:  fwd.Port(),
+				LocalPort:  fwd.LocalPort,
 				RemotePort: port,
 				Region:     region,
 				Workspace:  cleanedWorkspace,
 				Mode:       serverKind,
+				Transport:  active.transport,
 				Created:    created,
 				Reused:     ready.Reused,
 			}
@@ -306,7 +318,7 @@ func jupyterCommand(a *app) *cobra.Command {
 				if ready.Reused {
 					statusMsg = "Jupyter ready (reused existing server)"
 				}
-				_, _ = fmt.Fprintf(diag, "%s on %s (forwarding %s -> %s:%d)\n", statusMsg, box.Id, baseURL, box.Id, port)
+				_, _ = fmt.Fprintf(diag, "%s on %s (forwarding %s -> %s:%d via %s)\n", statusMsg, box.Id, baseURL, box.Id, port, active.transport)
 				if _, err := fmt.Fprintln(cmd.OutOrStdout(), browserURL); err != nil {
 					return err
 				}
@@ -318,11 +330,14 @@ func jupyterCommand(a *app) *cobra.Command {
 				}
 			}
 
-			<-ctx.Done()
-			if err := fwd.Close(); err != nil {
+			select {
+			case <-ctx.Done():
+			case <-active.done:
+			}
+			if err := active.closeFn(); err != nil {
 				return err
 			}
-			if bgErr := fwd.Check(); bgErr != nil {
+			if bgErr := active.checkFn(); bgErr != nil {
 				_, _ = fmt.Fprintf(diag, "warning: last connection error: %v\n", bgErr)
 			}
 			return nil
@@ -347,7 +362,8 @@ func jupyterCommand(a *app) *cobra.Command {
 	fs.BoolVar(&noInstall, "no-install", false, "fail instead of installing Jupyter packages when missing")
 	fs.BoolVar(&noBrowser, "no-browser", false, "print the local Jupyter URL without opening a browser")
 	fs.BoolVar(&asJSON, "json", false, "print connection metadata as a JSON line")
-	fs.DurationVar(&connectTimeout, "connect-timeout", 10*time.Second, "per-connection ticket and TLS handshake timeout (up to 60s)")
+	fs.StringVar(&transport, "transport", "auto", "transport mode: auto, p2p, or private")
+	fs.DurationVar(&connectTimeout, "connect-timeout", 20*time.Second, "per-connection ticket and handshake timeout (up to 60s)")
 	return cmd
 }
 
@@ -395,8 +411,8 @@ func bootstrapRemoteJupyter(
 	user := "root"
 	cwd := "/"
 	env := map[string]string{
-		"HOME":                "/root",
-		"NO_COLOR":            "1",
+		"HOME":                 "/root",
+		"NO_COLOR":             "1",
 		"RSIBOX_JUPYTER_TOKEN": token,
 	}
 	req := gen.ExecSandboxRequest{

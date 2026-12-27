@@ -628,6 +628,158 @@ paths:
         "500":
           $ref: "#/components/responses/ComputeError"
 
+  /compute/v1/sandboxes/{sandbox_id}/exposed-ports:
+    put:
+      tags: [compute]
+      summary: Replace a sandbox's declared exposed ports
+      description: Replaces the set of guest TCP ports exposed for direct P2P sessions. Pass an empty ports array to unexpose all ports.
+      operationId: setSandboxExposedPorts
+      parameters:
+        - $ref: "#/components/parameters/ProjectHeader"
+        - $ref: "#/components/parameters/SandboxID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetSandboxExposedPortsRequest"
+      responses:
+        "200":
+          description: Updated sandbox with current exposed_ports.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxResponse"
+        "400":
+          $ref: "#/components/responses/ComputeError"
+        "401":
+          $ref: "#/components/responses/ComputeError"
+        "403":
+          $ref: "#/components/responses/ComputeError"
+        "404":
+          $ref: "#/components/responses/ComputeError"
+        "409":
+          $ref: "#/components/responses/ComputeError"
+        "500":
+          $ref: "#/components/responses/ComputeError"
+
+  /compute/v1/sandboxes/{sandbox_id}/p2p-sessions:
+    post:
+      tags: [compute]
+      summary: Create a multiplexed P2P ICE+QUIC session for exposed sandbox ports
+      description: Authorizes a direct P2P ICE+QUIC session to the sandbox's declared exposed_ports. Returns STUN/TURN servers, node ICE offer, pinned node TLS DER SHA-256 fingerprint, single-use capability ticket, and gateway renew_token.
+      operationId: createSandboxP2PSession
+      parameters:
+        - $ref: "#/components/parameters/ProjectHeader"
+        - $ref: "#/components/parameters/SandboxID"
+      responses:
+        "200":
+          description: P2P session offer and capability ticket; never cache.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/P2PSessionResponse"
+        "400":
+          $ref: "#/components/responses/ComputeError"
+        "401":
+          $ref: "#/components/responses/ComputeError"
+        "402":
+          $ref: "#/components/responses/ComputeError"
+        "403":
+          $ref: "#/components/responses/ComputeError"
+        "404":
+          $ref: "#/components/responses/ComputeError"
+        "409":
+          $ref: "#/components/responses/ComputeError"
+        "429":
+          $ref: "#/components/responses/ComputeError"
+        "500":
+          $ref: "#/components/responses/ComputeError"
+        "504":
+          $ref: "#/components/responses/ComputeError"
+
+  /compute/v1/sandboxes/{sandbox_id}/p2p-sessions/{session_id}/connect:
+    post:
+      tags: [compute]
+      summary: Submit the client's ICE description to complete P2P signaling
+      operationId: connectSandboxP2PSession
+      parameters:
+        - $ref: "#/components/parameters/ProjectHeader"
+        - $ref: "#/components/parameters/SandboxID"
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/P2PSessionConnectRequest"
+      responses:
+        "200":
+          description: Client ICE description delivered to node.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        "400":
+          $ref: "#/components/responses/ComputeError"
+        "401":
+          $ref: "#/components/responses/ComputeError"
+        "402":
+          $ref: "#/components/responses/ComputeError"
+        "403":
+          $ref: "#/components/responses/ComputeError"
+        "404":
+          $ref: "#/components/responses/ComputeError"
+        "409":
+          $ref: "#/components/responses/ComputeError"
+        "500":
+          $ref: "#/components/responses/ComputeError"
+
+  /compute/v1/sandboxes/{sandbox_id}/p2p-sessions/{session_id}/renew:
+    post:
+      tags: [compute]
+      summary: Renew a live P2P session ticket with current exposed_ports
+      operationId: renewSandboxP2PSession
+      parameters:
+        - $ref: "#/components/parameters/ProjectHeader"
+        - $ref: "#/components/parameters/SandboxID"
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/P2PSessionRenewRequest"
+      responses:
+        "200":
+          description: Renewed P2P session ticket reflecting current exposed_ports; never cache.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/P2PSessionRenewResponse"
+        "400":
+          $ref: "#/components/responses/ComputeError"
+        "401":
+          $ref: "#/components/responses/ComputeError"
+        "402":
+          $ref: "#/components/responses/ComputeError"
+        "403":
+          $ref: "#/components/responses/ComputeError"
+        "404":
+          $ref: "#/components/responses/ComputeError"
+        "409":
+          $ref: "#/components/responses/ComputeError"
+        "500":
+          $ref: "#/components/responses/ComputeError"
+
   # ── Discovery (/v1/*) ───────────────────────────────────────────────────────
 
 
@@ -1286,6 +1438,11 @@ components:
           $ref: '#/components/schemas/HardwareRequest'
         ingress:
           $ref: '#/components/schemas/SandboxIngress'
+        exposed_ports:
+          type: array
+          maxItems: 16
+          items:
+            $ref: '#/components/schemas/SandboxExposedPort'
 
     CreateSandboxRequest:
       type: object
@@ -1340,6 +1497,11 @@ components:
           format: int64
         ingress:
           $ref: '#/components/schemas/SandboxIngress'
+        exposed_ports:
+          type: array
+          maxItems: 16
+          items:
+            $ref: '#/components/schemas/SandboxExposedPort'
 
     SandboxResponse:
       type: object
@@ -1403,6 +1565,11 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/SandboxTunnel'
+        exposed_ports:
+          type: array
+          maxItems: 16
+          items:
+            $ref: '#/components/schemas/SandboxExposedPort'
         region:
           type: string
           nullable: true
@@ -1697,6 +1864,168 @@ components:
           type: string
           format: date-time
           description: Node-enforced thirty-minute lease. Renew every ten minutes without reconnecting.
+
+    OkResponse:
+      type: object
+      additionalProperties: false
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+
+    SandboxExposedPortProtocol:
+      type: string
+      enum: [tcp, http]
+
+    SandboxExposedPort:
+      type: object
+      additionalProperties: false
+      required: [port]
+      properties:
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        name:
+          type: string
+          pattern: '^[a-z0-9][a-z0-9._-]{0,31}$'
+        protocol:
+          $ref: '#/components/schemas/SandboxExposedPortProtocol'
+
+    SetSandboxExposedPortsRequest:
+      type: object
+      additionalProperties: false
+      required: [ports]
+      properties:
+        ports:
+          type: array
+          maxItems: 16
+          items:
+            $ref: '#/components/schemas/SandboxExposedPort'
+
+    P2PICEServer:
+      type: object
+      additionalProperties: false
+      required: [urls]
+      properties:
+        urls:
+          type: array
+          minItems: 1
+          maxItems: 8
+          items:
+            type: string
+        username:
+          type: string
+        credential:
+          type: string
+
+    P2PICEDescription:
+      type: object
+      additionalProperties: false
+      required: [ufrag, pwd, candidates]
+      properties:
+        ufrag:
+          type: string
+          minLength: 1
+          maxLength: 256
+        pwd:
+          type: string
+          minLength: 1
+          maxLength: 256
+        candidates:
+          type: array
+          minItems: 1
+          maxItems: 128
+          items:
+            type: string
+            maxLength: 512
+
+    P2PSessionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - session_id
+        - ice_servers
+        - node_ice
+        - tls_cert_sha256
+        - token
+        - renew_token
+        - allowed_ports
+        - expires_at
+        - lease_expires_at
+      properties:
+        session_id:
+          type: string
+        ice_servers:
+          type: array
+          maxItems: 16
+          items:
+            $ref: '#/components/schemas/P2PICEServer'
+        node_ice:
+          $ref: '#/components/schemas/P2PICEDescription'
+        tls_cert_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        token:
+          type: string
+        renew_token:
+          type: string
+        allowed_ports:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items:
+            type: integer
+            minimum: 1
+            maximum: 65535
+        expires_at:
+          type: string
+          format: date-time
+        lease_expires_at:
+          type: string
+          format: date-time
+
+    P2PSessionConnectRequest:
+      type: object
+      additionalProperties: false
+      required: [client_ice]
+      properties:
+        client_ice:
+          $ref: '#/components/schemas/P2PICEDescription'
+
+    P2PSessionRenewRequest:
+      type: object
+      additionalProperties: false
+      required: [token]
+      properties:
+        token:
+          type: string
+          minLength: 1
+          maxLength: 8192
+
+    P2PSessionRenewResponse:
+      type: object
+      additionalProperties: false
+      required: [token, renew_token, allowed_ports, expires_at, lease_expires_at]
+      properties:
+        token:
+          type: string
+        renew_token:
+          type: string
+        allowed_ports:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items:
+            type: integer
+            minimum: 1
+            maximum: 65535
+        expires_at:
+          type: string
+          format: date-time
+        lease_expires_at:
+          type: string
+          format: date-time
 
     DirectFileTransferRequest:
       type: object

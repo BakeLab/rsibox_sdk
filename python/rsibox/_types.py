@@ -129,6 +129,7 @@ class SandboxSpecRequest(TypedDict):
     allow_gpu_dynamic_allocation: NotRequired[bool]
     hardware: NotRequired[HardwareRequest]
     ingress: NotRequired[SandboxIngress]
+    exposed_ports: NotRequired[list[SandboxExposedPort]]
 
 
 class CreateSandboxRequest(TypedDict):
@@ -154,6 +155,7 @@ class SandboxSpec(TypedDict):
     allow_gpu_dynamic_allocation: NotRequired[bool]
     expires_ms: NotRequired[int]
     ingress: NotRequired[SandboxIngress]
+    exposed_ports: NotRequired[list[SandboxExposedPort]]
 
 
 class SandboxResponse(TypedDict):
@@ -172,6 +174,7 @@ class SandboxResponse(TypedDict):
     allowed_hosts: list[str]
     hardware: NotRequired[Hardware | None]
     tunnels: NotRequired[list[SandboxTunnel]]
+    exposed_ports: NotRequired[list[SandboxExposedPort]]
     region: NotRequired[str | None]
     spec: SandboxSpec
 
@@ -303,6 +306,65 @@ class PortConnectionResponse(TypedDict):
     expires_at: str
     connection_id: str
     renew_token: str
+    lease_expires_at: str
+
+
+class OkResponse(TypedDict):
+    ok: bool
+
+
+class SandboxExposedPortProtocol(StrEnum):
+    tcp = "tcp"
+    http = "http"
+
+
+class SandboxExposedPort(TypedDict):
+    port: int
+    name: NotRequired[str]
+    protocol: NotRequired[SandboxExposedPortProtocol]
+
+
+class SetSandboxExposedPortsRequest(TypedDict):
+    ports: list[SandboxExposedPort]
+
+
+class P2PICEServer(TypedDict):
+    urls: list[str]
+    username: NotRequired[str]
+    credential: NotRequired[str]
+
+
+class P2PICEDescription(TypedDict):
+    ufrag: str
+    pwd: str
+    candidates: list[str]
+
+
+class P2PSessionResponse(TypedDict):
+    session_id: str
+    ice_servers: list[P2PICEServer]
+    node_ice: P2PICEDescription
+    tls_cert_sha256: str
+    token: str
+    renew_token: str
+    allowed_ports: list[int]
+    expires_at: str
+    lease_expires_at: str
+
+
+class P2PSessionConnectRequest(TypedDict):
+    client_ice: P2PICEDescription
+
+
+class P2PSessionRenewRequest(TypedDict):
+    token: str
+
+
+class P2PSessionRenewResponse(TypedDict):
+    token: str
+    renew_token: str
+    allowed_ports: list[int]
+    expires_at: str
     lease_expires_at: str
 
 
@@ -674,6 +736,16 @@ __all__ = [
     "FileDownloadReceipt",
     "PortConnectionRequest",
     "PortConnectionResponse",
+    "OkResponse",
+    "SandboxExposedPortProtocol",
+    "SandboxExposedPort",
+    "SetSandboxExposedPortsRequest",
+    "P2PICEServer",
+    "P2PICEDescription",
+    "P2PSessionResponse",
+    "P2PSessionConnectRequest",
+    "P2PSessionRenewRequest",
+    "P2PSessionRenewResponse",
     "DirectFileTransferRequest",
     "DirectFileTransferResponse",
     "UserSummary",
