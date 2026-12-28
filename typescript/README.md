@@ -50,3 +50,4 @@ conn.check();
 - Each incoming local TCP connection mints a fresh single-use ticket through the authenticated gateway and verifies the node's TLS leaf certificate pin before sending it.
 - Active stream leases renew automatically in the background without reconnecting. Call `conn.check()` to surface the latest background stream or renewal error.
 - Closing `conn` or `client` stops forwarding and closes active streams without stopping the sandbox.
+- To declare or update exposed ports on a running sandbox, use `client.setSandboxExposedPorts(sandboxId, ports)` (and use `rsibox box port-forward` for multi-port local forwarding).

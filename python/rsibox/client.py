@@ -1,4 +1,4 @@
-"""HTTP/2-enabled synchronous client (httpx[http2]) for the RSIBox 1.6.0 public API."""
+"""HTTP/2-enabled synchronous client (httpx[http2]) for the RSIBox 1.7.0 public API."""
 
 from __future__ import annotations
 
@@ -455,7 +455,7 @@ def _stream_multipart_download(
 
 
 class RsiboxClient:
-    """Synchronous HTTP/2-enabled client for the RSIBox 1.6.0 public API."""
+    """Synchronous HTTP/2-enabled client for the RSIBox 1.7.0 public API."""
 
     def __init__(
         self,

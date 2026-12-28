@@ -2,6 +2,18 @@
 
 All notable user-facing changes to the RSIBox SDK and CLI are documented here.
 
+## [1.7.0] - 2026-12-28
+
+### New Features
+
+- **User-declared port exposure (`exposed_ports`)**: Added `exposed_ports` on sandbox create (`--expose PORT[:NAME][:tcp|http]`) and dynamic updates (`PUT /compute/v1/sandboxes/{id}/exposed-ports`, `rsibox box expose`) across OpenAPI, Go, Python, TypeScript SDKs, and the `rsibox` CLI (#42, #43).
+- **Multi-port `box port-forward` & `rsibox jupyter`**: Upgraded `rsibox box port-forward` to forward multiple ports at once (with optional `--expose`) and added `rsibox jupyter` for one-command local Jupyter access (#37, #39, #42).
+- **Cross-SDK port forwarding parity**: Added exposed-port management and local port connection helpers across the Go, Python, and TypeScript SDKs (#38, #43).
+
+### Security & Reliability
+
+- **Cross-SDK hardening**: Hardened TypeScript port-forwarding socket/server lifecycle, loopback validation, Go/Python retry & header-bound enforcement, Jupyter bootstrap hardening, and OpenAPI schema hygiene (#40, #41).
+
 ## [1.6.0] - 2026-12-25
 
 ### New Features
