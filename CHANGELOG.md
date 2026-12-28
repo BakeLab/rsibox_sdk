@@ -2,6 +2,18 @@
 
 All notable user-facing changes to the RSIBox SDK and CLI are documented here.
 
+## [1.7.0] - 2026-12-28
+
+### New Features
+
+- **Direct multiplexed P2P port exposure (`exposed_ports`)**: Added user-declared `exposed_ports` on sandbox create (`--expose PORT[:NAME][:tcp|http]`), dynamic port updates (`PUT /compute/v1/sandboxes/{id}/exposed-ports`, `rsibox box expose`), and pure-Go ICE+QUIC P2P sessions with certificate pinning and automatic TURN/TLS fallback (#42).
+- **Multi-port `box port-forward` & zero-VPN `rsibox jupyter`**: Upgraded `rsibox box port-forward` to multiplex multiple ports over a single P2P QUIC session (`--transport auto|p2p|private`, `--expose`) and `rsibox jupyter` to automatically expose and forward Jupyter over P2P (#37, #39, #42).
+- **Python & TypeScript SDK parity**: Added `set_sandbox_exposed_ports` / `create_sandbox_p2p_session` / `connect_sandbox_p2p_session` / `renew_sandbox_p2p_session` (and TypeScript camelCase equivalents + private port connection contexts) across all three SDKs (#38, #43).
+
+### Security & Reliability
+
+- **Cross-SDK hardening**: Hardened TypeScript port-forwarding socket/server lifecycle, `:443`/IPv6 ticket parsing, strict IPv4 loopback checks, Go/Python retry & header-bound enforcement, canonical `jupyter_remote.sh` bootstrap security (`umask 077`, atomic token swap, proxy-bypass health probes), and OpenAPI 3.0.3 schema hygiene (#40, #41).
+
 ## [1.6.0] - 2026-12-25
 
 ### New Features

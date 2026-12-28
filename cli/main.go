@@ -21,7 +21,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var version = "1.6.0"
+var version = "1.7.0"
 
 const (
 	rsiboxSkillURL      = "https://rsibox.ai/skill.md"

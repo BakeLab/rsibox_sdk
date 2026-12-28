@@ -56,12 +56,13 @@ rsibox doctor                # Verify configuration, auth, API health, and proje
 rsibox project list          # List accessible projects
 rsibox project offers        # Inspect available GPU models, accelerator architectures, and limits
 
-rsibox box create --gpu rtx5080:1 --cores 4 --memory 16GiB --disk 50GiB
+rsibox box create --gpu rtx5080:1 --cores 4 --memory 16GiB --disk 50GiB --expose 8888:jupyter:http --expose 8000:api:http
 rsibox box create --gpu class=cuda,arch=sm120:1 --cores 4 --memory 16GiB --disk 50GiB
 rsibox box ls
 rsibox box exec <BOX_ID> -- nvidia-smi
-rsibox box port-forward <BOX_ID> 8080          # Forward 127.0.0.1:8080 -> <BOX_ID>:8080
-rsibox jupyter                                 # Create a sandbox, start Jupyter, and forward locally
+rsibox box expose <BOX_ID> 8888:jupyter:http 6006:tensorboard:http
+rsibox box port-forward <BOX_ID> 8888 8000     # Multiplex multiple ports over ONE P2P QUIC session
+rsibox jupyter                                 # Create a sandbox, start Jupyter, and forward locally via P2P
 rsibox jupyter <BOX_ID> --lab                  # Attach to an existing sandbox with JupyterLab UI
 ```
 
@@ -90,17 +91,23 @@ Both the CLI and SDK resolve credentials in the same order:
 2. **Bearer token**: explicit option → `RSIBOX_API_KEY` → `~/.config/rsibox/session-<sha256(origin)>.json`
 3. **Project slug**: explicit option / `--project` → `RSIBOX_PROJECT` → `~/.config/rsibox/project-<sha256(scope)>.json`
 
-### Private sandbox port forwarding & Jupyter
+### Direct P2P & private sandbox port forwarding and Jupyter
 
-Private port forwarding creates a loopback listener on `127.0.0.1` for an
-authorized sandbox TCP port using an authenticated, certificate-pinned direct
-node connection. It works with both `network=gateway` and `network=none` and
-does not expose public ingress or relay traffic through the control plane.
+`rsibox box port-forward` and `rsibox jupyter` create local `127.0.0.1` loopback
+listeners for sandbox TCP/HTTP ports over an authenticated, certificate-pinned
+direct P2P ICE+QUIC session (with automatic TURN/TLS fallback when behind strict
+NAT/firewalls), or fall back to private direct node connections when targeting
+older gateways. Both work with `network=gateway` and `network=none` and never
+relay traffic through the control plane.
 
 ```bash
-rsibox box port-forward <BOX_ID> 8080          # Bind 127.0.0.1:8080 -> <BOX_ID>:8080
-rsibox box port-forward <BOX_ID> 0:8888        # Bind an ephemeral local port
-rsibox jupyter                                 # Create a Linux sandbox and launch Jupyter
+rsibox box create --network none --expose 8888:jupyter:http --expose 8000:api:http
+rsibox box expose <BOX_ID>                     # View exposed ports
+rsibox box expose <BOX_ID> 8888:jupyter:http   # Dynamically update exposed ports
+rsibox box expose <BOX_ID> --clear             # Unexpose all ports
+rsibox box port-forward <BOX_ID> 8888 8000     # Multiplex multiple ports over ONE P2P QUIC session
+rsibox box port-forward <BOX_ID> 0:8888 --expose
+rsibox jupyter                                 # Create a Linux sandbox and launch Jupyter via P2P
 rsibox jupyter <BOX_ID> --lab                  # Attach with JupyterLab UI
 ```
 

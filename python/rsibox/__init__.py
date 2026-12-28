@@ -1,4 +1,4 @@
-"""Official Python SDK for the RSIBox 1.6.0 public API."""
+"""Official Python SDK for the RSIBox 1.7.0 public API."""
 
 from __future__ import annotations
 
