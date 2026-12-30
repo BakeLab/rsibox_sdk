@@ -90,7 +90,7 @@ func TestVolumesCLIAndBoxVolumeMount(t *testing.T) {
 	if !strings.Contains(rmOut, "Deleted volume vol_0123456789abcdef0123") {
 		t.Fatalf("unexpected rm output:\n%s", rmOut)
 	}
-	run("create", "--name", "train", "--no-wait",
+	run("box", "create", "--name", "train", "--no-wait",
 		"--volume", "vol_0123456789abcdef0123:/workspace",
 		"--volume", "vol_fedcba9876543210fedc:/models:ro")
 	if len(gotBoxMounts) != 2 || gotBoxMounts[0]["mount_path"] != "/workspace" || gotBoxMounts[1]["read_only"] != true {
