@@ -122,6 +122,7 @@ class SandboxVolumeMount(TypedDict):
     volume_id: str
     mount_path: str
     read_only: NotRequired[bool]
+    shared_rw: NotRequired[bool]
 
 
 class SandboxSpecRequest(TypedDict):
