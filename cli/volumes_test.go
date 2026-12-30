@@ -311,7 +311,7 @@ func TestBoxCreateWithVolumeMounts(t *testing.T) {
 	out, _, err := runCLI(t, "box", "create",
 		"--no-wait",
 		"--volume", "vol_0123456789abcdef0123:/workspace",
-		"--mount", "vol_fedcba9876543210fedc:/models:ro",
+		"--volume", "vol_fedcba9876543210fedc:/models:ro",
 	)
 	if err != nil {
 		t.Fatalf("box create --volume: %v (out=%s)", err, out)

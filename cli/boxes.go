@@ -583,7 +583,6 @@ func boxCreateCmd(a *app) *cobra.Command {
 		ingressCIDRs              []string
 		exposeSpecs               []string
 		volumeMounts              []string
-		mountSpecs                []string
 		s3Mounts                  []string
 		s3Endpoint                string
 		s3Region                  string
@@ -679,11 +678,9 @@ func boxCreateCmd(a *app) *cobra.Command {
 				spec.ExposedPorts = &exposed
 			}
 
-			allVolumeMounts := make([]string, 0, len(volumeMounts)+len(mountSpecs))
-			allVolumeMounts = append(allVolumeMounts, volumeMounts...)
-			allVolumeMounts = append(allVolumeMounts, mountSpecs...)
-			if len(allVolumeMounts) > 0 {
-				parsedVolumes := make([]gen.SandboxVolumeMount, 0, len(allVolumeMounts))
+			if len(volumeMounts) > 0 {
+				parsedVolumes := make([]gen.SandboxVolumeMount, 0, len(volumeMounts))
+				allVolumeMounts := volumeMounts
 				seenVolIDs := make(map[string]struct{}, len(allVolumeMounts))
 				seenPaths := make(map[string]struct{}, len(allVolumeMounts))
 				for _, raw := range allVolumeMounts {
@@ -810,7 +807,6 @@ func boxCreateCmd(a *app) *cobra.Command {
 	fs.StringArrayVar(&ingressCIDRs, "ingress-allow-cidr", nil, "IPv4 CIDR allowed to access ingress ports (repeatable)")
 	fs.StringArrayVar(&exposeSpecs, "expose", nil, "Expose guest TCP port for direct P2P access: PORT[:NAME][:tcp|http] (repeatable)")
 	fs.StringArrayVar(&volumeMounts, "volume", nil, "Mount a persistent regional volume inside the guest: VOLUME_ID:MOUNT_PATH[:ro|rw] (repeatable)")
-	fs.StringArrayVar(&mountSpecs, "mount", nil, "Alias for --volume")
 	fs.StringArrayVar(&s3Mounts, "s3-mount", nil, "Mount an S3 bucket inside the guest via mount-s3: s3://<bucket>[/<prefix>]:<guest_mount_path>[:ro|rw] (repeatable)")
 	fs.StringVar(&s3Endpoint, "s3-endpoint", "", "Custom S3-compatible endpoint URL for --s3-mount (e.g. Cloudflare R2, Aliyun OSS, MinIO)")
 	fs.StringVar(&s3Region, "s3-region", "", "S3 region for --s3-mount (defaults to AWS_REGION / AWS_DEFAULT_REGION)")
