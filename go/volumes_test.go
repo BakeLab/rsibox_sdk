@@ -41,7 +41,7 @@ func TestVolumeOperationsAndPublicBoundary(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c, err := New(Config{BaseURL: srv.URL, APIKey: "rsi_test", Project: "research"})
+	c, err := NewClient(WithBaseURL(srv.URL), WithAPIKey("rsi_test"), WithProject("research"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -63,11 +63,13 @@ func TestVolumesCLIAndBoxVolumeMount(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	t.Setenv("RSIBOX_API_URL", srv.URL)
+	t.Setenv("RSIBOX_API_KEY", "rsi_test")
 	run := func(args ...string) string {
 		t.Helper()
-		out, err := runCLI(t, srv.URL, "rsi_test", args...)
+		out, stderr, err := runCLI(t, args...)
 		if err != nil {
-			t.Fatalf("%v failed: %v (out=%s)", args, err, out)
+			t.Fatalf("%v failed: %v (out=%s stderr=%s)", args, err, out, stderr)
 		}
 		return out
 	}
