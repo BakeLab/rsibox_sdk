@@ -118,6 +118,12 @@ class SandboxTunnel(TypedDict):
     tls_port: int
 
 
+class SandboxVolumeMount(TypedDict):
+    volume_id: str
+    mount_path: str
+    read_only: NotRequired[bool]
+
+
 class SandboxSpecRequest(TypedDict):
     runtime: NotRequired[SandboxRuntime]
     cpu: NotRequired[CpuRequest]
@@ -130,6 +136,7 @@ class SandboxSpecRequest(TypedDict):
     hardware: NotRequired[HardwareRequest]
     ingress: NotRequired[SandboxIngress]
     exposed_ports: NotRequired[list[SandboxExposedPort]]
+    volume_mounts: NotRequired[list[SandboxVolumeMount]]
 
 
 class CreateSandboxRequest(TypedDict):
@@ -156,6 +163,7 @@ class SandboxSpec(TypedDict):
     expires_ms: NotRequired[int]
     ingress: NotRequired[SandboxIngress]
     exposed_ports: NotRequired[list[SandboxExposedPort]]
+    volume_mounts: NotRequired[list[SandboxVolumeMount]]
 
 
 class SandboxResponse(TypedDict):
@@ -712,6 +720,7 @@ __all__ = [
     "Hardware",
     "SandboxIngress",
     "SandboxTunnel",
+    "SandboxVolumeMount",
     "SandboxSpecRequest",
     "CreateSandboxRequest",
     "SandboxCpuSpec",

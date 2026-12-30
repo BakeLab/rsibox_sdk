@@ -685,6 +685,14 @@ export interface components {
             host: string;
             tls_port: number;
         };
+        SandboxVolumeMount: {
+            /** @description Persistent regional volume ID (e.g. vol_...). */
+            volume_id: string;
+            /** @description Clean non-root absolute mount path inside the guest (e.g. /workspace). */
+            mount_path: string;
+            /** @description Mount the volume read-only inside the guest. */
+            read_only?: boolean;
+        };
         SandboxSpecRequest: {
             runtime?: components["schemas"]["SandboxRuntime"];
             cpu?: components["schemas"]["CpuRequest"];
@@ -700,6 +708,7 @@ export interface components {
             hardware?: components["schemas"]["HardwareRequest"];
             ingress?: components["schemas"]["SandboxIngress"];
             exposed_ports?: components["schemas"]["SandboxExposedPort"][];
+            volume_mounts?: components["schemas"]["SandboxVolumeMount"][];
         };
         CreateSandboxRequest: {
             name?: string;
@@ -727,6 +736,7 @@ export interface components {
             expires_ms?: number;
             ingress?: components["schemas"]["SandboxIngress"];
             exposed_ports?: components["schemas"]["SandboxExposedPort"][];
+            volume_mounts?: components["schemas"]["SandboxVolumeMount"][];
         };
         SandboxResponse: {
             id: string;

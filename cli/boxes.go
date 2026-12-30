@@ -276,7 +276,39 @@ type s3MountOptions struct {
 var (
 	s3BucketPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 	s3RegionPattern = regexp.MustCompile(`^[a-zA-Z0-9-]+$`)
+	volumeIDPattern = regexp.MustCompile(`^vol_[A-Za-z0-9]{8,48}$`)
 )
+
+func parseVolumeMountSpec(raw string) (gen.SandboxVolumeMount, error) {
+	s := strings.TrimSpace(raw)
+	parts := strings.Split(s, ":")
+	if len(parts) < 2 || len(parts) > 3 {
+		return gen.SandboxVolumeMount{}, fmt.Errorf("invalid --volume %q (expected VOLUME_ID:MOUNT_PATH[:ro|rw])", raw)
+	}
+	volID := strings.TrimSpace(parts[0])
+	if !volumeIDPattern.MatchString(volID) {
+		return gen.SandboxVolumeMount{}, fmt.Errorf("invalid volume ID %q in --volume %q (expected vol_...)", volID, raw)
+	}
+	mountPath, err := validateGuestAbsPath(strings.TrimSpace(parts[1]), "--volume mount path")
+	if err != nil {
+		return gen.SandboxVolumeMount{}, err
+	}
+	mount := gen.SandboxVolumeMount{
+		VolumeId:  volID,
+		MountPath: mountPath,
+	}
+	if len(parts) == 3 {
+		switch strings.TrimSpace(parts[2]) {
+		case "ro":
+			mount.ReadOnly = rsibox.Ptr(true)
+		case "rw":
+			// Default is read-write.
+		default:
+			return gen.SandboxVolumeMount{}, fmt.Errorf("invalid --volume mode %q in %q (expected ro or rw)", parts[2], raw)
+		}
+	}
+	return mount, nil
+}
 
 func hasUnsafeShellChars(s string) bool {
 	for i := 0; i < len(s); i++ {
@@ -550,6 +582,7 @@ func boxCreateCmd(a *app) *cobra.Command {
 		ingressPorts              []int
 		ingressCIDRs              []string
 		exposeSpecs               []string
+		volumeMounts              []string
 		s3Mounts                  []string
 		s3Endpoint                string
 		s3Region                  string
@@ -643,6 +676,29 @@ func boxCreateCmd(a *app) *cobra.Command {
 					return err
 				}
 				spec.ExposedPorts = &exposed
+			}
+
+			if len(volumeMounts) > 0 {
+				parsedVolumes := make([]gen.SandboxVolumeMount, 0, len(volumeMounts))
+				allVolumeMounts := volumeMounts
+				seenVolIDs := make(map[string]struct{}, len(allVolumeMounts))
+				seenPaths := make(map[string]struct{}, len(allVolumeMounts))
+				for _, raw := range allVolumeMounts {
+					m, err := parseVolumeMountSpec(raw)
+					if err != nil {
+						return err
+					}
+					if _, dup := seenVolIDs[m.VolumeId]; dup {
+						return fmt.Errorf("duplicate --volume ID %q", m.VolumeId)
+					}
+					if _, dup := seenPaths[m.MountPath]; dup {
+						return fmt.Errorf("duplicate --volume mount path %q", m.MountPath)
+					}
+					seenVolIDs[m.VolumeId] = struct{}{}
+					seenPaths[m.MountPath] = struct{}{}
+					parsedVolumes = append(parsedVolumes, m)
+				}
+				spec.VolumeMounts = &parsedVolumes
 			}
 
 			var (
@@ -750,6 +806,7 @@ func boxCreateCmd(a *app) *cobra.Command {
 	fs.IntSliceVar(&ingressPorts, "ingress-port", nil, "Guest loopback TCP port exposed via TLS tunnel (repeatable)")
 	fs.StringArrayVar(&ingressCIDRs, "ingress-allow-cidr", nil, "IPv4 CIDR allowed to access ingress ports (repeatable)")
 	fs.StringArrayVar(&exposeSpecs, "expose", nil, "Expose guest TCP port for direct P2P access: PORT[:NAME][:tcp|http] (repeatable)")
+	fs.StringArrayVar(&volumeMounts, "volume", nil, "Mount a persistent regional volume inside the guest: VOLUME_ID:MOUNT_PATH[:ro|rw] (repeatable)")
 	fs.StringArrayVar(&s3Mounts, "s3-mount", nil, "Mount an S3 bucket inside the guest via mount-s3: s3://<bucket>[/<prefix>]:<guest_mount_path>[:ro|rw] (repeatable)")
 	fs.StringVar(&s3Endpoint, "s3-endpoint", "", "Custom S3-compatible endpoint URL for --s3-mount (e.g. Cloudflare R2, Aliyun OSS, MinIO)")
 	fs.StringVar(&s3Region, "s3-region", "", "S3 region for --s3-mount (defaults to AWS_REGION / AWS_DEFAULT_REGION)")
