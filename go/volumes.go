@@ -2,12 +2,13 @@ package rsibox
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
 )
 
-// ── Volumes (/v1/volumes*) — 4 operations ───────────────────────────────────
+// ── Volumes (/v1/volumes*) — 5 operations ───────────────────────────────────
 
 // VolumeAttachment describes an active sandbox mount of a persistent regional volume.
 type VolumeAttachment struct {
@@ -42,6 +43,12 @@ type CreateVolumeRequest struct {
 	Region   string `json:"region,omitempty"`
 	ReadOnly *bool  `json:"read_only,omitempty"`
 	Project  string `json:"project,omitempty"`
+}
+
+// ResizeVolumeRequest is the request body for PATCH /v1/volumes/{id}.
+type ResizeVolumeRequest struct {
+	SizeGiB int    `json:"size_gib"`
+	Project string `json:"project,omitempty"`
 }
 
 // DeleteVolumeResponse is returned by DELETE /v1/volumes/{id}.
@@ -87,6 +94,23 @@ func (c *Client) GetVolume(ctx context.Context, volumeID, projectSlug string) (V
 	var out Volume
 	path := "/v1/volumes/" + url.PathEscape(volumeID)
 	err := c.doJSON(ctx, http.MethodGet, path, c.projectQuery(projectSlug), nil, &out, false, "", 0)
+	return out, err
+}
+
+// ResizeVolume calls PATCH /v1/volumes/{volume_id}.
+func (c *Client) ResizeVolume(ctx context.Context, volumeID string, req ResizeVolumeRequest) (Volume, error) {
+	if err := validatePathSegment(volumeID, "volume_id"); err != nil {
+		return Volume{}, err
+	}
+	if req.SizeGiB < 1 {
+		return Volume{}, errors.New("size_gib must be >= 1")
+	}
+	if strings.TrimSpace(req.Project) == "" && c.project != "" {
+		req.Project = c.project
+	}
+	var out Volume
+	path := "/v1/volumes/" + url.PathEscape(volumeID)
+	err := c.doJSONWithRetry(ctx, http.MethodPatch, path, c.projectQuery(req.Project), req, &out, false, "", 0, false)
 	return out, err
 }
 

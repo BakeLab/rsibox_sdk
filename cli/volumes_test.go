@@ -46,6 +46,27 @@ func TestVolumesCLIAndBoxVolumeMount(t *testing.T) {
 			_, _ = w.Write([]byte(`{"items":[{"id":"vol_0123456789abcdef0123","name":"exp-data","size_gib":100,"region":"us-west","state":"ready","created_ms":1700000000000,"attachments":[{"mount_path":"/workspace","read_only":false,"attached_ms":1700000005000}]}]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123":
 			_, _ = w.Write([]byte(`{"id":"vol_0123456789abcdef0123","name":"exp-data","size_gib":100,"region":"us-west","state":"ready","created_ms":1700000000000,"attachments":[{"mount_path":"/workspace","read_only":false,"attached_ms":1700000005000}]}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123":
+			var body struct {
+				SizeGiB int    `json:"size_gib"`
+				Project string `json:"project"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode resize body: %v", err)
+			}
+			if body.Project != "research" {
+				t.Fatalf("expected project=research, got %q", body.Project)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         "vol_0123456789abcdef0123",
+				"name":       "exp-data",
+				"size_gib":   body.SizeGiB,
+				"region":     "us-west",
+				"state":      "ready",
+				"generation": 2,
+				"created_ms": 1700000000000,
+				"updated_ms": 1700001000000,
+			})
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123":
 			_, _ = w.Write([]byte(`{"ok":true,"id":"vol_0123456789abcdef0123","released_ms":1700003600000}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes":
@@ -85,6 +106,18 @@ func TestVolumesCLIAndBoxVolumeMount(t *testing.T) {
 	getOut := run("--project", "research", "volumes", "get", "vol_0123456789abcdef0123")
 	if !strings.Contains(getOut, "MOUNT_PATH") || !strings.Contains(getOut, "/workspace") {
 		t.Fatalf("unexpected get output:\n%s", getOut)
+	}
+	resizeOut := run("--project", "research", "volumes", "resize", "vol_0123456789abcdef0123", "--size", "200GiB")
+	if !strings.Contains(resizeOut, "vol_0123456789abcdef0123") || !strings.Contains(resizeOut, "200 GiB") {
+		t.Fatalf("unexpected resize output:\n%s", resizeOut)
+	}
+	resizeJSONOut := run("--project", "research", "volumes", "resize", "vol_0123456789abcdef0123", "--size", "1TiB", "--json")
+	var resized map[string]any
+	if err := json.Unmarshal([]byte(resizeJSONOut), &resized); err != nil || resized["size_gib"] != float64(1024) {
+		t.Fatalf("unexpected resize --json output:\n%s (err=%v)", resizeJSONOut, err)
+	}
+	if _, _, err := runCLI(t, "--project", "research", "volumes", "resize", "vol_0123456789abcdef0123", "--size", "0"); err == nil {
+		t.Fatal("expected error for invalid resize --size 0")
 	}
 	rmOut := run("--project", "research", "volumes", "rm", "vol_0123456789abcdef0123")
 	if !strings.Contains(rmOut, "Deleted volume vol_0123456789abcdef0123") {

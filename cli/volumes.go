@@ -79,7 +79,7 @@ func volumesCommand(a *app) *cobra.Command {
 	root := &cobra.Command{
 		Use:     "volumes",
 		Aliases: []string{"volume", "vol"},
-		Short:   "Create, list, inspect, and delete persistent regional volumes",
+		Short:   "Create, list, inspect, resize, and delete persistent regional volumes",
 	}
 
 	var listJSON bool
@@ -183,6 +183,38 @@ func volumesCommand(a *app) *cobra.Command {
 	}
 	getCmd.Flags().BoolVar(&getJSON, "json", false, "Output JSON")
 
+	var resizeSize string
+	var resizeJSON bool
+	resizeCmd := &cobra.Command{
+		Use:   "resize <VOLUME_ID>",
+		Short: "Resize a persistent regional volume",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			sizeGiB, err := parseVolumeSizeGiB(resizeSize)
+			if err != nil {
+				return err
+			}
+			c, err := a.client()
+			if err != nil {
+				return err
+			}
+			vol, err := c.ResizeVolume(cmd.Context(), args[0], rsibox.ResizeVolumeRequest{
+				SizeGiB: sizeGiB,
+				Project: a.project,
+			})
+			if err != nil {
+				return err
+			}
+			if resizeJSON {
+				return writeJSON(cmd.OutOrStdout(), vol)
+			}
+			return printVolumeSummary(cmd.OutOrStdout(), vol)
+		},
+	}
+	resizeCmd.Flags().StringVar(&resizeSize, "size", "", "New volume size in GiB, e.g. 200, 200GiB, or 1TiB (required)")
+	resizeCmd.Flags().BoolVar(&resizeJSON, "json", false, "Output JSON")
+	_ = resizeCmd.MarkFlagRequired("size")
+
 	var deleteJSON bool
 	deleteCmd := &cobra.Command{
 		Use:     "delete <VOLUME_ID>",
@@ -207,6 +239,6 @@ func volumesCommand(a *app) *cobra.Command {
 	}
 	deleteCmd.Flags().BoolVar(&deleteJSON, "json", false, "Output JSON")
 
-	root.AddCommand(listCmd, createCmd, getCmd, deleteCmd)
+	root.AddCommand(listCmd, createCmd, getCmd, resizeCmd, deleteCmd)
 	return root
 }
