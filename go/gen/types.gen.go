@@ -790,6 +790,7 @@ type SandboxSpec struct {
 	Life                      *string               `json:"life,omitempty"`
 	Network                   SandboxNetworkMode    `json:"network"`
 	Runtime                   SandboxRuntime        `json:"runtime"`
+	VolumeMounts              *[]SandboxVolumeMount `json:"volume_mounts,omitempty"`
 }
 
 // SandboxSpecRequest defines model for SandboxSpecRequest.
@@ -806,9 +807,10 @@ type SandboxSpecRequest struct {
 	Ingress                   *SandboxIngress       `json:"ingress,omitempty"`
 
 	// Life Lifetime from first running state (e.g. 30m, 2h, 7d).
-	Life    *string             `json:"life,omitempty"`
-	Network *SandboxNetworkMode `json:"network,omitempty"`
-	Runtime *SandboxRuntime     `json:"runtime,omitempty"`
+	Life         *string               `json:"life,omitempty"`
+	Network      *SandboxNetworkMode   `json:"network,omitempty"`
+	Runtime      *SandboxRuntime       `json:"runtime,omitempty"`
+	VolumeMounts *[]SandboxVolumeMount `json:"volume_mounts,omitempty"`
 }
 
 // SandboxStopResponse defines model for SandboxStopResponse.
@@ -822,6 +824,18 @@ type SandboxTunnel struct {
 	Host    string `json:"host"`
 	Port    int    `json:"port"`
 	TlsPort int    `json:"tls_port"`
+}
+
+// SandboxVolumeMount defines model for SandboxVolumeMount.
+type SandboxVolumeMount struct {
+	// MountPath Clean non-root absolute mount path inside the guest (e.g. /workspace).
+	MountPath string `json:"mount_path"`
+
+	// ReadOnly Mount the volume read-only inside the guest.
+	ReadOnly *bool `json:"read_only,omitempty"`
+
+	// VolumeId Persistent regional volume ID (e.g. vol_...).
+	VolumeId string `json:"volume_id"`
 }
 
 // SetNodeProjectsRequest defines model for SetNodeProjectsRequest.

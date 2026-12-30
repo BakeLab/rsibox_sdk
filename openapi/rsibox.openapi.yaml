@@ -1409,6 +1409,20 @@ components:
         tls_port:
           type: integer
 
+    SandboxVolumeMount:
+      type: object
+      required: [volume_id, mount_path]
+      properties:
+        volume_id:
+          type: string
+          description: Persistent regional volume ID (e.g. vol_...).
+        mount_path:
+          type: string
+          description: Clean non-root absolute mount path inside the guest (e.g. /workspace).
+        read_only:
+          type: boolean
+          description: Mount the volume read-only inside the guest.
+
     SandboxSpecRequest:
       type: object
       properties:
@@ -1443,6 +1457,11 @@ components:
           maxItems: 16
           items:
             $ref: '#/components/schemas/SandboxExposedPort'
+        volume_mounts:
+          type: array
+          maxItems: 8
+          items:
+            $ref: '#/components/schemas/SandboxVolumeMount'
 
     CreateSandboxRequest:
       type: object
@@ -1502,6 +1521,11 @@ components:
           maxItems: 16
           items:
             $ref: '#/components/schemas/SandboxExposedPort'
+        volume_mounts:
+          type: array
+          maxItems: 8
+          items:
+            $ref: '#/components/schemas/SandboxVolumeMount'
 
     SandboxResponse:
       type: object
