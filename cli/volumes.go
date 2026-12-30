@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -12,49 +11,35 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const (
-	minVolumeSizeGiB = 1
-	maxVolumeSizeGiB = 1_048_576
-)
-
-var (
-	volumeNameRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$`)
-	volumeRegionRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
-)
+const maxVolumeSizeGiB = 1_048_576
 
 func parseVolumeSizeGiB(raw string) (int, error) {
 	s := strings.TrimSpace(raw)
-	if s == "" {
-		return 0, errors.New("--size is required (e.g. 100 or 100GiB)")
-	}
 	i := 0
 	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
 		i++
 	}
 	if i == 0 {
-		return 0, fmt.Errorf("invalid --size %q (expected positive integer GiB such as 100, 100GiB, or 1TiB)", raw)
+		return 0, fmt.Errorf("invalid --size %q (expected e.g. 100, 100GiB, or 1TiB)", raw)
 	}
 	n, err := strconv.Atoi(s[:i])
 	if err != nil || n < 1 {
-		return 0, fmt.Errorf("invalid --size %q (expected positive integer GiB between %d and %d)", raw, minVolumeSizeGiB, maxVolumeSizeGiB)
+		return 0, fmt.Errorf("invalid --size %q", raw)
 	}
-	unit := strings.ToLower(strings.TrimSpace(s[i:]))
-	var gib int
-	switch unit {
+	switch strings.ToLower(strings.TrimSpace(s[i:])) {
 	case "", "g", "gib":
-		gib = n
 	case "t", "tib":
 		if n > maxVolumeSizeGiB/1024 {
 			return 0, fmt.Errorf("--size %q exceeds maximum of %d GiB", raw, maxVolumeSizeGiB)
 		}
-		gib = n * 1024
+		n *= 1024
 	default:
-		return 0, fmt.Errorf("unsupported unit %q in --size %q (expected integer GiB, GiB, or TiB)", unit, raw)
+		return 0, fmt.Errorf("unsupported unit in --size %q (use GiB or TiB)", raw)
 	}
-	if gib < minVolumeSizeGiB || gib > maxVolumeSizeGiB {
-		return 0, fmt.Errorf("--size must be between %d and %d GiB", minVolumeSizeGiB, maxVolumeSizeGiB)
+	if n > maxVolumeSizeGiB {
+		return 0, fmt.Errorf("--size must be between 1 and %d GiB", maxVolumeSizeGiB)
 	}
-	return gib, nil
+	return n, nil
 }
 
 func formatVolumeMode(readOnly bool) string {
@@ -62,19 +47,6 @@ func formatVolumeMode(readOnly bool) string {
 		return "ro"
 	}
 	return "rw"
-}
-
-func formatVolumeAttachments(atts []rsibox.VolumeAttachment) string {
-	if len(atts) == 0 {
-		return ""
-	}
-	ids := make([]string, 0, len(atts))
-	for _, att := range atts {
-		if att.SandboxID != "" {
-			ids = append(ids, att.SandboxID)
-		}
-	}
-	return strings.Join(ids, ",")
 }
 
 func printVolumeSummary(w io.Writer, vol rsibox.Volume) error {
@@ -87,30 +59,20 @@ func printVolumeSummary(w io.Writer, vol rsibox.Volume) error {
 		{"state", dash(vol.State)},
 		{"created_at", formatUnixMs(vol.CreatedMs)},
 	}
-	if vol.UpdatedMs > 0 {
-		pairs = append(pairs, [2]string{"updated_at", formatUnixMs(vol.UpdatedMs)})
-	}
 	if err := writeKeyValues(w, pairs); err != nil {
 		return err
 	}
-	if len(vol.Attachments) > 0 {
-		if _, err := fmt.Fprintln(w); err != nil {
-			return err
-		}
-		rows := make([][]string, 0, len(vol.Attachments))
-		for _, att := range vol.Attachments {
-			rows = append(rows, []string{
-				att.SandboxID,
-				att.MountPath,
-				formatVolumeMode(att.ReadOnly),
-				formatUnixMs(att.AttachedMs),
-			})
-		}
-		if err := writeTable(w, []string{"SANDBOX", "MOUNT_PATH", "MODE", "ATTACHED_AT"}, rows); err != nil {
-			return err
-		}
+	if len(vol.Attachments) == 0 {
+		return nil
 	}
-	return nil
+	if _, err := fmt.Fprintln(w); err != nil {
+		return err
+	}
+	rows := make([][]string, 0, len(vol.Attachments))
+	for _, att := range vol.Attachments {
+		rows = append(rows, []string{att.MountPath, formatVolumeMode(att.ReadOnly), formatUnixMs(att.AttachedMs)})
+	}
+	return writeTable(w, []string{"MOUNT_PATH", "MODE", "ATTACHED_AT"}, rows)
 }
 
 func volumesCommand(a *app) *cobra.Command {
@@ -124,7 +86,7 @@ func volumesCommand(a *app) *cobra.Command {
 	listCmd := &cobra.Command{
 		Use:     "list",
 		Aliases: []string{"ls"},
-		Short:   "List persistent regional volumes in the current project",
+		Short:   "List persistent regional volumes",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			c, err := a.client()
@@ -138,35 +100,28 @@ func volumesCommand(a *app) *cobra.Command {
 			if listJSON {
 				return writeJSON(cmd.OutOrStdout(), res)
 			}
-			out := cmd.OutOrStdout()
 			if len(res.Items) == 0 {
-				_, err := fmt.Fprintln(out, "No volumes found")
+				_, err := fmt.Fprintln(cmd.OutOrStdout(), "No volumes found")
 				return err
 			}
 			rows := make([][]string, 0, len(res.Items))
 			for _, v := range res.Items {
+				mounts := make([]string, 0, len(v.Attachments))
+				for _, att := range v.Attachments {
+					mounts = append(mounts, att.MountPath)
+				}
 				rows = append(rows, []string{
-					v.ID,
-					dash(derefStr(v.Name)),
-					fmt.Sprintf("%d GiB", v.SizeGiB),
-					dash(derefStr(v.Region)),
-					formatVolumeMode(v.ReadOnly),
-					dash(v.State),
-					dash(formatVolumeAttachments(v.Attachments)),
+					v.ID, dash(derefStr(v.Name)), fmt.Sprintf("%d GiB", v.SizeGiB),
+					dash(derefStr(v.Region)), formatVolumeMode(v.ReadOnly), dash(v.State), dash(strings.Join(mounts, ",")),
 				})
 			}
-			return writeTable(out, []string{"ID", "NAME", "SIZE", "REGION", "MODE", "STATE", "ATTACHED"}, rows)
+			return writeTable(cmd.OutOrStdout(), []string{"ID", "NAME", "SIZE", "REGION", "MODE", "STATE", "MOUNTS"}, rows)
 		},
 	}
-	listCmd.Flags().BoolVar(&listJSON, "json", false, "Output volumes as JSON")
+	listCmd.Flags().BoolVar(&listJSON, "json", false, "Output JSON")
 
-	var (
-		createName     string
-		createSize     string
-		createRegion   string
-		createReadOnly bool
-		createJSON     bool
-	)
+	var createName, createSize, createRegion string
+	var createReadOnly, createJSON bool
 	createCmd := &cobra.Command{
 		Use:   "create",
 		Short: "Create a persistent regional volume",
@@ -176,28 +131,15 @@ func volumesCommand(a *app) *cobra.Command {
 			if name == "" {
 				return errors.New("--name is required")
 			}
-			if !volumeNameRe.MatchString(name) {
-				return fmt.Errorf("invalid --name %q (must start with alphanumeric and contain only letters, digits, ., _, - up to 63 chars)", createName)
-			}
 			sizeGiB, err := parseVolumeSizeGiB(createSize)
 			if err != nil {
 				return err
 			}
-			region := strings.TrimSpace(createRegion)
-			if region != "" && !volumeRegionRe.MatchString(region) {
-				return fmt.Errorf("invalid --region %q (expected lowercase letters, digits, and dashes up to 32 chars)", createRegion)
-			}
-
 			c, err := a.client()
 			if err != nil {
 				return err
 			}
-			req := rsibox.CreateVolumeRequest{
-				Name:    name,
-				SizeGiB: sizeGiB,
-				Region:  region,
-				Project: a.project,
-			}
+			req := rsibox.CreateVolumeRequest{Name: name, SizeGiB: sizeGiB, Region: strings.TrimSpace(createRegion), Project: a.project}
 			if createReadOnly {
 				req.ReadOnly = rsibox.Ptr(true)
 			}
@@ -215,14 +157,14 @@ func volumesCommand(a *app) *cobra.Command {
 	createCmd.Flags().StringVar(&createSize, "size", "", "Volume size in GiB, e.g. 100, 100GiB, or 1TiB (required)")
 	createCmd.Flags().StringVar(&createRegion, "region", "", "Target region (optional)")
 	createCmd.Flags().BoolVar(&createReadOnly, "read-only", false, "Create volume in read-only mode")
-	createCmd.Flags().BoolVar(&createJSON, "json", false, "Output volume as JSON")
+	createCmd.Flags().BoolVar(&createJSON, "json", false, "Output JSON")
 	_ = createCmd.MarkFlagRequired("name")
 	_ = createCmd.MarkFlagRequired("size")
 
 	var getJSON bool
 	getCmd := &cobra.Command{
 		Use:   "get <VOLUME_ID>",
-		Short: "Inspect a persistent regional volume and its attachments",
+		Short: "Inspect a persistent regional volume",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := a.client()
@@ -239,12 +181,12 @@ func volumesCommand(a *app) *cobra.Command {
 			return printVolumeSummary(cmd.OutOrStdout(), vol)
 		},
 	}
-	getCmd.Flags().BoolVar(&getJSON, "json", false, "Output volume details as JSON")
+	getCmd.Flags().BoolVar(&getJSON, "json", false, "Output JSON")
 
 	var deleteJSON bool
 	deleteCmd := &cobra.Command{
 		Use:     "delete <VOLUME_ID>",
-		Aliases: []string{"rm", "remove"},
+		Aliases: []string{"rm"},
 		Short:   "Delete an unattached persistent regional volume",
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -263,7 +205,7 @@ func volumesCommand(a *app) *cobra.Command {
 			return err
 		},
 	}
-	deleteCmd.Flags().BoolVar(&deleteJSON, "json", false, "Output response as JSON")
+	deleteCmd.Flags().BoolVar(&deleteJSON, "json", false, "Output JSON")
 
 	root.AddCommand(listCmd, createCmd, getCmd, deleteCmd)
 	return root

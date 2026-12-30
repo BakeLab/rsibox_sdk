@@ -11,11 +11,8 @@ import (
 
 // VolumeAttachment describes an active sandbox mount of a persistent regional volume.
 type VolumeAttachment struct {
-	VolumeID   string `json:"volume_id"`
-	SandboxID  string `json:"sandbox_id"`
 	MountPath  string `json:"mount_path"`
 	ReadOnly   bool   `json:"read_only"`
-	Generation int64  `json:"generation,omitempty"`
 	AttachedMs int64  `json:"attached_ms,omitempty"`
 }
 
