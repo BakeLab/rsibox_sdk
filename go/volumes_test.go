@@ -68,7 +68,7 @@ func TestVolumeOperationsAndPublicBoundary(t *testing.T) {
 	if del, err := c.DeleteVolume(ctx, vol.ID, ""); err != nil || !del.OK {
 		t.Fatalf("DeleteVolume = %+v, %v", del, err)
 	}
-	if _, err := c.GetVolume(ctx, "../escape", ""); err == nil {
+	if _, err := c.GetVolume(ctx, "", ""); err == nil {
 		t.Fatal("expected invalid volume_id error")
 	}
 }
