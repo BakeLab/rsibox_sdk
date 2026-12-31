@@ -144,8 +144,15 @@ func TestVolumeProjectDriveAndFileOperations(t *testing.T) {
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"id":"vol_drive0123456789abcd","name":"project-drive","kind":"project_drive","size_gib":200,"used_bytes":1048576,"available_bytes":214747316224,"state":"ready","created_ms":1700000000000}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/volumes/vol_drive0123456789abcd/files":
+			p := r.URL.Query().Get("path")
+			if strings.HasPrefix(p, "/") {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"path must be relative"}`))
+				return
+			}
 			if r.URL.Query().Get("download") == "1" {
-				if r.URL.Query().Get("path") == "missing.bin" {
+				if p == "missing.bin" {
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusNotFound)
 					_, _ = w.Write([]byte(`{"error":"file not found"}`))
@@ -156,13 +163,23 @@ func TestVolumeProjectDriveAndFileOperations(t *testing.T) {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			if r.URL.Query().Get("path") != "datasets" {
-				t.Fatalf("unexpected list path %q", r.URL.Query().Get("path"))
+			if p != "datasets" {
+				t.Fatalf("unexpected list path %q", p)
 			}
-			_, _ = w.Write([]byte(`{"path":"datasets","items":[{"name":"a.parquet","type":"file","size":4096,"mtime_ms":1700000001000}]}`))
+			_, _ = w.Write([]byte(`{"path":"datasets","entries":[{"name":"a.parquet","type":"file","size":4096,"mtime_ms":1700000001000}],"truncated":false}`))
 		case r.Method == http.MethodPut && r.URL.Path == "/v1/volumes/vol_drive0123456789abcd/files":
 			w.Header().Set("Content-Type", "application/json")
 			q := r.URL.Query()
+			if strings.HasPrefix(q.Get("path"), "/") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"path must be relative"}`))
+				return
+			}
+			if inm := q.Get("if_none_match"); inm != "" && inm != "*" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"if_none_match must be *"}`))
+				return
+			}
 			if q.Get("path") == "datasets/existing.bin" && q.Get("if_none_match") == "*" {
 				w.WriteHeader(http.StatusPreconditionFailed)
 				_, _ = w.Write([]byte(`{"error":"destination already exists"}`))
@@ -197,10 +214,20 @@ func TestVolumeProjectDriveAndFileOperations(t *testing.T) {
 				Path string `json:"path"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			if strings.HasPrefix(body.Path, "/") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"path must be relative"}`))
+				return
+			}
 			gotMkdirPath = body.Path
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1/volumes/vol_drive0123456789abcd/files":
 			w.Header().Set("Content-Type", "application/json")
+			if strings.HasPrefix(r.URL.Query().Get("path"), "/") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"path must be relative"}`))
+				return
+			}
 			gotDeleteCalls = append(gotDeleteCalls, r.URL.Query().Get("path")+":"+r.URL.Query().Get("recursive"))
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		default:
@@ -222,7 +249,7 @@ func TestVolumeProjectDriveAndFileOperations(t *testing.T) {
 	}
 
 	listed, err := c.ListVolumeFiles(ctx, volID, "datasets")
-	if err != nil || listed.Path != "datasets" || len(listed.Items) != 1 || listed.Items[0].Name != "a.parquet" {
+	if err != nil || listed.Path != "datasets" || len(listed.Entries) != 1 || listed.Entries[0].Name != "a.parquet" {
 		t.Fatalf("ListVolumeFiles = %+v, %v", listed, err)
 	}
 
@@ -333,5 +360,140 @@ func TestVolumeProjectDriveAndFileOperations(t *testing.T) {
 	}
 	if _, err := c.UploadVolumeFileWithOptions(ctx, volID, "a", 0, bytes.NewReader(nil), UploadVolumeFileOptions{ExpectedMtimeMs: -1}); err == nil {
 		t.Fatal("expected error for negative expected_mtime_ms")
+	}
+}
+
+func TestVolumeFilePathNormalization(t *testing.T) {
+	var (
+		gotListPaths     []string
+		gotMkdirPaths    []string
+		gotUploadPaths   []string
+		gotDownloadPaths []string
+		gotDeletePaths   []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123/files":
+			p := r.URL.Query().Get("path")
+			if strings.HasPrefix(p, "/") {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"path must be relative"}`))
+				return
+			}
+			if r.URL.Query().Get("download") == "1" {
+				gotDownloadPaths = append(gotDownloadPaths, p)
+				w.Header().Set("Content-Type", "application/octet-stream")
+				_, _ = w.Write([]byte("ok"))
+				return
+			}
+			gotListPaths = append(gotListPaths, p)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"path":      p,
+				"entries":   []map[string]any{{"name": "data.txt", "type": "file", "size": 2, "mtime_ms": 1700000000000}},
+				"truncated": false,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123/mkdir":
+			var body struct {
+				Path string `json:"path"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasPrefix(body.Path, "/") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"path must be relative"}`))
+				return
+			}
+			gotMkdirPaths = append(gotMkdirPaths, body.Path)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123/files":
+			q := r.URL.Query()
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasPrefix(q.Get("path"), "/") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"path must be relative"}`))
+				return
+			}
+			if inm := q.Get("if_none_match"); inm != "" && inm != "*" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"if_none_match must be *"}`))
+				return
+			}
+			gotUploadPaths = append(gotUploadPaths, q.Get("path"))
+			_, _ = io.Copy(io.Discard, r.Body)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123/files":
+			w.Header().Set("Content-Type", "application/json")
+			p := r.URL.Query().Get("path")
+			if strings.HasPrefix(p, "/") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"path must be relative"}`))
+				return
+			}
+			gotDeletePaths = append(gotDeletePaths, p)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(WithBaseURL(srv.URL), WithAPIKey("rsi_test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	volID := "vol_0123456789abcdef0123"
+
+	if res, err := c.ListVolumeFiles(ctx, volID, "/"); err != nil || res.Path != "." || len(res.Entries) != 1 {
+		t.Fatalf("ListVolumeFiles('/') = %+v, %v", res, err)
+	}
+	if res, err := c.ListVolumeFiles(ctx, volID, ""); err != nil || res.Path != "." {
+		t.Fatalf("ListVolumeFiles('') = %+v, %v", res, err)
+	}
+	if res, err := c.ListVolumeFiles(ctx, volID, "/runs"); err != nil || res.Path != "runs" {
+		t.Fatalf("ListVolumeFiles('/runs') = %+v, %v", res, err)
+	}
+	if strings.Join(gotListPaths, ",") != ".,.,runs" {
+		t.Fatalf("gotListPaths = %v, want [., ., runs]", gotListPaths)
+	}
+
+	if err := c.MkdirVolume(ctx, volID, "/runs/data.txt"); err != nil {
+		t.Fatalf("MkdirVolume: %v", err)
+	}
+	if strings.Join(gotMkdirPaths, ",") != "runs/data.txt" {
+		t.Fatalf("gotMkdirPaths = %v, want [runs/data.txt]", gotMkdirPaths)
+	}
+
+	if _, err := c.UploadVolumeFile(ctx, volID, "/runs/data.txt", 0, bytes.NewReader([]byte("hi"))); err != nil {
+		t.Fatalf("UploadVolumeFile: %v", err)
+	}
+	if strings.Join(gotUploadPaths, ",") != "runs/data.txt" {
+		t.Fatalf("gotUploadPaths = %v, want [runs/data.txt]", gotUploadPaths)
+	}
+
+	rc, err := c.DownloadVolumeFile(ctx, volID, "/runs/data.txt")
+	if err != nil {
+		t.Fatalf("DownloadVolumeFile: %v", err)
+	}
+	_ = rc.Close()
+	if strings.Join(gotDownloadPaths, ",") != "runs/data.txt" {
+		t.Fatalf("gotDownloadPaths = %v, want [runs/data.txt]", gotDownloadPaths)
+	}
+
+	if err := c.DeleteVolumeFile(ctx, volID, "/runs/data.txt", false); err != nil {
+		t.Fatalf("DeleteVolumeFile: %v", err)
+	}
+	if strings.Join(gotDeletePaths, ",") != "runs/data.txt" {
+		t.Fatalf("gotDeletePaths = %v, want [runs/data.txt]", gotDeletePaths)
+	}
+
+	// Leading-slash-only path is rejected for non-list operations, and traversal segments are preserved untouched.
+	if err := c.MkdirVolume(ctx, volID, "/"); err == nil {
+		t.Fatal("expected error for MkdirVolume('/')")
+	}
+	if got := normalizeVolumeRelPath("../escape", false); got != "../escape" {
+		t.Fatalf("normalizeVolumeRelPath('../escape') = %q, want '../escape'", got)
 	}
 }

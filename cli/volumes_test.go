@@ -105,16 +105,40 @@ func TestVolumesCLIAndBoxVolumeMount(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"ok":true,"id":"vol_0123456789abcdef0123","released_ms":1700003600000}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123/files":
+			p := r.URL.Query().Get("path")
+			if strings.HasPrefix(p, "/") {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"path must be relative"}`))
+				return
+			}
 			if r.URL.Query().Get("download") == "1" {
 				w.Header().Set("Content-Type", "application/octet-stream")
 				_, _ = w.Write([]byte("hello volume drive"))
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"path":"data","items":[{"name":"train.csv","type":"file","size":2048,"mtime_ms":1700000000000},{"name":"checkpoints","type":"dir","mtime_ms":1700000000000}]}`))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"path": p,
+				"entries": []map[string]any{
+					{"name": "train.csv", "type": "file", "size": 2048, "mtime_ms": 1700000000000},
+					{"name": "checkpoints", "type": "dir", "mtime_ms": 1700000000000},
+				},
+				"truncated": false,
+			})
 		case r.Method == http.MethodPut && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123/files":
 			w.Header().Set("Content-Type", "application/json")
 			q := r.URL.Query()
+			if strings.HasPrefix(q.Get("path"), "/") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"path must be relative"}`))
+				return
+			}
+			if inm := q.Get("if_none_match"); inm != "" && inm != "*" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"if_none_match must be *"}`))
+				return
+			}
 			gotIfNoneMatch = append(gotIfNoneMatch, q.Get("if_none_match"))
 			if q.Get("path") == "data/existing.txt" && q.Get("if_none_match") == "*" {
 				w.WriteHeader(http.StatusPreconditionFailed)
@@ -130,11 +154,22 @@ func TestVolumesCLIAndBoxVolumeMount(t *testing.T) {
 				Path string `json:"path"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			if strings.HasPrefix(body.Path, "/") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"path must be relative"}`))
+				return
+			}
 			gotMkdirPath = body.Path
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123/files":
 			w.Header().Set("Content-Type", "application/json")
-			gotDeleteFile = r.URL.Query().Get("path")
+			p := r.URL.Query().Get("path")
+			if strings.HasPrefix(p, "/") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"path must be relative"}`))
+				return
+			}
+			gotDeleteFile = p
 			gotDeleteRec = r.URL.Query().Get("recursive")
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes":
@@ -211,10 +246,13 @@ func TestVolumesCLIAndBoxVolumeMount(t *testing.T) {
 	if !strings.Contains(lsOut, "train.csv") || !strings.Contains(lsOut, "checkpoints") {
 		t.Fatalf("unexpected storage files ls output:\n%s", lsOut)
 	}
+	if rootLsOut := run("--project", "research", "storage", "files", "ls", "vol_0123456789abcdef0123", "/"); !strings.Contains(rootLsOut, "train.csv") {
+		t.Fatalf("unexpected storage files ls / output:\n%s", rootLsOut)
+	}
 	if aliasOut := run("--project", "research", "volumes", "file", "ls", "vol_0123456789abcdef0123", "data"); !strings.Contains(aliasOut, "train.csv") {
 		t.Fatalf("unexpected volumes file ls output:\n%s", aliasOut)
 	}
-	run("--project", "research", "storage", "files", "mkdir", "vol_0123456789abcdef0123", "data/sub")
+	run("--project", "research", "storage", "files", "mkdir", "vol_0123456789abcdef0123", "/data/sub")
 	if gotMkdirPath != "data/sub" {
 		t.Fatalf("mkdir path = %q, want data/sub", gotMkdirPath)
 	}
