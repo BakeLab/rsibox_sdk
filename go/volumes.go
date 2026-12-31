@@ -3,6 +3,8 @@ package rsibox
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -92,6 +94,31 @@ type VolumeFileWriteResponse struct {
 	Offset int64  `json:"offset,omitempty"`
 	Bytes  int64  `json:"bytes,omitempty"`
 	Size   int64  `json:"size,omitempty"`
+}
+
+// UploadVolumeFileOptions configures optional staging and precondition parameters
+// for PUT /v1/volumes/{volume_id}/files.
+type UploadVolumeFileOptions struct {
+	// UploadID identifies a staged multi-chunk upload session. When non-empty,
+	// intermediate chunks are staged (Final=false -> final=0) and atomically
+	// promoted to the destination path when Final=true (final=1).
+	UploadID string
+	// Final marks the final chunk of a staged upload session (only sent when UploadID != "").
+	Final bool
+	// IfNoneMatch sets the if_none_match query parameter (e.g. "*" to fail with 412
+	// Precondition Failed if the destination already exists).
+	IfNoneMatch string
+	// ExpectedMtimeMs sets the expected_mtime_ms query parameter for optimistic
+	// concurrency checks (ignored when 0).
+	ExpectedMtimeMs int64
+}
+
+func generateVolumeUploadID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
 }
 
 func (c *Client) projectQuery(explicit string) url.Values {
@@ -222,6 +249,12 @@ func (c *Client) DownloadVolumeFile(ctx context.Context, volumeID, relPath strin
 
 // UploadVolumeFile calls PUT /v1/volumes/{volume_id}/files?path=<relPath>&offset=<offset>.
 func (c *Client) UploadVolumeFile(ctx context.Context, volumeID, relPath string, offset int64, r io.Reader) (VolumeFileWriteResponse, error) {
+	return c.UploadVolumeFileWithOptions(ctx, volumeID, relPath, offset, r, UploadVolumeFileOptions{})
+}
+
+// UploadVolumeFileWithOptions calls PUT /v1/volumes/{volume_id}/files with optional
+// staging (upload_id + final) and precondition (if_none_match, expected_mtime_ms) parameters.
+func (c *Client) UploadVolumeFileWithOptions(ctx context.Context, volumeID, relPath string, offset int64, r io.Reader, opts UploadVolumeFileOptions) (VolumeFileWriteResponse, error) {
 	if err := validatePathSegment(volumeID, "volume_id"); err != nil {
 		return VolumeFileWriteResponse{}, err
 	}
@@ -231,10 +264,28 @@ func (c *Client) UploadVolumeFile(ctx context.Context, volumeID, relPath string,
 	if offset < 0 {
 		return VolumeFileWriteResponse{}, errors.New("offset must be >= 0")
 	}
-	q := c.volumeQuery(map[string]string{
+	if opts.ExpectedMtimeMs < 0 {
+		return VolumeFileWriteResponse{}, errors.New("expected_mtime_ms must be >= 0")
+	}
+	params := map[string]string{
 		"path":   relPath,
 		"offset": strconv.FormatInt(offset, 10),
-	})
+	}
+	if uploadID := strings.TrimSpace(opts.UploadID); uploadID != "" {
+		params["upload_id"] = uploadID
+		if opts.Final {
+			params["final"] = "1"
+		} else {
+			params["final"] = "0"
+		}
+	}
+	if ifNoneMatch := strings.TrimSpace(opts.IfNoneMatch); ifNoneMatch != "" {
+		params["if_none_match"] = ifNoneMatch
+	}
+	if opts.ExpectedMtimeMs > 0 {
+		params["expected_mtime_ms"] = strconv.FormatInt(opts.ExpectedMtimeMs, 10)
+	}
+	q := c.volumeQuery(params)
 	target := c.baseURL + "/v1/volumes/" + url.PathEscape(volumeID) + "/files?" + q.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, target, r)
 	if err != nil {
@@ -264,36 +315,88 @@ func (c *Client) UploadVolumeFile(ctx context.Context, volumeID, relPath string,
 }
 
 // UploadVolumeFileChunked streams r to relPath in chunks of at most chunkSize bytes
-// (defaults to VolumeFileChunkSize = 32 MiB when chunkSize <= 0) using offset-based PUTs.
+// (defaults to VolumeFileChunkSize = 32 MiB when chunkSize <= 0). Multi-chunk uploads
+// automatically generate a random upload_id and stage chunks (final=0) until the final
+// chunk (final=1) atomically promotes the file.
 func (c *Client) UploadVolumeFileChunked(ctx context.Context, volumeID, relPath string, r io.Reader, chunkSize int64) (int64, error) {
+	return c.UploadVolumeFileChunkedWithOptions(ctx, volumeID, relPath, r, chunkSize, UploadVolumeFileOptions{})
+}
+
+// UploadVolumeFileChunkedWithOptions streams r to relPath in chunks of at most chunkSize
+// bytes with optional upload preconditions. Multi-chunk uploads automatically generate a
+// random upload_id (unless opts.UploadID is already set) and send final=0 on intermediate
+// chunks and final=1 on the final chunk.
+func (c *Client) UploadVolumeFileChunkedWithOptions(ctx context.Context, volumeID, relPath string, r io.Reader, chunkSize int64, opts UploadVolumeFileOptions) (int64, error) {
 	if err := validatePathSegment(volumeID, "volume_id"); err != nil {
 		return 0, err
 	}
 	if strings.TrimSpace(relPath) == "" {
 		return 0, errors.New("path is required")
 	}
+	if opts.ExpectedMtimeMs < 0 {
+		return 0, errors.New("expected_mtime_ms must be >= 0")
+	}
 	if chunkSize <= 0 {
 		chunkSize = VolumeFileChunkSize
 	}
-	var offset int64
+
+	var (
+		offset   int64
+		carry    []byte
+		uploadID = strings.TrimSpace(opts.UploadID)
+	)
 	for {
-		chunk, err := io.ReadAll(io.LimitReader(r, chunkSize))
+		need := chunkSize + 1 - int64(len(carry))
+		more, err := io.ReadAll(io.LimitReader(r, need))
 		if err != nil {
 			return offset, err
 		}
-		if len(chunk) == 0 {
+		buf := more
+		if len(carry) > 0 {
+			buf = make([]byte, len(carry)+len(more))
+			copy(buf, carry)
+			copy(buf[len(carry):], more)
+			carry = nil
+		}
+
+		if len(buf) == 0 {
 			if offset == 0 {
-				if _, err := c.UploadVolumeFile(ctx, volumeID, relPath, 0, bytes.NewReader(nil)); err != nil {
+				callOpts := opts
+				callOpts.UploadID = uploadID
+				if uploadID != "" {
+					callOpts.Final = true
+				}
+				if _, err := c.UploadVolumeFileWithOptions(ctx, volumeID, relPath, 0, bytes.NewReader(nil), callOpts); err != nil {
 					return 0, err
 				}
 			}
 			return offset, nil
 		}
-		if _, err := c.UploadVolumeFile(ctx, volumeID, relPath, offset, bytes.NewReader(chunk)); err != nil {
+
+		hasMore := int64(len(buf)) > chunkSize
+		chunk := buf
+		if hasMore {
+			chunk = buf[:chunkSize]
+			carry = buf[chunkSize:]
+			if uploadID == "" {
+				id, err := generateVolumeUploadID()
+				if err != nil {
+					return offset, err
+				}
+				uploadID = id
+			}
+		}
+
+		callOpts := opts
+		callOpts.UploadID = uploadID
+		if uploadID != "" {
+			callOpts.Final = !hasMore
+		}
+		if _, err := c.UploadVolumeFileWithOptions(ctx, volumeID, relPath, offset, bytes.NewReader(chunk), callOpts); err != nil {
 			return offset, err
 		}
 		offset += int64(len(chunk))
-		if int64(len(chunk)) < chunkSize {
+		if !hasMore {
 			return offset, nil
 		}
 	}
@@ -311,22 +414,6 @@ func (c *Client) MkdirVolume(ctx context.Context, volumeID, relPath string) erro
 	body := struct {
 		Path string `json:"path"`
 	}{Path: relPath}
-	return c.doJSONWithRetry(ctx, http.MethodPost, path, c.projectQuery(""), body, nil, false, "", 0, false)
-}
-
-// RenameVolumeFile calls POST /v1/volumes/{volume_id}/rename.
-func (c *Client) RenameVolumeFile(ctx context.Context, volumeID, from, to string) error {
-	if err := validatePathSegment(volumeID, "volume_id"); err != nil {
-		return err
-	}
-	if strings.TrimSpace(from) == "" || strings.TrimSpace(to) == "" {
-		return errors.New("from and to paths are required")
-	}
-	path := "/v1/volumes/" + url.PathEscape(volumeID) + "/rename"
-	body := struct {
-		From string `json:"from"`
-		To   string `json:"to"`
-	}{From: from, To: to}
 	return c.doJSONWithRetry(ctx, http.MethodPost, path, c.projectQuery(""), body, nil, false, "", 0, false)
 }
 
