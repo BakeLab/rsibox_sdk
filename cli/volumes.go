@@ -305,12 +305,12 @@ func volumesCommand(a *app) *cobra.Command {
 			if lsJSON {
 				return writeJSON(cmd.OutOrStdout(), res)
 			}
-			if len(res.Items) == 0 {
+			if len(res.Entries) == 0 {
 				_, err := fmt.Fprintln(cmd.OutOrStdout(), "No files found")
 				return err
 			}
-			rows := make([][]string, 0, len(res.Items))
-			for _, item := range res.Items {
+			rows := make([][]string, 0, len(res.Entries))
+			for _, item := range res.Entries {
 				size := formatBytes(item.Size)
 				if item.Type == "dir" {
 					size = "-"

@@ -83,8 +83,9 @@ type VolumeFileEntry struct {
 
 // VolumeFileListResponse is returned by GET /v1/volumes/{id}/files.
 type VolumeFileListResponse struct {
-	Path  string            `json:"path"`
-	Items []VolumeFileEntry `json:"items"`
+	Path      string            `json:"path"`
+	Entries   []VolumeFileEntry `json:"entries"`
+	Truncated bool              `json:"truncated,omitempty"`
 }
 
 // VolumeFileWriteResponse is returned by PUT /v1/volumes/{id}/files.
@@ -202,6 +203,14 @@ func (c *Client) DeleteVolume(ctx context.Context, volumeID, projectSlug string)
 	return out, err
 }
 
+func normalizeVolumeRelPath(raw string, allowRoot bool) string {
+	p := strings.TrimLeft(strings.TrimSpace(raw), "/")
+	if p == "" && allowRoot {
+		return "."
+	}
+	return p
+}
+
 // ListVolumeFiles calls GET /v1/volumes/{volume_id}/files?path=<relPath>.
 func (c *Client) ListVolumeFiles(ctx context.Context, volumeID, relPath string) (VolumeFileListResponse, error) {
 	if err := validatePathSegment(volumeID, "volume_id"); err != nil {
@@ -209,7 +218,7 @@ func (c *Client) ListVolumeFiles(ctx context.Context, volumeID, relPath string) 
 	}
 	var out VolumeFileListResponse
 	path := "/v1/volumes/" + url.PathEscape(volumeID) + "/files"
-	q := c.volumeQuery(map[string]string{"path": relPath})
+	q := c.volumeQuery(map[string]string{"path": normalizeVolumeRelPath(relPath, true)})
 	err := c.doJSON(ctx, http.MethodGet, path, q, nil, &out, false, "", 0)
 	return out, err
 }
@@ -220,7 +229,8 @@ func (c *Client) DownloadVolumeFile(ctx context.Context, volumeID, relPath strin
 	if err := validatePathSegment(volumeID, "volume_id"); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(relPath) == "" {
+	relPath = normalizeVolumeRelPath(relPath, false)
+	if relPath == "" {
 		return nil, errors.New("path is required")
 	}
 	q := c.volumeQuery(map[string]string{
@@ -258,7 +268,8 @@ func (c *Client) UploadVolumeFileWithOptions(ctx context.Context, volumeID, relP
 	if err := validatePathSegment(volumeID, "volume_id"); err != nil {
 		return VolumeFileWriteResponse{}, err
 	}
-	if strings.TrimSpace(relPath) == "" {
+	relPath = normalizeVolumeRelPath(relPath, false)
+	if relPath == "" {
 		return VolumeFileWriteResponse{}, errors.New("path is required")
 	}
 	if offset < 0 {
@@ -330,7 +341,8 @@ func (c *Client) UploadVolumeFileChunkedWithOptions(ctx context.Context, volumeI
 	if err := validatePathSegment(volumeID, "volume_id"); err != nil {
 		return 0, err
 	}
-	if strings.TrimSpace(relPath) == "" {
+	relPath = normalizeVolumeRelPath(relPath, false)
+	if relPath == "" {
 		return 0, errors.New("path is required")
 	}
 	if opts.ExpectedMtimeMs < 0 {
@@ -407,7 +419,8 @@ func (c *Client) MkdirVolume(ctx context.Context, volumeID, relPath string) erro
 	if err := validatePathSegment(volumeID, "volume_id"); err != nil {
 		return err
 	}
-	if strings.TrimSpace(relPath) == "" {
+	relPath = normalizeVolumeRelPath(relPath, false)
+	if relPath == "" {
 		return errors.New("path is required")
 	}
 	path := "/v1/volumes/" + url.PathEscape(volumeID) + "/mkdir"
@@ -422,7 +435,8 @@ func (c *Client) DeleteVolumeFile(ctx context.Context, volumeID, relPath string,
 	if err := validatePathSegment(volumeID, "volume_id"); err != nil {
 		return err
 	}
-	if strings.TrimSpace(relPath) == "" {
+	relPath = normalizeVolumeRelPath(relPath, false)
+	if relPath == "" {
 		return errors.New("path is required")
 	}
 	path := "/v1/volumes/" + url.PathEscape(volumeID) + "/files"
