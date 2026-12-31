@@ -121,16 +121,17 @@ func printVolumeSummary(w io.Writer, vol rsibox.Volume) error {
 
 func volumesCommand(a *app) *cobra.Command {
 	root := &cobra.Command{
-		Use:     "volumes",
-		Aliases: []string{"volume", "vol"},
-		Short:   "Create, list, inspect, resize, delete, and browse persistent regional volumes",
+		Use:     "storage",
+		Aliases: []string{"volumes", "volume", "vol"},
+		Short:   "Create, list, inspect, resize, delete, and browse persistent regional storage",
 	}
 
 	var listJSON bool
 	listCmd := &cobra.Command{
-		Use:   "list",
-		Short: "List persistent regional volumes",
-		Args:  cobra.NoArgs,
+		Use:     "list",
+		Aliases: []string{"ls"},
+		Short:   "List persistent regional volumes",
+		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			c, err := a.client()
 			if err != nil {
@@ -154,18 +155,18 @@ func volumesCommand(a *app) *cobra.Command {
 					mounts = append(mounts, att.MountPath)
 				}
 				rows = append(rows, []string{
-					v.ID, dash(derefStr(v.Name)), dash(v.Kind), fmt.Sprintf("%d GiB", v.SizeGiB),
+					v.ID, dash(derefStr(v.Name)), fmt.Sprintf("%d GiB", v.SizeGiB),
 					formatOptBytes(v.UsedBytes), dash(derefStr(v.Region)), formatVolumeMode(v.ReadOnly),
 					dash(v.State), dash(strings.Join(mounts, ",")),
 				})
 			}
-			return writeTable(cmd.OutOrStdout(), []string{"ID", "NAME", "KIND", "SIZE", "USED", "REGION", "MODE", "STATE", "MOUNTS"}, rows)
+			return writeTable(cmd.OutOrStdout(), []string{"ID", "NAME", "SIZE", "USED", "REGION", "MODE", "STATE", "MOUNTS"}, rows)
 		},
 	}
 	listCmd.Flags().BoolVar(&listJSON, "json", false, "Output JSON")
 
 	var createName, createSize, createRegion string
-	var createReadOnly, createProjectDrive, createJSON bool
+	var createReadOnly, createJSON bool
 	createCmd := &cobra.Command{
 		Use:   "create",
 		Short: "Create a persistent regional volume",
@@ -173,11 +174,7 @@ func volumesCommand(a *app) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			name := strings.TrimSpace(createName)
 			if name == "" {
-				if createProjectDrive {
-					name = "project-drive"
-				} else {
-					return errors.New("--name is required")
-				}
+				return errors.New("--name is required")
 			}
 			sizeGiB, err := parseVolumeSizeGiB(createSize)
 			if err != nil {
@@ -188,9 +185,6 @@ func volumesCommand(a *app) *cobra.Command {
 				return err
 			}
 			req := rsibox.CreateVolumeRequest{Name: name, SizeGiB: sizeGiB, Region: strings.TrimSpace(createRegion), Project: a.project}
-			if createProjectDrive {
-				req.Kind = "project_drive"
-			}
 			if createReadOnly {
 				req.ReadOnly = rsibox.Ptr(true)
 			}
@@ -204,12 +198,12 @@ func volumesCommand(a *app) *cobra.Command {
 			return printVolumeSummary(cmd.OutOrStdout(), vol)
 		},
 	}
-	createCmd.Flags().StringVar(&createName, "name", "", "Volume name (defaults to \"project-drive\" with --project-drive)")
+	createCmd.Flags().StringVar(&createName, "name", "", "Volume name (required)")
 	createCmd.Flags().StringVar(&createSize, "size", "", "Volume size in GiB, e.g. 100, 100GiB, or 1TiB (required)")
 	createCmd.Flags().StringVar(&createRegion, "region", "", "Target region (optional)")
-	createCmd.Flags().BoolVar(&createProjectDrive, "project-drive", false, "Create a shared project drive volume (kind=project_drive)")
 	createCmd.Flags().BoolVar(&createReadOnly, "read-only", false, "Create volume in read-only mode")
 	createCmd.Flags().BoolVar(&createJSON, "json", false, "Output JSON")
+	_ = createCmd.MarkFlagRequired("name")
 	_ = createCmd.MarkFlagRequired("size")
 
 	var getJSON bool
@@ -268,9 +262,10 @@ func volumesCommand(a *app) *cobra.Command {
 
 	var deleteJSON bool
 	deleteCmd := &cobra.Command{
-		Use:   "delete <VOLUME_ID>",
-		Short: "Delete an unattached persistent regional volume",
-		Args:  cobra.ExactArgs(1),
+		Use:     "delete <VOLUME_ID>",
+		Aliases: []string{"rm"},
+		Short:   "Delete an unattached persistent regional volume",
+		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := a.client()
 			if err != nil {
@@ -465,6 +460,13 @@ func volumesCommand(a *app) *cobra.Command {
 	}
 	rmCmd.Flags().BoolVarP(&rmRecursive, "recursive", "r", false, "Remove directories and their contents recursively")
 
-	root.AddCommand(listCmd, createCmd, getCmd, resizeCmd, deleteCmd, lsCmd, mkdirCmd, uploadCmd, downloadCmd, renameCmd, rmCmd)
+	filesCmd := &cobra.Command{
+		Use:     "files",
+		Aliases: []string{"file"},
+		Short:   "Browse and transfer files in persistent storage volumes",
+	}
+	filesCmd.AddCommand(lsCmd, mkdirCmd, uploadCmd, downloadCmd, renameCmd, rmCmd)
+
+	root.AddCommand(listCmd, createCmd, getCmd, resizeCmd, deleteCmd, filesCmd)
 	return root
 }
