@@ -121,16 +121,17 @@ func printVolumeSummary(w io.Writer, vol rsibox.Volume) error {
 
 func volumesCommand(a *app) *cobra.Command {
 	root := &cobra.Command{
-		Use:     "volumes",
-		Aliases: []string{"volume", "vol"},
-		Short:   "Create, list, inspect, resize, delete, and browse persistent regional volumes",
+		Use:     "storage",
+		Aliases: []string{"volumes", "volume", "vol"},
+		Short:   "Create, list, inspect, resize, delete, and browse persistent regional storage",
 	}
 
 	var listJSON bool
 	listCmd := &cobra.Command{
-		Use:   "list",
-		Short: "List persistent regional volumes",
-		Args:  cobra.NoArgs,
+		Use:     "list",
+		Aliases: []string{"ls"},
+		Short:   "List persistent regional volumes",
+		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			c, err := a.client()
 			if err != nil {
@@ -261,9 +262,10 @@ func volumesCommand(a *app) *cobra.Command {
 
 	var deleteJSON bool
 	deleteCmd := &cobra.Command{
-		Use:   "delete <VOLUME_ID>",
-		Short: "Delete an unattached persistent regional volume",
-		Args:  cobra.ExactArgs(1),
+		Use:     "delete <VOLUME_ID>",
+		Aliases: []string{"rm"},
+		Short:   "Delete an unattached persistent regional volume",
+		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := a.client()
 			if err != nil {
@@ -458,6 +460,13 @@ func volumesCommand(a *app) *cobra.Command {
 	}
 	rmCmd.Flags().BoolVarP(&rmRecursive, "recursive", "r", false, "Remove directories and their contents recursively")
 
-	root.AddCommand(listCmd, createCmd, getCmd, resizeCmd, deleteCmd, lsCmd, mkdirCmd, uploadCmd, downloadCmd, renameCmd, rmCmd)
+	filesCmd := &cobra.Command{
+		Use:     "files",
+		Aliases: []string{"file"},
+		Short:   "Browse and transfer files in persistent storage volumes",
+	}
+	filesCmd.AddCommand(lsCmd, mkdirCmd, uploadCmd, downloadCmd, renameCmd, rmCmd)
+
+	root.AddCommand(listCmd, createCmd, getCmd, resizeCmd, deleteCmd, filesCmd)
 	return root
 }

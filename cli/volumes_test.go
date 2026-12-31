@@ -166,7 +166,7 @@ func TestVolumesCLIAndBoxVolumeMount(t *testing.T) {
 		return out
 	}
 
-	out := run("--project", "research", "volumes", "create", "--name", "exp-data", "--size", "100GiB")
+	out := run("--project", "research", "storage", "create", "--name", "exp-data", "--size", "100GiB")
 	if !strings.Contains(out, "vol_0123456789abcdef0123") || !strings.Contains(out, "exp-data") {
 		t.Fatalf("unexpected create output:\n%s", out)
 	}
@@ -176,37 +176,47 @@ func TestVolumesCLIAndBoxVolumeMount(t *testing.T) {
 	if _, hasKind := gotCreateBody["kind"]; hasKind {
 		t.Fatalf("expected no kind in create payload, got %#v", gotCreateBody)
 	}
-	if _, _, err := runCLI(t, "--project", "research", "volumes", "create", "--size", "100GiB"); err == nil {
+	if _, _, err := runCLI(t, "--project", "research", "storage", "create", "--size", "100GiB"); err == nil {
 		t.Fatal("expected error when --name is omitted")
 	}
 
-	listOut := run("--project", "research", "volumes", "list")
-	if strings.Contains(listOut, "KIND") || !strings.Contains(listOut, "USED") || !strings.Contains(listOut, "512.0 MiB") {
-		t.Fatalf("unexpected list output:\n%s", listOut)
+	for _, listArgs := range [][]string{
+		{"--project", "research", "storage", "list"},
+		{"--project", "research", "storage", "ls"},
+		{"--project", "research", "volumes", "list"},
+		{"--project", "research", "vol", "ls"},
+	} {
+		listOut := run(listArgs...)
+		if strings.Contains(listOut, "KIND") || !strings.Contains(listOut, "USED") || !strings.Contains(listOut, "512.0 MiB") {
+			t.Fatalf("unexpected list output for %v:\n%s", listArgs, listOut)
+		}
 	}
-	getOut := run("--project", "research", "volumes", "get", "vol_0123456789abcdef0123")
+	getOut := run("--project", "research", "storage", "get", "vol_0123456789abcdef0123")
 	if !strings.Contains(getOut, "MOUNT_PATH") || !strings.Contains(getOut, "/workspace") {
 		t.Fatalf("unexpected get output:\n%s", getOut)
 	}
-	resizeOut := run("--project", "research", "volumes", "resize", "vol_0123456789abcdef0123", "--size", "200GiB")
+	resizeOut := run("--project", "research", "storage", "resize", "vol_0123456789abcdef0123", "--size", "200GiB")
 	if !strings.Contains(resizeOut, "vol_0123456789abcdef0123") || !strings.Contains(resizeOut, "200 GiB") {
 		t.Fatalf("unexpected resize output:\n%s", resizeOut)
 	}
-	resizeJSONOut := run("--project", "research", "volumes", "resize", "vol_0123456789abcdef0123", "--size", "1TiB", "--json")
+	resizeJSONOut := run("--project", "research", "storage", "resize", "vol_0123456789abcdef0123", "--size", "1TiB", "--json")
 	var resized map[string]any
 	if err := json.Unmarshal([]byte(resizeJSONOut), &resized); err != nil || resized["size_gib"] != float64(1024) {
 		t.Fatalf("unexpected resize --json output:\n%s (err=%v)", resizeJSONOut, err)
 	}
-	if _, _, err := runCLI(t, "--project", "research", "volumes", "resize", "vol_0123456789abcdef0123", "--size", "0"); err == nil {
+	if _, _, err := runCLI(t, "--project", "research", "storage", "resize", "vol_0123456789abcdef0123", "--size", "0"); err == nil {
 		t.Fatal("expected error for invalid resize --size 0")
 	}
 
-	// File subcommands
-	lsOut := run("--project", "research", "volumes", "ls", "vol_0123456789abcdef0123", "data")
+	// File subcommands under `storage files` (and `file` alias)
+	lsOut := run("--project", "research", "storage", "files", "ls", "vol_0123456789abcdef0123", "data")
 	if !strings.Contains(lsOut, "train.csv") || !strings.Contains(lsOut, "checkpoints") {
-		t.Fatalf("unexpected volumes ls output:\n%s", lsOut)
+		t.Fatalf("unexpected storage files ls output:\n%s", lsOut)
 	}
-	run("--project", "research", "volumes", "mkdir", "vol_0123456789abcdef0123", "data/sub")
+	if aliasOut := run("--project", "research", "volumes", "file", "ls", "vol_0123456789abcdef0123", "data"); !strings.Contains(aliasOut, "train.csv") {
+		t.Fatalf("unexpected volumes file ls output:\n%s", aliasOut)
+	}
+	run("--project", "research", "storage", "files", "mkdir", "vol_0123456789abcdef0123", "data/sub")
 	if gotMkdirPath != "data/sub" {
 		t.Fatalf("mkdir path = %q, want data/sub", gotMkdirPath)
 	}
@@ -216,41 +226,59 @@ func TestVolumesCLIAndBoxVolumeMount(t *testing.T) {
 	if err := os.WriteFile(srcFile, []byte("upload payload"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	run("--project", "research", "volumes", "upload", "vol_0123456789abcdef0123", srcFile, "data/in.txt")
+	run("--project", "research", "storage", "files", "upload", "vol_0123456789abcdef0123", srcFile, "data/in.txt")
 	if string(uploadedBytes) != "upload payload" {
 		t.Fatalf("uploadedBytes = %q, want %q", uploadedBytes, "upload payload")
 	}
 
 	dstFile := filepath.Join(tmpDir, "out.txt")
-	run("--project", "research", "volumes", "download", "vol_0123456789abcdef0123", "data/in.txt", dstFile)
+	run("--project", "research", "storage", "files", "download", "vol_0123456789abcdef0123", "data/in.txt", dstFile)
 	gotDownloaded, err := os.ReadFile(dstFile)
 	if err != nil || string(gotDownloaded) != "hello volume drive" {
 		t.Fatalf("downloaded = %q (%v), want %q", gotDownloaded, err, "hello volume drive")
 	}
 
-	run("--project", "research", "volumes", "rename", "vol_0123456789abcdef0123", "data/in.txt", "data/renamed.txt")
+	run("--project", "research", "storage", "files", "rename", "vol_0123456789abcdef0123", "data/in.txt", "data/renamed.txt")
 	if gotRename != [2]string{"data/in.txt", "data/renamed.txt"} {
 		t.Fatalf("rename = %v", gotRename)
 	}
-	run("--project", "research", "volumes", "rm", "vol_0123456789abcdef0123", "data/sub", "-r")
+	run("--project", "research", "storage", "files", "rm", "vol_0123456789abcdef0123", "data/sub", "-r")
 	if gotDeleteFile != "data/sub" || gotDeleteRec != "true" {
 		t.Fatalf("rm = path:%q recursive:%q", gotDeleteFile, gotDeleteRec)
 	}
 
-	delOut := run("--project", "research", "volumes", "delete", "vol_0123456789abcdef0123")
+	delOut := run("--project", "research", "storage", "delete", "vol_0123456789abcdef0123")
 	if !strings.Contains(delOut, "Deleted volume vol_0123456789abcdef0123") {
 		t.Fatalf("unexpected delete output:\n%s", delOut)
 	}
+	rmVolOut := run("--project", "research", "storage", "rm", "vol_0123456789abcdef0123")
+	if !strings.Contains(rmVolOut, "Deleted volume vol_0123456789abcdef0123") {
+		t.Fatalf("unexpected storage rm output:\n%s", rmVolOut)
+	}
+
 	run("box", "create", "--name", "train", "--no-wait",
-		"--volume", "vol_0123456789abcdef0123:/workspace",
-		"--volume", "vol_fedcba9876543210fedc:/models:ro",
-		"--volume", "vol_11223344556677889900:/project:shared_rw")
+		"--storage", "vol_0123456789abcdef0123:/workspace",
+		"--storage", "vol_fedcba9876543210fedc:/models:ro",
+		"--storage", "vol_11223344556677889900:/project:shared_rw")
 	if len(gotBoxMounts) != 3 ||
 		gotBoxMounts[0]["mount_path"] != "/workspace" ||
 		gotBoxMounts[1]["read_only"] != true ||
 		gotBoxMounts[2]["mount_path"] != "/project" ||
 		gotBoxMounts[2]["read_only"] != false ||
 		gotBoxMounts[2]["shared_rw"] != true {
-		t.Fatalf("unexpected volume_mounts payload: %#v", gotBoxMounts)
+		t.Fatalf("unexpected --storage volume_mounts payload: %#v", gotBoxMounts)
+	}
+
+	// Verify --volume alias works both standalone and combined with --storage.
+	gotBoxMounts = nil
+	run("box", "create", "--name", "train", "--no-wait",
+		"--storage", "vol_0123456789abcdef0123:/workspace",
+		"--volume", "vol_11223344556677889900:/project:shared_rw")
+	if len(gotBoxMounts) != 2 ||
+		gotBoxMounts[0]["mount_path"] != "/workspace" ||
+		gotBoxMounts[1]["mount_path"] != "/project" ||
+		gotBoxMounts[1]["read_only"] != false ||
+		gotBoxMounts[1]["shared_rw"] != true {
+		t.Fatalf("unexpected mixed --storage/--volume payload: %#v", gotBoxMounts)
 	}
 }
