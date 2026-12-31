@@ -113,14 +113,17 @@ func TestVolumeOperationsAndPublicBoundary(t *testing.T) {
 
 func TestVolumeProjectDriveAndFileOperations(t *testing.T) {
 	type uploadChunk struct {
-		path   string
-		offset int64
-		data   []byte
+		path            string
+		offset          int64
+		uploadID        string
+		final           string
+		ifNoneMatch     string
+		expectedMtimeMs string
+		data            []byte
 	}
 	var (
 		chunks         []uploadChunk
 		gotMkdirPath   string
-		gotRename      [2]string
 		gotDeleteCalls []string
 	)
 
@@ -159,18 +162,32 @@ func TestVolumeProjectDriveAndFileOperations(t *testing.T) {
 			_, _ = w.Write([]byte(`{"path":"datasets","items":[{"name":"a.parquet","type":"file","size":4096,"mtime_ms":1700000001000}]}`))
 		case r.Method == http.MethodPut && r.URL.Path == "/v1/volumes/vol_drive0123456789abcd/files":
 			w.Header().Set("Content-Type", "application/json")
-			off, err := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
+			q := r.URL.Query()
+			if q.Get("path") == "datasets/existing.bin" && q.Get("if_none_match") == "*" {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_, _ = w.Write([]byte(`{"error":"destination already exists"}`))
+				return
+			}
+			off, err := strconv.ParseInt(q.Get("offset"), 10, 64)
 			if err != nil {
-				t.Fatalf("bad offset %q: %v", r.URL.Query().Get("offset"), err)
+				t.Fatalf("bad offset %q: %v", q.Get("offset"), err)
 			}
 			data, err := io.ReadAll(r.Body)
 			if err != nil {
 				t.Fatalf("read upload body: %v", err)
 			}
-			chunks = append(chunks, uploadChunk{path: r.URL.Query().Get("path"), offset: off, data: data})
+			chunks = append(chunks, uploadChunk{
+				path:            q.Get("path"),
+				offset:          off,
+				uploadID:        q.Get("upload_id"),
+				final:           q.Get("final"),
+				ifNoneMatch:     q.Get("if_none_match"),
+				expectedMtimeMs: q.Get("expected_mtime_ms"),
+				data:            data,
+			})
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok":     true,
-				"path":   r.URL.Query().Get("path"),
+				"path":   q.Get("path"),
 				"offset": off,
 				"bytes":  len(data),
 			})
@@ -181,15 +198,6 @@ func TestVolumeProjectDriveAndFileOperations(t *testing.T) {
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			gotMkdirPath = body.Path
-			_, _ = w.Write([]byte(`{"ok":true}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/volumes/vol_drive0123456789abcd/rename":
-			w.Header().Set("Content-Type", "application/json")
-			var body struct {
-				From string `json:"from"`
-				To   string `json:"to"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			gotRename = [2]string{body.From, body.To}
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1/volumes/vol_drive0123456789abcd/files":
 			w.Header().Set("Content-Type", "application/json")
@@ -218,7 +226,7 @@ func TestVolumeProjectDriveAndFileOperations(t *testing.T) {
 		t.Fatalf("ListVolumeFiles = %+v, %v", listed, err)
 	}
 
-	// Chunked upload across 3 chunks (4 + 4 + 2 = 10 bytes).
+	// Staged multi-chunk upload across 3 chunks (4 + 4 + 2 = 10 bytes).
 	payload := []byte("0123456789")
 	written, err := c.UploadVolumeFileChunked(ctx, volID, "datasets/blob.bin", bytes.NewReader(payload), 4)
 	if err != nil || written != 10 {
@@ -226,6 +234,16 @@ func TestVolumeProjectDriveAndFileOperations(t *testing.T) {
 	}
 	if len(chunks) != 3 || chunks[0].offset != 0 || chunks[1].offset != 4 || chunks[2].offset != 8 {
 		t.Fatalf("unexpected chunks: %+v", chunks)
+	}
+	uploadID := chunks[0].uploadID
+	if len(uploadID) != 32 {
+		t.Fatalf("expected 32-char hex upload_id, got %q", uploadID)
+	}
+	if chunks[0].final != "0" || chunks[1].final != "0" || chunks[2].final != "1" {
+		t.Fatalf("expected final=0,0,1; got %q,%q,%q", chunks[0].final, chunks[1].final, chunks[2].final)
+	}
+	if chunks[1].uploadID != uploadID || chunks[2].uploadID != uploadID {
+		t.Fatalf("expected consistent upload_id %q across chunks, got %+v", uploadID, chunks)
 	}
 	var reassembled []byte
 	for _, ch := range chunks {
@@ -235,10 +253,48 @@ func TestVolumeProjectDriveAndFileOperations(t *testing.T) {
 		t.Fatalf("reassembled = %q, want %q", reassembled, payload)
 	}
 
-	// Empty file still issues a single 0-offset PUT.
+	// Exact multiple of chunkSize (8 bytes = 4 + 4): 2 chunks with final=0 then final=1, no trailing 0-byte chunk.
 	chunks = nil
-	if n, err := c.UploadVolumeFileChunked(ctx, volID, "datasets/empty.bin", bytes.NewReader(nil), 4); err != nil || n != 0 || len(chunks) != 1 || chunks[0].offset != 0 {
+	if n, err := c.UploadVolumeFileChunked(ctx, volID, "datasets/exact8.bin", bytes.NewReader([]byte("01234567")), 4); err != nil || n != 8 {
+		t.Fatalf("exact8 UploadVolumeFileChunked = %d, %v", n, err)
+	}
+	if len(chunks) != 2 || chunks[0].offset != 0 || chunks[1].offset != 4 || chunks[0].uploadID == "" || chunks[0].uploadID != chunks[1].uploadID || chunks[0].final != "0" || chunks[1].final != "1" {
+		t.Fatalf("unexpected exact8 chunks: %+v", chunks)
+	}
+
+	// Single-chunk upload (<= chunkSize): direct single PUT without upload_id/final.
+	chunks = nil
+	if n, err := c.UploadVolumeFileChunked(ctx, volID, "datasets/single.bin", bytes.NewReader([]byte("abcd")), 4); err != nil || n != 4 {
+		t.Fatalf("single UploadVolumeFileChunked = %d, %v", n, err)
+	}
+	if len(chunks) != 1 || chunks[0].offset != 0 || chunks[0].uploadID != "" || chunks[0].final != "" {
+		t.Fatalf("unexpected single-chunk upload: %+v", chunks)
+	}
+
+	// Empty file still issues a single 0-offset PUT without upload_id.
+	chunks = nil
+	if n, err := c.UploadVolumeFileChunked(ctx, volID, "datasets/empty.bin", bytes.NewReader(nil), 4); err != nil || n != 0 || len(chunks) != 1 || chunks[0].offset != 0 || chunks[0].uploadID != "" {
 		t.Fatalf("empty UploadVolumeFileChunked = %d, %v, chunks=%+v", n, err, chunks)
+	}
+
+	// Precondition options: if_none_match=* and expected_mtime_ms.
+	chunks = nil
+	if n, err := c.UploadVolumeFileChunkedWithOptions(ctx, volID, "datasets/guarded.bin", bytes.NewReader([]byte("hello")), 16, UploadVolumeFileOptions{
+		IfNoneMatch:     "*",
+		ExpectedMtimeMs: 1700000001000,
+	}); err != nil || n != 5 {
+		t.Fatalf("UploadVolumeFileChunkedWithOptions = %d, %v", n, err)
+	}
+	if len(chunks) != 1 || chunks[0].ifNoneMatch != "*" || chunks[0].expectedMtimeMs != "1700000001000" {
+		t.Fatalf("unexpected guarded chunk: %+v", chunks)
+	}
+	if _, err := c.UploadVolumeFileChunkedWithOptions(ctx, volID, "datasets/existing.bin", bytes.NewReader([]byte("dup")), 16, UploadVolumeFileOptions{IfNoneMatch: "*"}); err == nil {
+		t.Fatal("expected 412 APIError on --no-clobber conflict")
+	} else {
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusPreconditionFailed {
+			t.Fatalf("expected 412 APIError, got %T %v", err, err)
+		}
 	}
 
 	rc, err := c.DownloadVolumeFile(ctx, volID, "datasets/blob.bin")
@@ -262,23 +318,20 @@ func TestVolumeProjectDriveAndFileOperations(t *testing.T) {
 	if err := c.MkdirVolume(ctx, volID, "datasets/sub"); err != nil || gotMkdirPath != "datasets/sub" {
 		t.Fatalf("MkdirVolume = %v (path=%q)", err, gotMkdirPath)
 	}
-	if err := c.RenameVolumeFile(ctx, volID, "datasets/blob.bin", "datasets/blob2.bin"); err != nil || gotRename != [2]string{"datasets/blob.bin", "datasets/blob2.bin"} {
-		t.Fatalf("RenameVolumeFile = %v (rename=%v)", err, gotRename)
-	}
-	if err := c.DeleteVolumeFile(ctx, volID, "datasets/blob2.bin", false); err != nil {
+	if err := c.DeleteVolumeFile(ctx, volID, "datasets/blob.bin", false); err != nil {
 		t.Fatalf("DeleteVolumeFile(false): %v", err)
 	}
 	if err := c.DeleteVolumeFile(ctx, volID, "datasets/sub", true); err != nil {
 		t.Fatalf("DeleteVolumeFile(true): %v", err)
 	}
-	if strings.Join(gotDeleteCalls, ",") != "datasets/blob2.bin:false,datasets/sub:true" {
+	if strings.Join(gotDeleteCalls, ",") != "datasets/blob.bin:false,datasets/sub:true" {
 		t.Fatalf("gotDeleteCalls = %v", gotDeleteCalls)
 	}
 
 	if _, err := c.UploadVolumeFile(ctx, volID, "a", -1, bytes.NewReader(nil)); err == nil {
 		t.Fatal("expected error for negative offset")
 	}
-	if err := c.RenameVolumeFile(ctx, volID, "", "b"); err == nil {
-		t.Fatal("expected error for empty rename from")
+	if _, err := c.UploadVolumeFileWithOptions(ctx, volID, "a", 0, bytes.NewReader(nil), UploadVolumeFileOptions{ExpectedMtimeMs: -1}); err == nil {
+		t.Fatal("expected error for negative expected_mtime_ms")
 	}
 }

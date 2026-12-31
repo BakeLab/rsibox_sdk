@@ -48,13 +48,13 @@ func TestParseVolumeSizeAndMountSpec(t *testing.T) {
 
 func TestVolumesCLIAndBoxVolumeMount(t *testing.T) {
 	var (
-		gotBoxMounts  []map[string]any
-		gotCreateBody map[string]any
-		uploadedBytes []byte
-		gotMkdirPath  string
-		gotRename     [2]string
-		gotDeleteFile string
-		gotDeleteRec  string
+		gotBoxMounts   []map[string]any
+		gotCreateBody  map[string]any
+		uploadedBytes  []byte
+		gotIfNoneMatch []string
+		gotMkdirPath   string
+		gotDeleteFile  string
+		gotDeleteRec   string
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -114,6 +114,13 @@ func TestVolumesCLIAndBoxVolumeMount(t *testing.T) {
 			_, _ = w.Write([]byte(`{"path":"data","items":[{"name":"train.csv","type":"file","size":2048,"mtime_ms":1700000000000},{"name":"checkpoints","type":"dir","mtime_ms":1700000000000}]}`))
 		case r.Method == http.MethodPut && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123/files":
 			w.Header().Set("Content-Type", "application/json")
+			q := r.URL.Query()
+			gotIfNoneMatch = append(gotIfNoneMatch, q.Get("if_none_match"))
+			if q.Get("path") == "data/existing.txt" && q.Get("if_none_match") == "*" {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_, _ = w.Write([]byte(`{"error":"file already exists"}`))
+				return
+			}
 			chunk, _ := io.ReadAll(r.Body)
 			uploadedBytes = append(uploadedBytes, chunk...)
 			_, _ = w.Write([]byte(`{"ok":true}`))
@@ -124,15 +131,6 @@ func TestVolumesCLIAndBoxVolumeMount(t *testing.T) {
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			gotMkdirPath = body.Path
-			_, _ = w.Write([]byte(`{"ok":true}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123/rename":
-			w.Header().Set("Content-Type", "application/json")
-			var body struct {
-				From string `json:"from"`
-				To   string `json:"to"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			gotRename = [2]string{body.From, body.To}
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123/files":
 			w.Header().Set("Content-Type", "application/json")
@@ -230,6 +228,18 @@ func TestVolumesCLIAndBoxVolumeMount(t *testing.T) {
 	if string(uploadedBytes) != "upload payload" {
 		t.Fatalf("uploadedBytes = %q, want %q", uploadedBytes, "upload payload")
 	}
+	if len(gotIfNoneMatch) != 1 || gotIfNoneMatch[0] != "" {
+		t.Fatalf("expected empty if_none_match without --no-clobber, got %v", gotIfNoneMatch)
+	}
+
+	uploadedBytes = nil
+	run("--project", "research", "storage", "files", "upload", "--no-clobber", "vol_0123456789abcdef0123", srcFile, "data/new.txt")
+	if string(uploadedBytes) != "upload payload" || len(gotIfNoneMatch) != 2 || gotIfNoneMatch[1] != "*" {
+		t.Fatalf("expected --no-clobber to send if_none_match=*, got bytes=%q headers=%v", uploadedBytes, gotIfNoneMatch)
+	}
+	if _, _, err := runCLI(t, "--project", "research", "storage", "files", "upload", "--no-clobber", "vol_0123456789abcdef0123", srcFile, "data/existing.txt"); err == nil {
+		t.Fatal("expected error when --no-clobber hits 412 Precondition Failed")
+	}
 
 	dstFile := filepath.Join(tmpDir, "out.txt")
 	run("--project", "research", "storage", "files", "download", "vol_0123456789abcdef0123", "data/in.txt", dstFile)
@@ -238,9 +248,8 @@ func TestVolumesCLIAndBoxVolumeMount(t *testing.T) {
 		t.Fatalf("downloaded = %q (%v), want %q", gotDownloaded, err, "hello volume drive")
 	}
 
-	run("--project", "research", "storage", "files", "rename", "vol_0123456789abcdef0123", "data/in.txt", "data/renamed.txt")
-	if gotRename != [2]string{"data/in.txt", "data/renamed.txt"} {
-		t.Fatalf("rename = %v", gotRename)
+	if helpOut := run("storage", "files", "--help"); strings.Contains(helpOut, "rename") {
+		t.Fatalf("expected `storage files --help` to omit removed rename subcommand:\n%s", helpOut)
 	}
 	run("--project", "research", "storage", "files", "rm", "vol_0123456789abcdef0123", "data/sub", "-r")
 	if gotDeleteFile != "data/sub" || gotDeleteRec != "true" {

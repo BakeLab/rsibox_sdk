@@ -339,6 +339,7 @@ func volumesCommand(a *app) *cobra.Command {
 		},
 	}
 
+	var uploadNoClobber bool
 	uploadCmd := &cobra.Command{
 		Use:   "upload <VOLUME_ID> <LOCAL_FILE> <REMOTE_PATH>",
 		Short: "Upload a local file to a persistent volume",
@@ -361,7 +362,11 @@ func volumesCommand(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			written, err := c.UploadVolumeFileChunked(cmd.Context(), volumeID, remotePath, f, rsibox.VolumeFileChunkSize)
+			var opts rsibox.UploadVolumeFileOptions
+			if uploadNoClobber {
+				opts.IfNoneMatch = "*"
+			}
+			written, err := c.UploadVolumeFileChunkedWithOptions(cmd.Context(), volumeID, remotePath, f, rsibox.VolumeFileChunkSize, opts)
 			if err != nil {
 				return err
 			}
@@ -369,6 +374,7 @@ func volumesCommand(a *app) *cobra.Command {
 			return err
 		},
 	}
+	uploadCmd.Flags().BoolVar(&uploadNoClobber, "no-clobber", false, "Fail if the destination file already exists (sends if_none_match=*)")
 
 	downloadCmd := &cobra.Command{
 		Use:   "download <VOLUME_ID> <REMOTE_PATH> <LOCAL_FILE>",
@@ -424,23 +430,6 @@ func volumesCommand(a *app) *cobra.Command {
 		},
 	}
 
-	renameCmd := &cobra.Command{
-		Use:   "rename <VOLUME_ID> <FROM> <TO>",
-		Short: "Rename or move a file or directory in a persistent volume",
-		Args:  cobra.ExactArgs(3),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			c, err := a.client()
-			if err != nil {
-				return err
-			}
-			if err := c.RenameVolumeFile(cmd.Context(), args[0], args[1], args[2]); err != nil {
-				return err
-			}
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Renamed %s -> %s\n", args[1], args[2])
-			return err
-		},
-	}
-
 	var rmRecursive bool
 	rmCmd := &cobra.Command{
 		Use:   "rm <VOLUME_ID> <PATH>",
@@ -465,7 +454,7 @@ func volumesCommand(a *app) *cobra.Command {
 		Aliases: []string{"file"},
 		Short:   "Browse and transfer files in persistent storage volumes",
 	}
-	filesCmd.AddCommand(lsCmd, mkdirCmd, uploadCmd, downloadCmd, renameCmd, rmCmd)
+	filesCmd.AddCommand(lsCmd, mkdirCmd, uploadCmd, downloadCmd, rmCmd)
 
 	root.AddCommand(listCmd, createCmd, getCmd, resizeCmd, deleteCmd, filesCmd)
 	return root
