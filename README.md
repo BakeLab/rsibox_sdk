@@ -24,21 +24,18 @@ use the guest agent to obtain a short-lived proof for compute at `https://rsibox
 The proof stays in memory. Account and API key management require a user credential.
 
 ```sh
-# On your machine
-rsi box create --name runner-a --recursive
+# On your machine, using the Linux CLI matching the guest architecture
+a=$(rsi box create --name runner-a --recursive | cut -f1)
+rsi box upload --mode 0755 "$a" ./rsi-linux usr/local/bin/rsi
+rsi box exec "$a" -- /usr/local/bin/rsi doctor
 
-# If the guest image lacks rsi, upload a matching Linux binary.
-# Replace BOX_ID with the ID printed above.
-rsi box upload --mode 0755 BOX_ID ./rsi-linux rsi
-rsi box exec BOX_ID -- ./rsi doctor
-
-# Inside runner-a (use ./rsi if uploaded to the working directory)
-rsi box create --name worker
-rsi box create --name runner-b --recursive
-
-# Inside runner-b, after checking it is ready
-rsi box create --name next-worker
+# Run the next create from A with its own Box identity
+rsi box exec "$a" -- /usr/local/bin/rsi box create --name worker
+rsi box exec "$a" -- /usr/local/bin/rsi box create --name runner-b --recursive
 ```
+
+Repeat the CLI installation on runner-b if needed. Start the successor independently
+and verify it is ready before using it to stop runner-a.
 
 Every process with guest broker access in a recursive Box can use the creator's
 project compute access and incur charges. Ordinary children receive no such access.
