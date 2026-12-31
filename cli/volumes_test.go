@@ -166,16 +166,22 @@ func TestVolumesCLIAndBoxVolumeMount(t *testing.T) {
 		return out
 	}
 
-	out := run("--project", "research", "volumes", "create", "--project-drive", "--size", "100GiB")
-	if !strings.Contains(out, "vol_0123456789abcdef0123") || !strings.Contains(out, "project_drive") {
-		t.Fatalf("unexpected project-drive create output:\n%s", out)
+	out := run("--project", "research", "volumes", "create", "--name", "exp-data", "--size", "100GiB")
+	if !strings.Contains(out, "vol_0123456789abcdef0123") || !strings.Contains(out, "exp-data") {
+		t.Fatalf("unexpected create output:\n%s", out)
 	}
-	if gotCreateBody["name"] != "project-drive" || gotCreateBody["kind"] != "project_drive" {
-		t.Fatalf("unexpected project-drive create payload: %#v", gotCreateBody)
+	if gotCreateBody["name"] != "exp-data" {
+		t.Fatalf("unexpected create payload: %#v", gotCreateBody)
+	}
+	if _, hasKind := gotCreateBody["kind"]; hasKind {
+		t.Fatalf("expected no kind in create payload, got %#v", gotCreateBody)
+	}
+	if _, _, err := runCLI(t, "--project", "research", "volumes", "create", "--size", "100GiB"); err == nil {
+		t.Fatal("expected error when --name is omitted")
 	}
 
 	listOut := run("--project", "research", "volumes", "list")
-	if !strings.Contains(listOut, "KIND") || !strings.Contains(listOut, "USED") || !strings.Contains(listOut, "project_drive") || !strings.Contains(listOut, "512.0 MiB") {
+	if strings.Contains(listOut, "KIND") || !strings.Contains(listOut, "USED") || !strings.Contains(listOut, "512.0 MiB") {
 		t.Fatalf("unexpected list output:\n%s", listOut)
 	}
 	getOut := run("--project", "research", "volumes", "get", "vol_0123456789abcdef0123")
