@@ -1201,6 +1201,35 @@ func TestBoxCreateGPUAndPackageSet(t *testing.T) {
 	}
 }
 
+func TestBoxCreateRecursive(t *testing.T) {
+	mg := newMockGateway(t)
+	setupCLIEnv(t, mg.server.URL, testAPIKey)
+	for _, enabled := range []bool{true, false} {
+		args := []string{"box", "create", "--no-wait", "--json"}
+		if enabled {
+			args = append(args, "--recursive")
+		}
+		if _, _, err := runCLI(t, args...); err != nil {
+			t.Fatal(err)
+		}
+		mg.mu.Lock()
+		raw := mg.lastCreateBody
+		mg.mu.Unlock()
+		var req struct {
+			Spec map[string]any `json:"spec"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			t.Fatal(err)
+		}
+		if flag, ok := req.Spec["recursive"]; ok != enabled || (ok && flag != true) {
+			t.Fatalf("unexpected recursive opt-in: %s", raw)
+		}
+	}
+	if _, _, err := runCLI(t, "box", "create", "--recursive", "--network", "none", "--no-wait"); err == nil {
+		t.Fatal("expected network error")
+	}
+}
+
 func TestBoxCreateAllowGPUDynamicAllocation(t *testing.T) {
 	mg := newMockGateway(t)
 	setupCLIEnv(t, mg.server.URL, testAPIKey)

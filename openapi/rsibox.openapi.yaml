@@ -1429,6 +1429,9 @@ components:
     SandboxSpecRequest:
       type: object
       properties:
+        recursive:
+          type: boolean
+          description: Allow trusted processes in this Box to use the creator's project compute access, including creating further recursive Boxes. Off by default. Each Box is billed independently.
         runtime:
           $ref: '#/components/schemas/SandboxRuntime'
         cpu:

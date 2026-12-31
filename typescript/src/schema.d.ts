@@ -696,6 +696,8 @@ export interface components {
             shared_rw?: boolean;
         };
         SandboxSpecRequest: {
+            /** @description Allow trusted processes in this Box to use the creator's project compute access, including creating further recursive Boxes. Off by default. Each Box is billed independently. */
+            recursive?: boolean;
             runtime?: components["schemas"]["SandboxRuntime"];
             cpu?: components["schemas"]["CpuRequest"];
             accelerator?: components["schemas"]["AcceleratorRequest"];

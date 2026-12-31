@@ -126,6 +126,7 @@ class SandboxVolumeMount(TypedDict):
 
 
 class SandboxSpecRequest(TypedDict):
+    recursive: NotRequired[bool]
     runtime: NotRequired[SandboxRuntime]
     cpu: NotRequired[CpuRequest]
     accelerator: NotRequired[AcceleratorRequest]

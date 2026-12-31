@@ -807,8 +807,11 @@ type SandboxSpecRequest struct {
 	Ingress                   *SandboxIngress       `json:"ingress,omitempty"`
 
 	// Life Lifetime from first running state (e.g. 30m, 2h, 7d).
-	Life         *string               `json:"life,omitempty"`
-	Network      *SandboxNetworkMode   `json:"network,omitempty"`
+	Life    *string             `json:"life,omitempty"`
+	Network *SandboxNetworkMode `json:"network,omitempty"`
+
+	// Recursive Allow trusted processes in this Box to use the creator's project compute access, including creating further recursive Boxes. Off by default. Each Box is billed independently.
+	Recursive    *bool                 `json:"recursive,omitempty"`
 	Runtime      *SandboxRuntime       `json:"runtime,omitempty"`
 	VolumeMounts *[]SandboxVolumeMount `json:"volume_mounts,omitempty"`
 }

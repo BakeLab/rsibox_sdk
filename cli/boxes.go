@@ -577,6 +577,7 @@ func boxCreateCmd(a *app) *cobra.Command {
 		gpu                       string
 		accelerator               string
 		allowGPUDynamicAllocation bool
+		recursive                 bool
 		cores                     int
 		memorySpec                string
 		diskSpec                  string
@@ -602,6 +603,12 @@ func boxCreateCmd(a *app) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			spec := &gen.SandboxSpecRequest{}
+			if recursive {
+				if network == string(gen.None) {
+					return errors.New("--recursive requires network access to rsibox.ai")
+				}
+				spec.Recursive = rsibox.Ptr(true)
+			}
 
 			if cmd.Flags().Changed("gpu") && cmd.Flags().Changed("accelerator") {
 				return errors.New("cannot specify both --gpu and --accelerator")
@@ -801,6 +808,7 @@ func boxCreateCmd(a *app) *cobra.Command {
 	fs.StringVar(&name, "name", "", "Sandbox name")
 	fs.StringVar(&gpu, "gpu", "", "GPU spec: MODEL[:COUNT], class=cuda|rocm|xpu|mps[,arch=ARCH][:COUNT], or select (interactive)")
 	fs.StringVar(&accelerator, "accelerator", "", "Alias for --gpu")
+	fs.BoolVar(&recursive, "recursive", false, "Allow trusted processes in this Box to manage project compute and create billable Boxes as you")
 	fs.BoolVar(&allowGPUDynamicAllocation, "allow-gpu-dynamic-allocation", false, "Allow attaching and detaching GPUs dynamically after the sandbox starts (fixed at creation)")
 	fs.IntVar(&cores, "cores", 0, "Number of vCPUs")
 	fs.StringVar(&memorySpec, "memory", "", "Memory capacity (e.g. 8GiB, 4096MiB)")
