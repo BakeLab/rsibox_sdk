@@ -326,7 +326,7 @@ func (c *Client) ComputeHealth(ctx context.Context) (gen.ComputeHealthResponse, 
 	return out, err
 }
 
-// KeyedOption configures idempotency for sandbox creation, exec and quiesce.
+// KeyedOption configures idempotency for sandbox creation, extend, exec and quiesce.
 type KeyedOption func(*keyedConfig)
 
 type keyedConfig struct {
@@ -461,6 +461,34 @@ func (c *Client) SetSandboxNetwork(ctx context.Context, sandboxID string, req ge
 	path := "/compute/v1/sandboxes/" + url.PathEscape(sandboxID) + "/network"
 	minTimeout := time.Duration(waitS*float64(time.Second)) + 15*time.Second
 	err := c.doJSON(ctx, http.MethodPost, path, q, req, &out, true, "", minTimeout)
+	return out, err
+}
+
+// ExtendSandboxRequest is the request body for POST /compute/v1/sandboxes/{sandbox_id}/extend.
+type ExtendSandboxRequest struct {
+	Duration          string `json:"duration"`
+	ExpectedExpiresMs *int64 `json:"expected_expires_ms,omitempty"`
+}
+
+// ExtendSandbox calls POST /compute/v1/sandboxes/{sandbox_id}/extend.
+func (c *Client) ExtendSandbox(ctx context.Context, sandboxID string, req ExtendSandboxRequest, opts ...KeyedOption) (gen.SandboxResponse, error) {
+	if err := validatePathSegment(sandboxID, "sandbox_id"); err != nil {
+		return gen.SandboxResponse{}, err
+	}
+	req.Duration = strings.TrimSpace(req.Duration)
+	if req.Duration == "" {
+		return gen.SandboxResponse{}, errors.New("duration is required")
+	}
+	if req.ExpectedExpiresMs != nil && *req.ExpectedExpiresMs <= 0 {
+		return gen.SandboxResponse{}, errors.New("expected_expires_ms must be a positive Unix timestamp in milliseconds")
+	}
+	key, err := idempotencyKey(opts)
+	if err != nil {
+		return gen.SandboxResponse{}, err
+	}
+	var out gen.SandboxResponse
+	path := "/compute/v1/sandboxes/" + url.PathEscape(sandboxID) + "/extend"
+	err = c.doJSON(ctx, http.MethodPost, path, nil, req, &out, true, key, 0)
 	return out, err
 }
 
