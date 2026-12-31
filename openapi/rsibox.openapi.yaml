@@ -1422,6 +1422,9 @@ components:
         read_only:
           type: boolean
           description: Mount the volume read-only inside the guest.
+        shared_rw:
+          type: boolean
+          description: Mount the volume in shared read-write mode across multiple sandboxes.
 
     SandboxSpecRequest:
       type: object

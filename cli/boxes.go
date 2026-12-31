@@ -283,7 +283,7 @@ func parseVolumeMountSpec(raw string) (gen.SandboxVolumeMount, error) {
 	s := strings.TrimSpace(raw)
 	parts := strings.Split(s, ":")
 	if len(parts) < 2 || len(parts) > 3 {
-		return gen.SandboxVolumeMount{}, fmt.Errorf("invalid --volume %q (expected VOLUME_ID:MOUNT_PATH[:ro|rw])", raw)
+		return gen.SandboxVolumeMount{}, fmt.Errorf("invalid --volume %q (expected VOLUME_ID:MOUNT_PATH[:ro|rw|shared_rw])", raw)
 	}
 	volID := strings.TrimSpace(parts[0])
 	if !volumeIDPattern.MatchString(volID) {
@@ -303,8 +303,11 @@ func parseVolumeMountSpec(raw string) (gen.SandboxVolumeMount, error) {
 			mount.ReadOnly = rsibox.Ptr(true)
 		case "rw":
 			// Default is read-write.
+		case "shared_rw":
+			mount.ReadOnly = rsibox.Ptr(false)
+			mount.SharedRw = rsibox.Ptr(true)
 		default:
-			return gen.SandboxVolumeMount{}, fmt.Errorf("invalid --volume mode %q in %q (expected ro or rw)", parts[2], raw)
+			return gen.SandboxVolumeMount{}, fmt.Errorf("invalid --volume mode %q in %q (expected ro, rw, or shared_rw)", parts[2], raw)
 		}
 	}
 	return mount, nil
@@ -806,7 +809,7 @@ func boxCreateCmd(a *app) *cobra.Command {
 	fs.IntSliceVar(&ingressPorts, "ingress-port", nil, "Guest loopback TCP port exposed via TLS tunnel (repeatable)")
 	fs.StringArrayVar(&ingressCIDRs, "ingress-allow-cidr", nil, "IPv4 CIDR allowed to access ingress ports (repeatable)")
 	fs.StringArrayVar(&exposeSpecs, "expose", nil, "Expose guest TCP port for direct P2P access: PORT[:NAME][:tcp|http] (repeatable)")
-	fs.StringArrayVar(&volumeMounts, "volume", nil, "Mount a persistent regional volume inside the guest: VOLUME_ID:MOUNT_PATH[:ro|rw] (repeatable)")
+	fs.StringArrayVar(&volumeMounts, "volume", nil, "Mount a persistent regional volume inside the guest: VOLUME_ID:MOUNT_PATH[:ro|rw|shared_rw] (repeatable)")
 	fs.StringArrayVar(&s3Mounts, "s3-mount", nil, "Mount an S3 bucket inside the guest via mount-s3: s3://<bucket>[/<prefix>]:<guest_mount_path>[:ro|rw] (repeatable)")
 	fs.StringVar(&s3Endpoint, "s3-endpoint", "", "Custom S3-compatible endpoint URL for --s3-mount (e.g. Cloudflare R2, Aliyun OSS, MinIO)")
 	fs.StringVar(&s3Region, "s3-region", "", "S3 region for --s3-mount (defaults to AWS_REGION / AWS_DEFAULT_REGION)")

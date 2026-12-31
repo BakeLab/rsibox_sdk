@@ -692,6 +692,8 @@ export interface components {
             mount_path: string;
             /** @description Mount the volume read-only inside the guest. */
             read_only?: boolean;
+            /** @description Mount the volume in shared read-write mode across multiple sandboxes. */
+            shared_rw?: boolean;
         };
         SandboxSpecRequest: {
             runtime?: components["schemas"]["SandboxRuntime"];

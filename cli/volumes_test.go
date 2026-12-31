@@ -2,8 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -24,8 +27,17 @@ func TestParseVolumeSizeAndMountSpec(t *testing.T) {
 	}
 
 	m, err := parseVolumeMountSpec("vol_0123456789abcdef0123:/workspace:ro")
-	if err != nil || m.VolumeId != "vol_0123456789abcdef0123" || m.MountPath != "/workspace" || m.ReadOnly == nil || !*m.ReadOnly {
-		t.Fatalf("parseVolumeMountSpec = %+v, %v", m, err)
+	if err != nil || m.VolumeId != "vol_0123456789abcdef0123" || m.MountPath != "/workspace" || m.ReadOnly == nil || !*m.ReadOnly || m.SharedRw != nil {
+		t.Fatalf("parseVolumeMountSpec(ro) = %+v, %v", m, err)
+	}
+	mRW, err := parseVolumeMountSpec("vol_0123456789abcdef0123:/workspace:rw")
+	if err != nil || mRW.ReadOnly != nil || mRW.SharedRw != nil {
+		t.Fatalf("parseVolumeMountSpec(rw) = %+v, %v", mRW, err)
+	}
+	mShared, err := parseVolumeMountSpec("vol_0123456789abcdef0123:/project:shared_rw")
+	if err != nil || mShared.VolumeId != "vol_0123456789abcdef0123" || mShared.MountPath != "/project" ||
+		mShared.ReadOnly == nil || *mShared.ReadOnly || mShared.SharedRw == nil || !*mShared.SharedRw {
+		t.Fatalf("parseVolumeMountSpec(shared_rw) = %+v, %v", mShared, err)
 	}
 	for _, bad := range []string{"vol_0123456789abcdef0123:/", "vol_0123456789abcdef0123:relative", "vol_0123456789abcdef0123:/a/../b", "badid:/data", "vol_0123456789abcdef0123:/data:bogus"} {
 		if _, err := parseVolumeMountSpec(bad); err == nil {
@@ -35,18 +47,40 @@ func TestParseVolumeSizeAndMountSpec(t *testing.T) {
 }
 
 func TestVolumesCLIAndBoxVolumeMount(t *testing.T) {
-	var gotBoxMounts []map[string]any
+	var (
+		gotBoxMounts  []map[string]any
+		gotCreateBody map[string]any
+		uploadedBytes []byte
+		gotMkdirPath  string
+		gotRename     [2]string
+		gotDeleteFile string
+		gotDeleteRec  string
+	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/volumes":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewDecoder(r.Body).Decode(&gotCreateBody)
 			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"id":"vol_0123456789abcdef0123","name":"exp-data","size_gib":100,"region":"us-west","state":"ready","created_ms":1700000000000}`))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":              "vol_0123456789abcdef0123",
+				"name":            gotCreateBody["name"],
+				"kind":            gotCreateBody["kind"],
+				"size_gib":        gotCreateBody["size_gib"],
+				"used_bytes":      int64(512 << 20),
+				"available_bytes": int64(99 << 30),
+				"region":          "us-west",
+				"state":           "ready",
+				"created_ms":      1700000000000,
+			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/volumes":
-			_, _ = w.Write([]byte(`{"items":[{"id":"vol_0123456789abcdef0123","name":"exp-data","size_gib":100,"region":"us-west","state":"ready","created_ms":1700000000000,"attachments":[{"mount_path":"/workspace","read_only":false,"attached_ms":1700000005000}]}]}`))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"items":[{"id":"vol_0123456789abcdef0123","name":"project-drive","kind":"project_drive","size_gib":100,"used_bytes":536870912,"region":"us-west","state":"ready","created_ms":1700000000000,"attachments":[{"mount_path":"/workspace","read_only":false,"attached_ms":1700000005000}]}]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123":
-			_, _ = w.Write([]byte(`{"id":"vol_0123456789abcdef0123","name":"exp-data","size_gib":100,"region":"us-west","state":"ready","created_ms":1700000000000,"attachments":[{"mount_path":"/workspace","read_only":false,"attached_ms":1700000005000}]}`))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"vol_0123456789abcdef0123","name":"exp-data","kind":"project_drive","size_gib":100,"used_bytes":536870912,"region":"us-west","state":"ready","created_ms":1700000000000,"attachments":[{"mount_path":"/workspace","read_only":false,"attached_ms":1700000005000}]}`))
 		case r.Method == http.MethodPatch && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123":
+			w.Header().Set("Content-Type", "application/json")
 			var body struct {
 				SizeGiB int    `json:"size_gib"`
 				Project string `json:"project"`
@@ -68,8 +102,45 @@ func TestVolumesCLIAndBoxVolumeMount(t *testing.T) {
 				"updated_ms": 1700001000000,
 			})
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123":
+			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"ok":true,"id":"vol_0123456789abcdef0123","released_ms":1700003600000}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123/files":
+			if r.URL.Query().Get("download") == "1" {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				_, _ = w.Write([]byte("hello volume drive"))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"path":"data","items":[{"name":"train.csv","type":"file","size":2048,"mtime_ms":1700000000000},{"name":"checkpoints","type":"dir","mtime_ms":1700000000000}]}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123/files":
+			w.Header().Set("Content-Type", "application/json")
+			chunk, _ := io.ReadAll(r.Body)
+			uploadedBytes = append(uploadedBytes, chunk...)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123/mkdir":
+			w.Header().Set("Content-Type", "application/json")
+			var body struct {
+				Path string `json:"path"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotMkdirPath = body.Path
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123/rename":
+			w.Header().Set("Content-Type", "application/json")
+			var body struct {
+				From string `json:"from"`
+				To   string `json:"to"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotRename = [2]string{body.From, body.To}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/volumes/vol_0123456789abcdef0123/files":
+			w.Header().Set("Content-Type", "application/json")
+			gotDeleteFile = r.URL.Query().Get("path")
+			gotDeleteRec = r.URL.Query().Get("recursive")
+			_, _ = w.Write([]byte(`{"ok":true}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes":
+			w.Header().Set("Content-Type", "application/json")
 			var body struct {
 				Spec struct {
 					VolumeMounts []map[string]any `json:"volume_mounts"`
@@ -95,13 +166,17 @@ func TestVolumesCLIAndBoxVolumeMount(t *testing.T) {
 		return out
 	}
 
-	out := run("--project", "research", "volumes", "create", "--name", "exp-data", "--size", "100GiB")
-	if !strings.Contains(out, "vol_0123456789abcdef0123") || !strings.Contains(out, "100 GiB") {
-		t.Fatalf("unexpected create output:\n%s", out)
+	out := run("--project", "research", "volumes", "create", "--project-drive", "--size", "100GiB")
+	if !strings.Contains(out, "vol_0123456789abcdef0123") || !strings.Contains(out, "project_drive") {
+		t.Fatalf("unexpected project-drive create output:\n%s", out)
 	}
-	lsOut := run("--project", "research", "volumes", "ls")
-	if !strings.Contains(lsOut, "/workspace") {
-		t.Fatalf("unexpected ls output:\n%s", lsOut)
+	if gotCreateBody["name"] != "project-drive" || gotCreateBody["kind"] != "project_drive" {
+		t.Fatalf("unexpected project-drive create payload: %#v", gotCreateBody)
+	}
+
+	listOut := run("--project", "research", "volumes", "list")
+	if !strings.Contains(listOut, "KIND") || !strings.Contains(listOut, "USED") || !strings.Contains(listOut, "project_drive") || !strings.Contains(listOut, "512.0 MiB") {
+		t.Fatalf("unexpected list output:\n%s", listOut)
 	}
 	getOut := run("--project", "research", "volumes", "get", "vol_0123456789abcdef0123")
 	if !strings.Contains(getOut, "MOUNT_PATH") || !strings.Contains(getOut, "/workspace") {
@@ -119,14 +194,57 @@ func TestVolumesCLIAndBoxVolumeMount(t *testing.T) {
 	if _, _, err := runCLI(t, "--project", "research", "volumes", "resize", "vol_0123456789abcdef0123", "--size", "0"); err == nil {
 		t.Fatal("expected error for invalid resize --size 0")
 	}
-	rmOut := run("--project", "research", "volumes", "rm", "vol_0123456789abcdef0123")
-	if !strings.Contains(rmOut, "Deleted volume vol_0123456789abcdef0123") {
-		t.Fatalf("unexpected rm output:\n%s", rmOut)
+
+	// File subcommands
+	lsOut := run("--project", "research", "volumes", "ls", "vol_0123456789abcdef0123", "data")
+	if !strings.Contains(lsOut, "train.csv") || !strings.Contains(lsOut, "checkpoints") {
+		t.Fatalf("unexpected volumes ls output:\n%s", lsOut)
+	}
+	run("--project", "research", "volumes", "mkdir", "vol_0123456789abcdef0123", "data/sub")
+	if gotMkdirPath != "data/sub" {
+		t.Fatalf("mkdir path = %q, want data/sub", gotMkdirPath)
+	}
+
+	tmpDir := t.TempDir()
+	srcFile := filepath.Join(tmpDir, "in.txt")
+	if err := os.WriteFile(srcFile, []byte("upload payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("--project", "research", "volumes", "upload", "vol_0123456789abcdef0123", srcFile, "data/in.txt")
+	if string(uploadedBytes) != "upload payload" {
+		t.Fatalf("uploadedBytes = %q, want %q", uploadedBytes, "upload payload")
+	}
+
+	dstFile := filepath.Join(tmpDir, "out.txt")
+	run("--project", "research", "volumes", "download", "vol_0123456789abcdef0123", "data/in.txt", dstFile)
+	gotDownloaded, err := os.ReadFile(dstFile)
+	if err != nil || string(gotDownloaded) != "hello volume drive" {
+		t.Fatalf("downloaded = %q (%v), want %q", gotDownloaded, err, "hello volume drive")
+	}
+
+	run("--project", "research", "volumes", "rename", "vol_0123456789abcdef0123", "data/in.txt", "data/renamed.txt")
+	if gotRename != [2]string{"data/in.txt", "data/renamed.txt"} {
+		t.Fatalf("rename = %v", gotRename)
+	}
+	run("--project", "research", "volumes", "rm", "vol_0123456789abcdef0123", "data/sub", "-r")
+	if gotDeleteFile != "data/sub" || gotDeleteRec != "true" {
+		t.Fatalf("rm = path:%q recursive:%q", gotDeleteFile, gotDeleteRec)
+	}
+
+	delOut := run("--project", "research", "volumes", "delete", "vol_0123456789abcdef0123")
+	if !strings.Contains(delOut, "Deleted volume vol_0123456789abcdef0123") {
+		t.Fatalf("unexpected delete output:\n%s", delOut)
 	}
 	run("box", "create", "--name", "train", "--no-wait",
 		"--volume", "vol_0123456789abcdef0123:/workspace",
-		"--volume", "vol_fedcba9876543210fedc:/models:ro")
-	if len(gotBoxMounts) != 2 || gotBoxMounts[0]["mount_path"] != "/workspace" || gotBoxMounts[1]["read_only"] != true {
+		"--volume", "vol_fedcba9876543210fedc:/models:ro",
+		"--volume", "vol_11223344556677889900:/project:shared_rw")
+	if len(gotBoxMounts) != 3 ||
+		gotBoxMounts[0]["mount_path"] != "/workspace" ||
+		gotBoxMounts[1]["read_only"] != true ||
+		gotBoxMounts[2]["mount_path"] != "/project" ||
+		gotBoxMounts[2]["read_only"] != false ||
+		gotBoxMounts[2]["shared_rw"] != true {
 		t.Fatalf("unexpected volume_mounts payload: %#v", gotBoxMounts)
 	}
 }

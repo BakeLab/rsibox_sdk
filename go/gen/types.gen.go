@@ -834,6 +834,9 @@ type SandboxVolumeMount struct {
 	// ReadOnly Mount the volume read-only inside the guest.
 	ReadOnly *bool `json:"read_only,omitempty"`
 
+	// SharedRw Mount the volume in shared read-write mode across multiple sandboxes.
+	SharedRw *bool `json:"shared_rw,omitempty"`
+
 	// VolumeId Persistent regional volume ID (e.g. vol_...).
 	VolumeId string `json:"volume_id"`
 }
