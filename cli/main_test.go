@@ -2178,3 +2178,142 @@ func TestParseSizeMiBOverflowAndAuthRedirectGuards(t *testing.T) {
 		t.Fatalf("expected cross-origin redirect error, got %v", err)
 	}
 }
+
+func TestBoxExtendCommand(t *testing.T) {
+	const expectedExp int64 = 1770000000000
+	const newExp int64 = 1770007200000
+
+	type extendCall struct {
+		path string
+		key  string
+		body map[string]any
+	}
+	var (
+		mu    sync.Mutex
+		calls []extendCall
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/compute/v1/sandboxes/sb_123/extend" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode body: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		calls = append(calls, extendCall{
+			path: r.URL.Path,
+			key:  r.Header.Get("Idempotency-Key"),
+			body: body,
+		})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id":"sb_123","name":"my-box","state":"running","spec":{"life":"4h","expires_ms":%d}}`, newExp)
+	}))
+	t.Cleanup(server.Close)
+	setupCLIEnv(t, server.URL, testAPIKey)
+
+	// 1. Positional duration with human-readable output.
+	out, _, err := runCLI(t, "box", "extend", "sb_123", "2h")
+	if err != nil {
+		t.Fatalf("box extend positional failed: %v", err)
+	}
+	wantExpires := time.UnixMilli(newExp).UTC().Format(time.RFC3339)
+	for _, want := range []string{"sb_123", "my-box", "running", "4h", wantExpires} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("box extend output missing %q:\n%s", want, out)
+		}
+	}
+
+	// 2. --duration flag + --expected-expires-ms + --idempotency-key + --json.
+	out, _, err = runCLI(t, "box", "extend", "sb_123",
+		"--duration", "30m",
+		"--expected-expires-ms", fmt.Sprintf("%d", expectedExp),
+		"--idempotency-key", "ext-key-1",
+		"--json",
+	)
+	if err != nil {
+		t.Fatalf("box extend --duration --json failed: %v", err)
+	}
+	var got struct {
+		ID    string `json:"id"`
+		Name  string `json:"name"`
+		State string `json:"state"`
+		Spec  struct {
+			Life      string `json:"life"`
+			ExpiresMs int64  `json:"expires_ms"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("invalid JSON output: %v\n%s", err, out)
+	}
+	if got.ID != "sb_123" || got.Name != "my-box" || got.State != "running" || got.Spec.Life != "4h" || got.Spec.ExpiresMs != newExp {
+		t.Fatalf("unexpected JSON response: %+v", got)
+	}
+
+	mu.Lock()
+	if len(calls) != 2 {
+		mu.Unlock()
+		t.Fatalf("expected 2 extend requests, got %d", len(calls))
+	}
+	c0, c1 := calls[0], calls[1]
+	mu.Unlock()
+
+	if c0.body["duration"] != "2h" {
+		t.Fatalf("call 0 duration = %v, want 2h", c0.body["duration"])
+	}
+	if _, ok := c0.body["expected_expires_ms"]; ok {
+		t.Fatalf("call 0 unexpectedly sent expected_expires_ms: %v", c0.body)
+	}
+	if c0.key == "" {
+		t.Fatal("call 0 missing auto-generated Idempotency-Key")
+	}
+
+	if c1.body["duration"] != "30m" {
+		t.Fatalf("call 1 duration = %v, want 30m", c1.body["duration"])
+	}
+	if gotExp, ok := c1.body["expected_expires_ms"].(float64); !ok || int64(gotExp) != expectedExp {
+		t.Fatalf("call 1 expected_expires_ms = %v, want %d", c1.body["expected_expires_ms"], expectedExp)
+	}
+	if c1.key != "ext-key-1" {
+		t.Fatalf("call 1 Idempotency-Key = %q, want ext-key-1", c1.key)
+	}
+
+	// 3. Validation error cases.
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "missing duration",
+			args: []string{"box", "extend", "sb_123"},
+			want: "duration is required",
+		},
+		{
+			name: "both positional and flag",
+			args: []string{"box", "extend", "sb_123", "2h", "--duration", "30m"},
+			want: "cannot specify duration both",
+		},
+		{
+			name: "non-positive expected-expires-ms",
+			args: []string{"box", "extend", "sb_123", "2h", "--expected-expires-ms", "0"},
+			want: "positive Unix timestamp",
+		},
+		{
+			name: "explicit empty idempotency key",
+			args: []string{"box", "extend", "sb_123", "2h", "--idempotency-key", ""},
+			want: "Idempotency-Key",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := runCLI(t, tc.args...); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("runCLI(%v) err = %v, want substring %q", tc.args, err, tc.want)
+			}
+		})
+	}
+}

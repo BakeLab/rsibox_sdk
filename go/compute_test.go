@@ -497,3 +497,98 @@ func TestDirectTransferTransientUnavailabilityNotCached(t *testing.T) {
 		})
 	}
 }
+
+func TestExtendSandbox(t *testing.T) {
+	const expectedExp int64 = 1770000000000
+	const newExp int64 = 1770007200000
+
+	for _, tc := range []struct {
+		name string
+		key  string
+		exp  *int64
+	}{
+		{name: "auto_key_without_expected", key: "", exp: nil},
+		{name: "explicit_key_with_expected", key: "extend-1", exp: rsibox.Ptr(expectedExp)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var keys []string
+			var bodies []map[string]any
+			var mu sync.Mutex
+			c := computeClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.RequestURI() != "/compute/v1/sandboxes/sb%2F1/extend" {
+					t.Errorf("unexpected extend request %s %s", r.Method, r.URL.RequestURI())
+				}
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode extend body: %v", err)
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				keys = append(keys, r.Header.Get("Idempotency-Key"))
+				bodies = append(bodies, body)
+				if len(keys) == 1 {
+					w.Header().Set("Retry-After", "0")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"id":"sb/1","name":"my-box","state":"running","spec":{"life":"4h","expires_ms":%d}}`, newExp)
+			})
+
+			req := rsibox.ExtendSandboxRequest{
+				Duration:          "2h",
+				ExpectedExpiresMs: tc.exp,
+			}
+			var opts []rsibox.KeyedOption
+			if tc.key != "" {
+				opts = append(opts, rsibox.WithIdempotencyKey(tc.key))
+			}
+
+			box, err := c.ExtendSandbox(t.Context(), "sb/1", req, opts...)
+			if err != nil {
+				t.Fatalf("ExtendSandbox: %v", err)
+			}
+			if box.Id != "sb/1" || box.Name != "my-box" || box.State != "running" {
+				t.Fatalf("unexpected sandbox: %+v", box)
+			}
+			if box.Spec.Life == nil || *box.Spec.Life != "4h" {
+				t.Fatalf("unexpected life: %v", box.Spec.Life)
+			}
+			if box.Spec.ExpiresMs == nil || *box.Spec.ExpiresMs != newExp {
+				t.Fatalf("unexpected expires_ms: %v", box.Spec.ExpiresMs)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(keys) != 2 || keys[0] == "" || keys[0] != keys[1] || (tc.key != "" && keys[0] != tc.key) {
+				t.Fatalf("unexpected idempotency keys: %v", keys)
+			}
+			for i, b := range bodies {
+				if b["duration"] != "2h" {
+					t.Fatalf("attempt %d duration = %v, want 2h", i, b["duration"])
+				}
+				if tc.exp == nil {
+					if _, ok := b["expected_expires_ms"]; ok {
+						t.Fatalf("attempt %d unexpectedly sent expected_expires_ms: %v", i, b)
+					}
+				} else if got, ok := b["expected_expires_ms"].(float64); !ok || int64(got) != expectedExp {
+					t.Fatalf("attempt %d expected_expires_ms = %v, want %d", i, b["expected_expires_ms"], expectedExp)
+				}
+			}
+		})
+	}
+
+	// Validation errors fail client-side without hitting the server.
+	c := scriptedClient(t)
+	if _, err := c.ExtendSandbox(t.Context(), "..", rsibox.ExtendSandboxRequest{Duration: "1h"}); err == nil {
+		t.Fatal("accepted invalid sandbox_id")
+	}
+	if _, err := c.ExtendSandbox(t.Context(), "sb_1", rsibox.ExtendSandboxRequest{Duration: "   "}); err == nil {
+		t.Fatal("accepted empty duration")
+	}
+	if _, err := c.ExtendSandbox(t.Context(), "sb_1", rsibox.ExtendSandboxRequest{Duration: "1h", ExpectedExpiresMs: rsibox.Ptr(int64(0))}); err == nil {
+		t.Fatal("accepted non-positive expected_expires_ms")
+	}
+	if _, err := c.ExtendSandbox(t.Context(), "sb_1", rsibox.ExtendSandboxRequest{Duration: "1h"}, rsibox.WithIdempotencyKey("")); err == nil {
+		t.Fatal("accepted explicit empty idempotency key")
+	}
+}

@@ -561,6 +561,7 @@ func boxCommand(a *app) *cobra.Command {
 		boxUploadCmd(a),
 		boxDownloadCmd(a),
 		boxNetworkCmd(a),
+		boxExtendCmd(a),
 		boxPackageSetCmd(a),
 		boxExposeCmd(a),
 		boxPortForwardCmd(a),
@@ -1478,6 +1479,78 @@ func boxQuiesceCmd(a *app) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&key, "idempotency-key", "", "Reuse this key when retrying an uncertain quiesce")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output execution metadata as JSON")
+	return cmd
+}
+
+func boxExtendCmd(a *app) *cobra.Command {
+	var (
+		duration          string
+		expectedExpiresMs int64
+		idempotencyKey    string
+		asJSON            bool
+	)
+	cmd := &cobra.Command{
+		Use:   "extend <BOX> [DURATION]",
+		Short: "Extend the lifetime of a running sandbox",
+		Args:  cobra.RangeArgs(1, 2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			boxID := args[0]
+			hasFlagDuration := cmd.Flags().Changed("duration")
+			if len(args) == 2 && hasFlagDuration {
+				return errors.New("cannot specify duration both as a positional argument and via --duration")
+			}
+			dur := duration
+			if len(args) == 2 {
+				dur = args[1]
+			}
+			dur = strings.TrimSpace(dur)
+			if dur == "" {
+				return errors.New("duration is required (pass a positional argument like '2h' or --duration)")
+			}
+
+			req := rsibox.ExtendSandboxRequest{Duration: dur}
+			if cmd.Flags().Changed("expected-expires-ms") {
+				if expectedExpiresMs <= 0 {
+					return errors.New("--expected-expires-ms must be a positive Unix timestamp in milliseconds")
+				}
+				req.ExpectedExpiresMs = &expectedExpiresMs
+			}
+
+			var opts []rsibox.KeyedOption
+			if cmd.Flags().Changed("idempotency-key") {
+				opts = append(opts, rsibox.WithIdempotencyKey(idempotencyKey))
+			}
+
+			c, err := a.client()
+			if err != nil {
+				return err
+			}
+			box, err := c.ExtendSandbox(cmd.Context(), boxID, req, opts...)
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return writeJSON(cmd.OutOrStdout(), box)
+			}
+			pairs := [][2]string{
+				{"ID", box.Id},
+				{"Name", dash(box.Name)},
+				{"State", box.State},
+			}
+			if box.Spec.Life != nil && *box.Spec.Life != "" {
+				pairs = append(pairs, [2]string{"Life", *box.Spec.Life})
+			}
+			if box.Spec.ExpiresMs != nil && *box.Spec.ExpiresMs > 0 {
+				pairs = append(pairs, [2]string{"Expires", time.UnixMilli(*box.Spec.ExpiresMs).UTC().Format(time.RFC3339)})
+			}
+			return writeKeyValues(cmd.OutOrStdout(), pairs)
+		},
+	}
+	fs := cmd.Flags()
+	fs.StringVar(&duration, "duration", "", "Lifetime extension duration (e.g. 30m, 2h, 1d)")
+	fs.Int64Var(&expectedExpiresMs, "expected-expires-ms", 0, "Expected current expiration timestamp in Unix milliseconds")
+	fs.StringVar(&idempotencyKey, "idempotency-key", "", "Idempotency-Key for safe retries")
+	fs.BoolVar(&asJSON, "json", false, "Output updated sandbox record as JSON")
 	return cmd
 }
 
