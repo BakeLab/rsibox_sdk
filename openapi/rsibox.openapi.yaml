@@ -1474,6 +1474,9 @@ components:
       properties:
         name:
           type: string
+        snapshot_id:
+          type: string
+          description: Optional ready snapshot ID to restore the sandbox disk from.
         spec:
           $ref: '#/components/schemas/SandboxSpecRequest'
 

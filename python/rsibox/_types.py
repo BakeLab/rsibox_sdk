@@ -143,6 +143,7 @@ class SandboxSpecRequest(TypedDict):
 
 class CreateSandboxRequest(TypedDict):
     name: NotRequired[str]
+    snapshot_id: NotRequired[str]
     spec: NotRequired[SandboxSpecRequest]
 
 

@@ -716,6 +716,8 @@ export interface components {
         };
         CreateSandboxRequest: {
             name?: string;
+            /** @description Optional ready snapshot ID to restore the sandbox disk from. */
+            snapshot_id?: string;
             spec?: components["schemas"]["SandboxSpecRequest"];
         };
         SandboxCpuSpec: {

@@ -182,8 +182,11 @@ type CreateNodeEnrollTicketRequest struct {
 
 // CreateSandboxRequest defines model for CreateSandboxRequest.
 type CreateSandboxRequest struct {
-	Name *string             `json:"name,omitempty"`
-	Spec *SandboxSpecRequest `json:"spec,omitempty"`
+	Name *string `json:"name,omitempty"`
+
+	// SnapshotId Optional ready snapshot ID to restore the sandbox disk from.
+	SnapshotId *string             `json:"snapshot_id,omitempty"`
+	Spec       *SandboxSpecRequest `json:"spec,omitempty"`
 }
 
 // CreditExpiry defines model for CreditExpiry.

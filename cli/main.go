@@ -88,6 +88,7 @@ func newRootCmd() *cobra.Command {
 		groupCommand(a),
 		datasetsCommand(a),
 		volumesCommand(a),
+		snapshotsCommand(a),
 		enrollCommand(a),
 		nodesCommand(a),
 	)
