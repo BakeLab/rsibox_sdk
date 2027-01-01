@@ -11,60 +11,25 @@ import (
 // ── Groups (/v1/groups*) — 4 operations ─────────────────────────────────────
 
 // GroupRoleSpec defines a homogeneous role slice inside a multi-node sandbox group.
-type GroupRoleSpec struct {
-	Role  string                 `json:"role"`
-	Count int                    `json:"count"`
-	Spec  gen.SandboxSpecRequest `json:"spec"`
-}
+type GroupRoleSpec = gen.GroupRoleSpec
 
 // CreateGroupRequest is the request body for POST /v1/groups.
-type CreateGroupRequest struct {
-	Name                   string          `json:"name,omitempty"`
-	Region                 string          `json:"region,omitempty"`
-	FailFast               *bool           `json:"fail_fast,omitempty"`
-	RequireSameFabricGroup *bool           `json:"require_same_fabric_group,omitempty"`
-	Roles                  []GroupRoleSpec `json:"roles"`
-}
+type CreateGroupRequest = gen.CreateGroupRequest
 
 // GroupPeer describes a rank-ordered peer member in a sandbox group.
-type GroupPeer struct {
-	Rank      int    `json:"rank"`
-	Role      string `json:"role"`
-	SandboxID string `json:"sandbox_id"`
-}
+type GroupPeer = gen.GroupPeer
 
 // GroupResponse is returned by POST /v1/groups and GET /v1/groups/{id}.
-type GroupResponse struct {
-	GroupID    string                `json:"group_id"`
-	ProjectID  string                `json:"project_id"`
-	Name       string                `json:"name"`
-	FailFast   bool                  `json:"fail_fast"`
-	CreatedMs  int64                 `json:"created_ms"`
-	WorldSize  int                   `json:"world_size"`
-	MasterAddr *string               `json:"master_addr,omitempty"`
-	MasterPort int                   `json:"master_port"`
-	Peers      []GroupPeer           `json:"peers"`
-	Members    []gen.SandboxResponse `json:"members"`
-}
+type GroupResponse = gen.GroupResponse
 
 // GroupListResponse is returned by GET /v1/groups.
-type GroupListResponse struct {
-	Items []GroupResponse `json:"items"`
-}
+type GroupListResponse = gen.GroupListResponse
 
 // GroupStopResult reports the stop outcome for a single member of a deleted group.
-type GroupStopResult struct {
-	SandboxID string `json:"sandbox_id"`
-	State     string `json:"state,omitempty"`
-	Code      string `json:"code,omitempty"`
-	Error     string `json:"error,omitempty"`
-}
+type GroupStopResult = gen.GroupStopResult
 
 // DeleteGroupResponse is returned by DELETE /v1/groups/{id}.
-type DeleteGroupResponse struct {
-	GroupID string            `json:"group_id"`
-	Results []GroupStopResult `json:"results"`
-}
+type DeleteGroupResponse = gen.DeleteGroupResponse
 
 // CreateGroup calls POST /v1/groups.
 func (c *Client) CreateGroup(ctx context.Context, req CreateGroupRequest) (GroupResponse, error) {

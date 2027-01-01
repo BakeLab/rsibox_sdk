@@ -6,43 +6,23 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/BakeLab/rsibox_sdk/go/gen"
 )
 
 // ── Snapshots (/v1/boxes/{id}/snapshots, /v1/snapshots*) ────────────────────
 
 // Snapshot represents a user-facing sandbox disk snapshot.
-type Snapshot struct {
-	ID            string  `json:"id"`
-	Name          string  `json:"name"`
-	State         string  `json:"state"`
-	SizeBytes     int64   `json:"size_bytes"`
-	BilledGiB     int     `json:"billed_gib"`
-	VirtualDiskMB int64   `json:"virtual_disk_mb"`
-	Arch          string  `json:"arch"`
-	GPUVendor     *string `json:"gpu_vendor,omitempty"`
-	GPUModel      *string `json:"gpu_model,omitempty"`
-	SourceBoxID   *string `json:"source_box_id,omitempty"`
-	Region        *string `json:"region,omitempty"`
-	CreatedAt     int64   `json:"created_at"`
-	ReadyAt       *int64  `json:"ready_at,omitempty"`
-}
+type Snapshot = gen.Snapshot
 
 // SnapshotListResponse is returned by GET /v1/snapshots.
-type SnapshotListResponse struct {
-	Items []Snapshot `json:"items"`
-}
+type SnapshotListResponse = gen.SnapshotListResponse
 
 // CreateSnapshotRequest is the request body for POST /v1/boxes/{id}/snapshots.
-type CreateSnapshotRequest struct {
-	Name string `json:"name"`
-}
+type CreateSnapshotRequest = gen.CreateSnapshotRequest
 
 // DeleteSnapshotResponse is returned by DELETE /v1/snapshots/{id}.
-type DeleteSnapshotResponse struct {
-	OK        bool  `json:"ok"`
-	ID        string `json:"id"`
-	DeletedAt int64 `json:"deleted_at,omitempty"`
-}
+type DeleteSnapshotResponse = gen.DeleteSnapshotResponse
 
 // SnapshotOptions configures optional query parameters for snapshot operations.
 type SnapshotOptions struct {

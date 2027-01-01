@@ -144,6 +144,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/compute/v1/sandboxes/{sandbox_id}/extend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Extend a running sandbox's lifetime */
+        post: operations["extendSandbox"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/compute/v1/sandboxes/{sandbox_id}/stop": {
         parameters: {
             query?: never;
@@ -586,6 +603,167 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List persistent regional volumes in a project */
+        get: operations["listVolumes"];
+        put?: never;
+        /** Create a persistent regional volume */
+        post: operations["createVolume"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{volume_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get details for a persistent regional volume */
+        get: operations["getVolume"];
+        put?: never;
+        post?: never;
+        /** Delete a persistent regional volume */
+        delete: operations["deleteVolume"];
+        options?: never;
+        head?: never;
+        /** Grow a persistent regional volume */
+        patch: operations["resizeVolume"];
+        trace?: never;
+    };
+    "/v1/volumes/{volume_id}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List directory entries or stream a file download from a persistent volume */
+        get: operations["getVolumeFiles"];
+        /** Upload or append a file chunk to a persistent volume */
+        put: operations["uploadVolumeFile"];
+        post?: never;
+        /** Delete a file or directory inside a persistent volume */
+        delete: operations["deleteVolumeFile"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{volume_id}/mkdir": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create a directory (and any missing parents) inside a persistent volume */
+        post: operations["mkdirVolume"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/boxes/{id}/snapshots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create a disk snapshot from a stopped sandbox */
+        post: operations["createBoxSnapshot"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/snapshots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List sandbox disk snapshots in a project */
+        get: operations["listSnapshots"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/snapshots/{snapshot_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get details for a sandbox disk snapshot */
+        get: operations["getSnapshot"];
+        put?: never;
+        post?: never;
+        /** Delete a sandbox disk snapshot */
+        delete: operations["deleteSnapshot"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List multi-node sandbox groups in a project */
+        get: operations["listGroups"];
+        put?: never;
+        /** Create a multi-node sandbox group */
+        post: operations["createGroup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/groups/{group_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get details for a multi-node sandbox group */
+        get: operations["getGroup"];
+        put?: never;
+        post?: never;
+        /** Stop all members of a multi-node sandbox group and delete the group */
+        delete: operations["deleteGroup"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -812,6 +990,15 @@ export interface components {
             sandbox_id: string;
             network: components["schemas"]["SandboxNetworkMode"];
             allowed_hosts: string[];
+        };
+        ExtendSandboxRequest: {
+            /** @description Extension duration (e.g. 30m, 2h, 1d). */
+            duration: string;
+            /**
+             * Format: int64
+             * @description Optional optimistic concurrency check matching the sandbox's current spec.expires_ms.
+             */
+            expected_expires_ms?: number;
         };
         SandboxStopResponse: {
             sandbox_id: string;
@@ -1267,6 +1454,155 @@ export interface components {
             /** Format: int64 */
             deleted_at: number;
         };
+        VolumeAttachment: {
+            mount_path: string;
+            read_only: boolean;
+            /** Format: int64 */
+            attached_ms?: number;
+        };
+        Volume: {
+            id: string;
+            name?: string | null;
+            kind?: string;
+            size_gib: number;
+            /** Format: int64 */
+            used_bytes?: number | null;
+            /** Format: int64 */
+            available_bytes?: number | null;
+            region?: string | null;
+            read_only?: boolean;
+            state?: string;
+            /** Format: int64 */
+            generation?: number;
+            /** Format: int64 */
+            created_ms: number;
+            /** Format: int64 */
+            updated_ms?: number;
+            attachments?: components["schemas"]["VolumeAttachment"][];
+        };
+        VolumeListResponse: {
+            items: components["schemas"]["Volume"][];
+        };
+        CreateVolumeRequest: {
+            name?: string;
+            kind?: string;
+            size_gib: number;
+            region?: string;
+            read_only?: boolean;
+            project?: string;
+        };
+        ResizeVolumeRequest: {
+            size_gib: number;
+            project?: string;
+        };
+        DeleteVolumeResponse: {
+            ok: boolean;
+            id: string;
+            /** Format: int64 */
+            released_ms?: number;
+        };
+        VolumeFileEntry: {
+            name: string;
+            path?: string;
+            type: string;
+            /** Format: int64 */
+            size?: number;
+            mode?: string;
+            /** Format: int64 */
+            mtime_ms?: number;
+        };
+        VolumeFileListResponse: {
+            path: string;
+            entries: components["schemas"]["VolumeFileEntry"][];
+            truncated?: boolean;
+        };
+        VolumeFileWriteResponse: {
+            ok?: boolean;
+            path?: string;
+            /** Format: int64 */
+            offset?: number;
+            /** Format: int64 */
+            bytes?: number;
+            /** Format: int64 */
+            size?: number;
+        };
+        MkdirVolumeRequest: {
+            path: string;
+        };
+        Snapshot: {
+            id: string;
+            name: string;
+            state: string;
+            /** Format: int64 */
+            size_bytes: number;
+            billed_gib: number;
+            /** Format: int64 */
+            virtual_disk_mb: number;
+            arch: string;
+            gpu_vendor?: string | null;
+            gpu_model?: string | null;
+            source_box_id?: string | null;
+            region?: string | null;
+            /** Format: int64 */
+            created_at: number;
+            /** Format: int64 */
+            ready_at?: number | null;
+        };
+        SnapshotListResponse: {
+            items: components["schemas"]["Snapshot"][];
+        };
+        CreateSnapshotRequest: {
+            name: string;
+        };
+        DeleteSnapshotResponse: {
+            ok: boolean;
+            id: string;
+            /** Format: int64 */
+            deleted_at?: number;
+        };
+        GroupRoleSpec: {
+            role: string;
+            count: number;
+            spec: components["schemas"]["SandboxSpecRequest"];
+        };
+        CreateGroupRequest: {
+            name?: string;
+            region?: string;
+            fail_fast?: boolean;
+            require_same_fabric_group?: boolean;
+            roles: components["schemas"]["GroupRoleSpec"][];
+        };
+        GroupPeer: {
+            rank: number;
+            role: string;
+            sandbox_id: string;
+        };
+        GroupResponse: {
+            group_id: string;
+            project_id: string;
+            name: string;
+            fail_fast: boolean;
+            /** Format: int64 */
+            created_ms: number;
+            world_size: number;
+            master_addr?: string | null;
+            master_port: number;
+            peers: components["schemas"]["GroupPeer"][];
+            members: components["schemas"]["SandboxResponse"][];
+        };
+        GroupListResponse: {
+            items: components["schemas"]["GroupResponse"][];
+        };
+        GroupStopResult: {
+            sandbox_id: string;
+            state?: string;
+            code?: string;
+            error?: string;
+        };
+        DeleteGroupResponse: {
+            group_id: string;
+            results: components["schemas"]["GroupStopResult"][];
+        };
     };
     responses: {
         /** @description Compute API error envelope */
@@ -1580,6 +1916,48 @@ export interface operations {
             400: components["responses"]["ComputeError"];
             404: components["responses"]["ComputeError"];
             502: components["responses"]["ComputeError"];
+            504: components["responses"]["ComputeError"];
+        };
+    };
+    extendSandbox: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description RSIBox project slug. Defaults to the key's bound project or "default". */
+                "X-Breadboard-Project"?: components["parameters"]["ProjectHeader"];
+                /** @description Durable project-scoped idempotency key (^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$). */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                sandbox_id: components["parameters"]["SandboxID"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExtendSandboxRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated sandbox record with extended expires_ms */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxResponse"];
+                };
+            };
+            400: components["responses"]["ComputeError"];
+            401: components["responses"]["ComputeError"];
+            402: components["responses"]["ComputeError"];
+            403: components["responses"]["ComputeError"];
+            404: components["responses"]["ComputeError"];
+            409: components["responses"]["ComputeError"];
+            429: components["responses"]["ComputeError"];
+            500: components["responses"]["ComputeError"];
+            502: components["responses"]["ComputeError"];
+            503: components["responses"]["ComputeError"];
             504: components["responses"]["ComputeError"];
         };
     };
@@ -2373,6 +2751,524 @@ export interface operations {
             401: components["responses"]["AccountError"];
             403: components["responses"]["AccountError"];
             404: components["responses"]["AccountError"];
+        };
+    };
+    listVolumes: {
+        parameters: {
+            query?: {
+                project?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Persistent volumes in the selected project */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeListResponse"];
+                };
+            };
+            401: components["responses"]["AccountError"];
+            404: components["responses"]["AccountError"];
+        };
+    };
+    createVolume: {
+        parameters: {
+            query?: {
+                project?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateVolumeRequest"];
+            };
+        };
+        responses: {
+            /** @description Created persistent volume */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Volume"];
+                };
+            };
+            400: components["responses"]["AccountError"];
+            401: components["responses"]["AccountError"];
+            402: components["responses"]["AccountError"];
+            403: components["responses"]["AccountError"];
+            404: components["responses"]["AccountError"];
+            409: components["responses"]["AccountError"];
+        };
+    };
+    getVolume: {
+        parameters: {
+            query?: {
+                project?: string;
+            };
+            header?: never;
+            path: {
+                volume_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Persistent volume details */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Volume"];
+                };
+            };
+            401: components["responses"]["AccountError"];
+            404: components["responses"]["AccountError"];
+        };
+    };
+    deleteVolume: {
+        parameters: {
+            query?: {
+                project?: string;
+            };
+            header?: never;
+            path: {
+                volume_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Volume deleted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteVolumeResponse"];
+                };
+            };
+            401: components["responses"]["AccountError"];
+            403: components["responses"]["AccountError"];
+            404: components["responses"]["AccountError"];
+            409: components["responses"]["AccountError"];
+        };
+    };
+    resizeVolume: {
+        parameters: {
+            query?: {
+                project?: string;
+            };
+            header?: never;
+            path: {
+                volume_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResizeVolumeRequest"];
+            };
+        };
+        responses: {
+            /** @description Resized persistent volume */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Volume"];
+                };
+            };
+            400: components["responses"]["AccountError"];
+            401: components["responses"]["AccountError"];
+            402: components["responses"]["AccountError"];
+            403: components["responses"]["AccountError"];
+            404: components["responses"]["AccountError"];
+            409: components["responses"]["AccountError"];
+        };
+    };
+    getVolumeFiles: {
+        parameters: {
+            query?: {
+                project?: string;
+                /** @description Relative path inside the volume (defaults to "." for directory listing). */
+                path?: string;
+                /** @description Set to "1" to stream raw file bytes instead of listing a directory. */
+                download?: "1";
+            };
+            header?: never;
+            path: {
+                volume_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Directory listing JSON or streamed file bytes when download=1 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeFileListResponse"];
+                    "application/octet-stream": string;
+                };
+            };
+            400: components["responses"]["AccountError"];
+            401: components["responses"]["AccountError"];
+            404: components["responses"]["AccountError"];
+        };
+    };
+    uploadVolumeFile: {
+        parameters: {
+            query: {
+                project?: string;
+                /** @description Relative destination file path inside the volume. */
+                path: string;
+                /** @description Byte offset to write at (defaults to 0). */
+                offset?: number;
+                /** @description Optional staged multi-chunk upload session identifier. */
+                upload_id?: string;
+                /** @description Set to "0" for intermediate staged chunks and "1" to atomically promote the final chunk. */
+                final?: "0" | "1";
+                /** @description Set to "*" to fail with HTTP 412 if the destination already exists. */
+                if_none_match?: string;
+                /** @description Optional optimistic concurrency check matching the existing file's mtime_ms. */
+                expected_mtime_ms?: number;
+            };
+            header?: never;
+            path: {
+                volume_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
+        responses: {
+            /** @description File write receipt */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeFileWriteResponse"];
+                };
+            };
+            400: components["responses"]["AccountError"];
+            401: components["responses"]["AccountError"];
+            403: components["responses"]["AccountError"];
+            404: components["responses"]["AccountError"];
+            409: components["responses"]["AccountError"];
+            412: components["responses"]["AccountError"];
+            413: components["responses"]["AccountError"];
+        };
+    };
+    deleteVolumeFile: {
+        parameters: {
+            query: {
+                project?: string;
+                /** @description Relative file or directory path inside the volume. */
+                path: string;
+                /** @description Recursively delete non-empty directories when true. */
+                recursive?: boolean;
+            };
+            header?: never;
+            path: {
+                volume_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description File or directory deleted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OkResponse"];
+                };
+            };
+            400: components["responses"]["AccountError"];
+            401: components["responses"]["AccountError"];
+            403: components["responses"]["AccountError"];
+            404: components["responses"]["AccountError"];
+            409: components["responses"]["AccountError"];
+        };
+    };
+    mkdirVolume: {
+        parameters: {
+            query?: {
+                project?: string;
+            };
+            header?: never;
+            path: {
+                volume_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MkdirVolumeRequest"];
+            };
+        };
+        responses: {
+            /** @description Directory created */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OkResponse"];
+                };
+            };
+            400: components["responses"]["AccountError"];
+            401: components["responses"]["AccountError"];
+            403: components["responses"]["AccountError"];
+            404: components["responses"]["AccountError"];
+            409: components["responses"]["AccountError"];
+        };
+    };
+    createBoxSnapshot: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Sandbox (box) ID. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSnapshotRequest"];
+            };
+        };
+        responses: {
+            /** @description Snapshot creation accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Snapshot"];
+                };
+            };
+            400: components["responses"]["AccountError"];
+            401: components["responses"]["AccountError"];
+            402: components["responses"]["AccountError"];
+            403: components["responses"]["AccountError"];
+            404: components["responses"]["AccountError"];
+            409: components["responses"]["AccountError"];
+        };
+    };
+    listSnapshots: {
+        parameters: {
+            query?: {
+                project?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Snapshot list */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SnapshotListResponse"];
+                };
+            };
+            401: components["responses"]["AccountError"];
+            404: components["responses"]["AccountError"];
+        };
+    };
+    getSnapshot: {
+        parameters: {
+            query?: {
+                project?: string;
+            };
+            header?: never;
+            path: {
+                snapshot_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Snapshot details */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Snapshot"];
+                };
+            };
+            401: components["responses"]["AccountError"];
+            404: components["responses"]["AccountError"];
+        };
+    };
+    deleteSnapshot: {
+        parameters: {
+            query?: {
+                project?: string;
+            };
+            header?: never;
+            path: {
+                snapshot_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Snapshot deleted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteSnapshotResponse"];
+                };
+            };
+            401: components["responses"]["AccountError"];
+            403: components["responses"]["AccountError"];
+            404: components["responses"]["AccountError"];
+            409: components["responses"]["AccountError"];
+        };
+    };
+    listGroups: {
+        parameters: {
+            query?: {
+                project?: string;
+            };
+            header?: {
+                /** @description RSIBox project slug. Defaults to the key's bound project or "default". */
+                "X-Breadboard-Project"?: components["parameters"]["ProjectHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sandbox group list */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GroupListResponse"];
+                };
+            };
+            401: components["responses"]["ComputeError"];
+            404: components["responses"]["ComputeError"];
+        };
+    };
+    createGroup: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description RSIBox project slug. Defaults to the key's bound project or "default". */
+                "X-Breadboard-Project"?: components["parameters"]["ProjectHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateGroupRequest"];
+            };
+        };
+        responses: {
+            /** @description Created sandbox group */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GroupResponse"];
+                };
+            };
+            400: components["responses"]["ComputeError"];
+            401: components["responses"]["ComputeError"];
+            402: components["responses"]["ComputeError"];
+            403: components["responses"]["ComputeError"];
+            409: components["responses"]["ComputeError"];
+            429: components["responses"]["ComputeError"];
+            500: components["responses"]["ComputeError"];
+            502: components["responses"]["ComputeError"];
+            503: components["responses"]["ComputeError"];
+        };
+    };
+    getGroup: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description RSIBox project slug. Defaults to the key's bound project or "default". */
+                "X-Breadboard-Project"?: components["parameters"]["ProjectHeader"];
+            };
+            path: {
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sandbox group details */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GroupResponse"];
+                };
+            };
+            401: components["responses"]["ComputeError"];
+            404: components["responses"]["ComputeError"];
+        };
+    };
+    deleteGroup: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description RSIBox project slug. Defaults to the key's bound project or "default". */
+                "X-Breadboard-Project"?: components["parameters"]["ProjectHeader"];
+            };
+            path: {
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Per-member stop results for the deleted group */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteGroupResponse"];
+                };
+            };
+            401: components["responses"]["ComputeError"];
+            403: components["responses"]["ComputeError"];
+            404: components["responses"]["ComputeError"];
         };
     };
 }
