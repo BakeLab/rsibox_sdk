@@ -2,6 +2,20 @@
 
 All notable user-facing changes to the RSIBox SDK and CLI are documented here.
 
+## [1.8.0] - 2027-01-01
+
+### New Features
+
+- **Persistent storage & project drive volumes**: Added regional persistent volumes, project drive volumes, volume resizing, `shared_rw` mounts, volume file management APIs, and unified `rsi storage` / `rsi storage files` CLI commands with `--storage` mounts (#46, #49, #50, #51, #59, #61).
+- **Sandbox snapshots & poweroff**: Added sandbox snapshot creation, listing, deletion, `--snapshot` restore on create, and sandbox poweroff support across OpenAPI, Go, Python, TypeScript SDKs, and the `rsibox` CLI (#56, #59, #61, #62).
+- **Sandbox lifetime extension**: Added the sandbox extend API and `rsibox box extend` command across OpenAPI, Go, Python, TypeScript SDKs, and the `rsibox` CLI (#54, #59, #61).
+- **Recursive boxes & guest workload authentication**: Added `rsibox box create --recursive` and short-lived guest workload proof authentication across Go, Python, TypeScript SDKs, and the `rsibox` CLI (#55, #61).
+
+### Reliability & Maintenance
+
+- **Storage & auth hardening**: Hardened chunked volume file uploads with staging, normalized volume file path handling, and tolerated workload proof clock skew and unset `HOME` environments (#52, #53, #63).
+- **OpenAPI & SDK cleanup**: Aligned OpenAPI specifications and generated types for extend, volumes, snapshots, and groups, marked generated bindings as `linguist-generated`, and consolidated Go SDK and CLI internals (#47, #48, #57, #58, #59, #60).
+
 ## [1.7.0] - 2026-12-28
 
 ### New Features

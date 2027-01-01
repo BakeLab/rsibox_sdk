@@ -23,7 +23,7 @@ import (
 
 const (
 	// Version is the Go SDK version sent in User-Agent headers.
-	Version = "1.7.0"
+	Version = "1.8.0"
 
 	userAgent         = "rsibox-go/" + Version
 	defaultTimeout    = 30 * time.Second
@@ -31,7 +31,7 @@ const (
 	maxRetryWait      = 25 * time.Second
 )
 
-// Client is a pure-Go HTTP and P2P client for the RSIBox 1.7.0 public API.
+// Client is a pure-Go HTTP and P2P client for the RSIBox 1.8.0 public API.
 type Client struct {
 	baseURL    string
 	token      string
