@@ -23,6 +23,12 @@ tags:
     description: Bring-your-own (BYO) node enrollment and pool management
   - name: datasets
     description: Dataset imports, catalog listing, inspection, and deletion
+  - name: volumes
+    description: Persistent regional volumes and volume file operations
+  - name: snapshots
+    description: Sandbox disk snapshots
+  - name: groups
+    description: Multi-node sandbox groups
 
 paths:
   # ── Compute (/compute/*) ────────────────────────────────────────────────────
@@ -308,6 +314,51 @@ paths:
         '404':
           $ref: '#/components/responses/ComputeError'
         '502':
+          $ref: '#/components/responses/ComputeError'
+        '504':
+          $ref: '#/components/responses/ComputeError'
+
+  /compute/v1/sandboxes/{sandbox_id}/extend:
+    post:
+      operationId: extendSandbox
+      tags: [compute]
+      summary: Extend a running sandbox's lifetime
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - $ref: '#/components/parameters/SandboxID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExtendSandboxRequest'
+      responses:
+        '200':
+          description: Updated sandbox record with extended expires_ms
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SandboxResponse'
+        '400':
+          $ref: '#/components/responses/ComputeError'
+        '401':
+          $ref: '#/components/responses/ComputeError'
+        '402':
+          $ref: '#/components/responses/ComputeError'
+        '403':
+          $ref: '#/components/responses/ComputeError'
+        '404':
+          $ref: '#/components/responses/ComputeError'
+        '409':
+          $ref: '#/components/responses/ComputeError'
+        '429':
+          $ref: '#/components/responses/ComputeError'
+        '500':
+          $ref: '#/components/responses/ComputeError'
+        '502':
+          $ref: '#/components/responses/ComputeError'
+        '503':
           $ref: '#/components/responses/ComputeError'
         '504':
           $ref: '#/components/responses/ComputeError'
@@ -1114,6 +1165,592 @@ paths:
         '404':
           $ref: '#/components/responses/AccountError'
 
+  # ── Volumes (/v1/volumes*) ──────────────────────────────────────────────────
+
+  /v1/volumes:
+    get:
+      operationId: listVolumes
+      tags: [volumes]
+      summary: List persistent regional volumes in a project
+      parameters:
+        - name: project
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Persistent volumes in the selected project
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VolumeListResponse'
+        '401':
+          $ref: '#/components/responses/AccountError'
+        '404':
+          $ref: '#/components/responses/AccountError'
+    post:
+      operationId: createVolume
+      tags: [volumes]
+      summary: Create a persistent regional volume
+      parameters:
+        - name: project
+          in: query
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateVolumeRequest'
+      responses:
+        '201':
+          description: Created persistent volume
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Volume'
+        '400':
+          $ref: '#/components/responses/AccountError'
+        '401':
+          $ref: '#/components/responses/AccountError'
+        '402':
+          $ref: '#/components/responses/AccountError'
+        '403':
+          $ref: '#/components/responses/AccountError'
+        '404':
+          $ref: '#/components/responses/AccountError'
+        '409':
+          $ref: '#/components/responses/AccountError'
+
+  /v1/volumes/{volume_id}:
+    get:
+      operationId: getVolume
+      tags: [volumes]
+      summary: Get details for a persistent regional volume
+      parameters:
+        - name: volume_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: project
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Persistent volume details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Volume'
+        '401':
+          $ref: '#/components/responses/AccountError'
+        '404':
+          $ref: '#/components/responses/AccountError'
+    patch:
+      operationId: resizeVolume
+      tags: [volumes]
+      summary: Grow a persistent regional volume
+      parameters:
+        - name: volume_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: project
+          in: query
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResizeVolumeRequest'
+      responses:
+        '200':
+          description: Resized persistent volume
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Volume'
+        '400':
+          $ref: '#/components/responses/AccountError'
+        '401':
+          $ref: '#/components/responses/AccountError'
+        '402':
+          $ref: '#/components/responses/AccountError'
+        '403':
+          $ref: '#/components/responses/AccountError'
+        '404':
+          $ref: '#/components/responses/AccountError'
+        '409':
+          $ref: '#/components/responses/AccountError'
+    delete:
+      operationId: deleteVolume
+      tags: [volumes]
+      summary: Delete a persistent regional volume
+      parameters:
+        - name: volume_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: project
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Volume deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteVolumeResponse'
+        '401':
+          $ref: '#/components/responses/AccountError'
+        '403':
+          $ref: '#/components/responses/AccountError'
+        '404':
+          $ref: '#/components/responses/AccountError'
+        '409':
+          $ref: '#/components/responses/AccountError'
+
+  /v1/volumes/{volume_id}/files:
+    get:
+      operationId: getVolumeFiles
+      tags: [volumes]
+      summary: List directory entries or stream a file download from a persistent volume
+      parameters:
+        - name: volume_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: project
+          in: query
+          schema:
+            type: string
+        - name: path
+          in: query
+          description: Relative path inside the volume (defaults to "." for directory listing).
+          schema:
+            type: string
+        - name: download
+          in: query
+          description: Set to "1" to stream raw file bytes instead of listing a directory.
+          schema:
+            type: string
+            enum: ['1']
+      responses:
+        '200':
+          description: Directory listing JSON or streamed file bytes when download=1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VolumeFileListResponse'
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/AccountError'
+        '401':
+          $ref: '#/components/responses/AccountError'
+        '404':
+          $ref: '#/components/responses/AccountError'
+    put:
+      operationId: uploadVolumeFile
+      tags: [volumes]
+      summary: Upload or append a file chunk to a persistent volume
+      parameters:
+        - name: volume_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: project
+          in: query
+          schema:
+            type: string
+        - name: path
+          in: query
+          required: true
+          description: Relative destination file path inside the volume.
+          schema:
+            type: string
+        - name: offset
+          in: query
+          description: Byte offset to write at (defaults to 0).
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+            default: 0
+        - name: upload_id
+          in: query
+          description: Optional staged multi-chunk upload session identifier.
+          schema:
+            type: string
+        - name: final
+          in: query
+          description: Set to "0" for intermediate staged chunks and "1" to atomically promote the final chunk.
+          schema:
+            type: string
+            enum: ['0', '1']
+        - name: if_none_match
+          in: query
+          description: Set to "*" to fail with HTTP 412 if the destination already exists.
+          schema:
+            type: string
+        - name: expected_mtime_ms
+          in: query
+          description: Optional optimistic concurrency check matching the existing file's mtime_ms.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: File write receipt
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VolumeFileWriteResponse'
+        '400':
+          $ref: '#/components/responses/AccountError'
+        '401':
+          $ref: '#/components/responses/AccountError'
+        '403':
+          $ref: '#/components/responses/AccountError'
+        '404':
+          $ref: '#/components/responses/AccountError'
+        '409':
+          $ref: '#/components/responses/AccountError'
+        '412':
+          $ref: '#/components/responses/AccountError'
+        '413':
+          $ref: '#/components/responses/AccountError'
+    delete:
+      operationId: deleteVolumeFile
+      tags: [volumes]
+      summary: Delete a file or directory inside a persistent volume
+      parameters:
+        - name: volume_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: project
+          in: query
+          schema:
+            type: string
+        - name: path
+          in: query
+          required: true
+          description: Relative file or directory path inside the volume.
+          schema:
+            type: string
+        - name: recursive
+          in: query
+          description: Recursively delete non-empty directories when true.
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: File or directory deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        '400':
+          $ref: '#/components/responses/AccountError'
+        '401':
+          $ref: '#/components/responses/AccountError'
+        '403':
+          $ref: '#/components/responses/AccountError'
+        '404':
+          $ref: '#/components/responses/AccountError'
+        '409':
+          $ref: '#/components/responses/AccountError'
+
+  /v1/volumes/{volume_id}/mkdir:
+    post:
+      operationId: mkdirVolume
+      tags: [volumes]
+      summary: Create a directory (and any missing parents) inside a persistent volume
+      parameters:
+        - name: volume_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: project
+          in: query
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MkdirVolumeRequest'
+      responses:
+        '200':
+          description: Directory created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        '400':
+          $ref: '#/components/responses/AccountError'
+        '401':
+          $ref: '#/components/responses/AccountError'
+        '403':
+          $ref: '#/components/responses/AccountError'
+        '404':
+          $ref: '#/components/responses/AccountError'
+        '409':
+          $ref: '#/components/responses/AccountError'
+
+  # ── Snapshots (/v1/boxes/{id}/snapshots, /v1/snapshots*) ────────────────────
+
+  /v1/boxes/{id}/snapshots:
+    post:
+      operationId: createBoxSnapshot
+      tags: [snapshots]
+      summary: Create a disk snapshot from a stopped sandbox
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Sandbox (box) ID.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSnapshotRequest'
+      responses:
+        '202':
+          description: Snapshot creation accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Snapshot'
+        '400':
+          $ref: '#/components/responses/AccountError'
+        '401':
+          $ref: '#/components/responses/AccountError'
+        '402':
+          $ref: '#/components/responses/AccountError'
+        '403':
+          $ref: '#/components/responses/AccountError'
+        '404':
+          $ref: '#/components/responses/AccountError'
+        '409':
+          $ref: '#/components/responses/AccountError'
+
+  /v1/snapshots:
+    get:
+      operationId: listSnapshots
+      tags: [snapshots]
+      summary: List sandbox disk snapshots in a project
+      parameters:
+        - name: project
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Snapshot list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SnapshotListResponse'
+        '401':
+          $ref: '#/components/responses/AccountError'
+        '404':
+          $ref: '#/components/responses/AccountError'
+
+  /v1/snapshots/{snapshot_id}:
+    get:
+      operationId: getSnapshot
+      tags: [snapshots]
+      summary: Get details for a sandbox disk snapshot
+      parameters:
+        - name: snapshot_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: project
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Snapshot details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Snapshot'
+        '401':
+          $ref: '#/components/responses/AccountError'
+        '404':
+          $ref: '#/components/responses/AccountError'
+    delete:
+      operationId: deleteSnapshot
+      tags: [snapshots]
+      summary: Delete a sandbox disk snapshot
+      parameters:
+        - name: snapshot_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: project
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Snapshot deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteSnapshotResponse'
+        '401':
+          $ref: '#/components/responses/AccountError'
+        '403':
+          $ref: '#/components/responses/AccountError'
+        '404':
+          $ref: '#/components/responses/AccountError'
+        '409':
+          $ref: '#/components/responses/AccountError'
+
+  # ── Groups (/v1/groups*) ────────────────────────────────────────────────────
+
+  /v1/groups:
+    post:
+      operationId: createGroup
+      tags: [groups]
+      summary: Create a multi-node sandbox group
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateGroupRequest'
+      responses:
+        '200':
+          description: Created sandbox group
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GroupResponse'
+        '400':
+          $ref: '#/components/responses/ComputeError'
+        '401':
+          $ref: '#/components/responses/ComputeError'
+        '402':
+          $ref: '#/components/responses/ComputeError'
+        '403':
+          $ref: '#/components/responses/ComputeError'
+        '409':
+          $ref: '#/components/responses/ComputeError'
+        '429':
+          $ref: '#/components/responses/ComputeError'
+        '500':
+          $ref: '#/components/responses/ComputeError'
+        '502':
+          $ref: '#/components/responses/ComputeError'
+        '503':
+          $ref: '#/components/responses/ComputeError'
+    get:
+      operationId: listGroups
+      tags: [groups]
+      summary: List multi-node sandbox groups in a project
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - name: project
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Sandbox group list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GroupListResponse'
+        '401':
+          $ref: '#/components/responses/ComputeError'
+        '404':
+          $ref: '#/components/responses/ComputeError'
+
+  /v1/groups/{group_id}:
+    get:
+      operationId: getGroup
+      tags: [groups]
+      summary: Get details for a multi-node sandbox group
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - name: group_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Sandbox group details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GroupResponse'
+        '401':
+          $ref: '#/components/responses/ComputeError'
+        '404':
+          $ref: '#/components/responses/ComputeError'
+    delete:
+      operationId: deleteGroup
+      tags: [groups]
+      summary: Stop all members of a multi-node sandbox group and delete the group
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - name: group_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Per-member stop results for the deleted group
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteGroupResponse'
+        '401':
+          $ref: '#/components/responses/ComputeError'
+        '403':
+          $ref: '#/components/responses/ComputeError'
+        '404':
+          $ref: '#/components/responses/ComputeError'
+
 components:
   securitySchemes:
     bearerAuth:
@@ -1709,6 +2346,20 @@ components:
           type: array
           items:
             type: string
+
+    ExtendSandboxRequest:
+      type: object
+      required: [duration]
+      properties:
+        duration:
+          type: string
+          minLength: 1
+          description: Extension duration (e.g. 30m, 2h, 1d).
+        expected_expires_ms:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Optional optimistic concurrency check matching the sandbox's current spec.expires_ms.
 
     SandboxStopResponse:
       type: object
@@ -2821,3 +3472,403 @@ components:
         deleted_at:
           type: integer
           format: int64
+
+    # ── Volumes (/v1/volumes*) ────────────────────────────────────────────────
+
+    VolumeAttachment:
+      type: object
+      required: [mount_path, read_only]
+      properties:
+        mount_path:
+          type: string
+        read_only:
+          type: boolean
+        attached_ms:
+          type: integer
+          format: int64
+          x-go-type-skip-optional-pointer: true
+
+    Volume:
+      type: object
+      required: [id, size_gib, created_ms]
+      properties:
+        id:
+          type: string
+          x-go-name: ID
+        name:
+          type: string
+          nullable: true
+          x-omitempty: true
+        kind:
+          type: string
+          x-go-type-skip-optional-pointer: true
+        size_gib:
+          type: integer
+          minimum: 1
+          x-go-name: SizeGiB
+        used_bytes:
+          type: integer
+          format: int64
+          nullable: true
+          x-omitempty: true
+        available_bytes:
+          type: integer
+          format: int64
+          nullable: true
+          x-omitempty: true
+        region:
+          type: string
+          nullable: true
+          x-omitempty: true
+        read_only:
+          type: boolean
+          x-go-type-skip-optional-pointer: true
+        state:
+          type: string
+          x-go-type-skip-optional-pointer: true
+        generation:
+          type: integer
+          format: int64
+          x-go-type-skip-optional-pointer: true
+        created_ms:
+          type: integer
+          format: int64
+        updated_ms:
+          type: integer
+          format: int64
+          x-go-type-skip-optional-pointer: true
+        attachments:
+          type: array
+          items:
+            $ref: '#/components/schemas/VolumeAttachment'
+          x-go-type-skip-optional-pointer: true
+
+    VolumeListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Volume'
+
+    CreateVolumeRequest:
+      type: object
+      required: [size_gib]
+      properties:
+        name:
+          type: string
+          x-go-type-skip-optional-pointer: true
+        kind:
+          type: string
+          x-go-type-skip-optional-pointer: true
+        size_gib:
+          type: integer
+          minimum: 1
+          x-go-name: SizeGiB
+        region:
+          type: string
+          x-go-type-skip-optional-pointer: true
+        read_only:
+          type: boolean
+        project:
+          type: string
+          x-go-type-skip-optional-pointer: true
+
+    ResizeVolumeRequest:
+      type: object
+      required: [size_gib]
+      properties:
+        size_gib:
+          type: integer
+          minimum: 1
+          x-go-name: SizeGiB
+        project:
+          type: string
+          x-go-type-skip-optional-pointer: true
+
+    DeleteVolumeResponse:
+      type: object
+      required: [ok, id]
+      properties:
+        ok:
+          type: boolean
+          x-go-name: OK
+        id:
+          type: string
+          x-go-name: ID
+        released_ms:
+          type: integer
+          format: int64
+          x-go-type-skip-optional-pointer: true
+
+    VolumeFileEntry:
+      type: object
+      required: [name, type]
+      properties:
+        name:
+          type: string
+        path:
+          type: string
+          x-go-type-skip-optional-pointer: true
+        type:
+          type: string
+        size:
+          type: integer
+          format: int64
+          x-go-type-skip-optional-pointer: true
+        mode:
+          type: string
+          x-go-type-skip-optional-pointer: true
+        mtime_ms:
+          type: integer
+          format: int64
+          x-go-type-skip-optional-pointer: true
+
+    VolumeFileListResponse:
+      type: object
+      required: [path, entries]
+      properties:
+        path:
+          type: string
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/VolumeFileEntry'
+        truncated:
+          type: boolean
+          x-go-type-skip-optional-pointer: true
+
+    VolumeFileWriteResponse:
+      type: object
+      properties:
+        ok:
+          type: boolean
+          x-go-name: OK
+          x-go-type-skip-optional-pointer: true
+        path:
+          type: string
+          x-go-type-skip-optional-pointer: true
+        offset:
+          type: integer
+          format: int64
+          x-go-type-skip-optional-pointer: true
+        bytes:
+          type: integer
+          format: int64
+          x-go-type-skip-optional-pointer: true
+        size:
+          type: integer
+          format: int64
+          x-go-type-skip-optional-pointer: true
+
+    MkdirVolumeRequest:
+      type: object
+      required: [path]
+      properties:
+        path:
+          type: string
+          minLength: 1
+
+    # ── Snapshots (/v1/snapshots*) ────────────────────────────────────────────
+
+    Snapshot:
+      type: object
+      required: [id, name, state, size_bytes, billed_gib, virtual_disk_mb, arch, created_at]
+      properties:
+        id:
+          type: string
+          x-go-name: ID
+        name:
+          type: string
+        state:
+          type: string
+        size_bytes:
+          type: integer
+          format: int64
+        billed_gib:
+          type: integer
+          x-go-name: BilledGiB
+        virtual_disk_mb:
+          type: integer
+          format: int64
+          x-go-name: VirtualDiskMB
+        arch:
+          type: string
+        gpu_vendor:
+          type: string
+          nullable: true
+          x-go-name: GPUVendor
+          x-omitempty: true
+        gpu_model:
+          type: string
+          nullable: true
+          x-go-name: GPUModel
+          x-omitempty: true
+        source_box_id:
+          type: string
+          nullable: true
+          x-go-name: SourceBoxID
+          x-omitempty: true
+        region:
+          type: string
+          nullable: true
+          x-omitempty: true
+        created_at:
+          type: integer
+          format: int64
+        ready_at:
+          type: integer
+          format: int64
+          nullable: true
+          x-omitempty: true
+
+    SnapshotListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Snapshot'
+
+    CreateSnapshotRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+
+    DeleteSnapshotResponse:
+      type: object
+      required: [ok, id]
+      properties:
+        ok:
+          type: boolean
+          x-go-name: OK
+        id:
+          type: string
+          x-go-name: ID
+        deleted_at:
+          type: integer
+          format: int64
+          x-go-type-skip-optional-pointer: true
+
+    # ── Groups (/v1/groups*) ──────────────────────────────────────────────────
+
+    GroupRoleSpec:
+      type: object
+      required: [role, count, spec]
+      properties:
+        role:
+          type: string
+        count:
+          type: integer
+          minimum: 1
+        spec:
+          $ref: '#/components/schemas/SandboxSpecRequest'
+
+    CreateGroupRequest:
+      type: object
+      required: [roles]
+      properties:
+        name:
+          type: string
+          x-go-type-skip-optional-pointer: true
+        region:
+          type: string
+          x-go-type-skip-optional-pointer: true
+        fail_fast:
+          type: boolean
+        require_same_fabric_group:
+          type: boolean
+        roles:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/GroupRoleSpec'
+
+    GroupPeer:
+      type: object
+      required: [rank, role, sandbox_id]
+      properties:
+        rank:
+          type: integer
+        role:
+          type: string
+        sandbox_id:
+          type: string
+          x-go-name: SandboxID
+
+    GroupResponse:
+      type: object
+      required: [group_id, project_id, name, fail_fast, created_ms, world_size, master_port, peers, members]
+      properties:
+        group_id:
+          type: string
+          x-go-name: GroupID
+        project_id:
+          type: string
+          x-go-name: ProjectID
+        name:
+          type: string
+        fail_fast:
+          type: boolean
+        created_ms:
+          type: integer
+          format: int64
+        world_size:
+          type: integer
+        master_addr:
+          type: string
+          nullable: true
+          x-omitempty: true
+        master_port:
+          type: integer
+        peers:
+          type: array
+          items:
+            $ref: '#/components/schemas/GroupPeer'
+        members:
+          type: array
+          items:
+            $ref: '#/components/schemas/SandboxResponse'
+
+    GroupListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/GroupResponse'
+
+    GroupStopResult:
+      type: object
+      required: [sandbox_id]
+      properties:
+        sandbox_id:
+          type: string
+          x-go-name: SandboxID
+        state:
+          type: string
+          x-go-type-skip-optional-pointer: true
+        code:
+          type: string
+          x-go-type-skip-optional-pointer: true
+        error:
+          type: string
+          x-go-type-skip-optional-pointer: true
+
+    DeleteGroupResponse:
+      type: object
+      required: [group_id, results]
+      properties:
+        group_id:
+          type: string
+          x-go-name: GroupID
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/GroupStopResult'

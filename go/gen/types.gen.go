@@ -97,6 +97,17 @@ const (
 	Running WaitSandboxParamsUntilState = "running"
 )
 
+// Defines values for GetVolumeFilesParamsDownload.
+const (
+	GetVolumeFilesParamsDownloadN1 GetVolumeFilesParamsDownload = "1"
+)
+
+// Defines values for UploadVolumeFileParamsFinal.
+const (
+	UploadVolumeFileParamsFinalN0 UploadVolumeFileParamsFinal = "0"
+	UploadVolumeFileParamsFinalN1 UploadVolumeFileParamsFinal = "1"
+)
+
 // AcceleratorClass defines model for AcceleratorClass.
 type AcceleratorClass string
 
@@ -172,6 +183,15 @@ type CpuRequest struct {
 	Vcpus         *int   `json:"vcpus,omitempty"`
 }
 
+// CreateGroupRequest defines model for CreateGroupRequest.
+type CreateGroupRequest struct {
+	FailFast               *bool           `json:"fail_fast,omitempty"`
+	Name                   string          `json:"name,omitempty"`
+	Region                 string          `json:"region,omitempty"`
+	RequireSameFabricGroup *bool           `json:"require_same_fabric_group,omitempty"`
+	Roles                  []GroupRoleSpec `json:"roles"`
+}
+
 // CreateNodeEnrollTicketRequest defines model for CreateNodeEnrollTicketRequest.
 type CreateNodeEnrollTicketRequest struct {
 	Name    string  `json:"name"`
@@ -187,6 +207,21 @@ type CreateSandboxRequest struct {
 	// SnapshotId Optional ready snapshot ID to restore the sandbox disk from.
 	SnapshotId *string             `json:"snapshot_id,omitempty"`
 	Spec       *SandboxSpecRequest `json:"spec,omitempty"`
+}
+
+// CreateSnapshotRequest defines model for CreateSnapshotRequest.
+type CreateSnapshotRequest struct {
+	Name string `json:"name"`
+}
+
+// CreateVolumeRequest defines model for CreateVolumeRequest.
+type CreateVolumeRequest struct {
+	Kind     string `json:"kind,omitempty"`
+	Name     string `json:"name,omitempty"`
+	Project  string `json:"project,omitempty"`
+	ReadOnly *bool  `json:"read_only,omitempty"`
+	Region   string `json:"region,omitempty"`
+	SizeGiB  int    `json:"size_gib"`
 }
 
 // CreditExpiry defines model for CreditExpiry.
@@ -296,6 +331,26 @@ type DeleteDatasetResponse struct {
 	Id        string `json:"id"`
 }
 
+// DeleteGroupResponse defines model for DeleteGroupResponse.
+type DeleteGroupResponse struct {
+	GroupID string            `json:"group_id"`
+	Results []GroupStopResult `json:"results"`
+}
+
+// DeleteSnapshotResponse defines model for DeleteSnapshotResponse.
+type DeleteSnapshotResponse struct {
+	DeletedAt int64  `json:"deleted_at,omitempty"`
+	ID        string `json:"id"`
+	OK        bool   `json:"ok"`
+}
+
+// DeleteVolumeResponse defines model for DeleteVolumeResponse.
+type DeleteVolumeResponse struct {
+	ID         string `json:"id"`
+	OK         bool   `json:"ok"`
+	ReleasedMs int64  `json:"released_ms,omitempty"`
+}
+
 // DirectFileTransferRequest Requests a short-lived direct-to-node file transfer ticket for a running sandbox.
 type DirectFileTransferRequest struct {
 	Mode *int                        `json:"mode,omitempty"`
@@ -403,6 +458,15 @@ type ExecSandboxRequest struct {
 // ExecState Execution lifecycle state; pending is the only non-terminal state.
 type ExecState string
 
+// ExtendSandboxRequest defines model for ExtendSandboxRequest.
+type ExtendSandboxRequest struct {
+	// Duration Extension duration (e.g. 30m, 2h, 1d).
+	Duration string `json:"duration"`
+
+	// ExpectedExpiresMs Optional optimistic concurrency check matching the sandbox's current spec.expires_ms.
+	ExpectedExpiresMs *int64 `json:"expected_expires_ms,omitempty"`
+}
+
 // FileDownloadReceipt defines model for FileDownloadReceipt.
 type FileDownloadReceipt struct {
 	Sha256 string `json:"sha256"`
@@ -431,6 +495,47 @@ type GpuRatioLimitEntry struct {
 	Exceeded []string `json:"exceeded"`
 	MemoryMb int64    `json:"memory_mb"`
 	Vcpus    int      `json:"vcpus"`
+}
+
+// GroupListResponse defines model for GroupListResponse.
+type GroupListResponse struct {
+	Items []GroupResponse `json:"items"`
+}
+
+// GroupPeer defines model for GroupPeer.
+type GroupPeer struct {
+	Rank      int    `json:"rank"`
+	Role      string `json:"role"`
+	SandboxID string `json:"sandbox_id"`
+}
+
+// GroupResponse defines model for GroupResponse.
+type GroupResponse struct {
+	CreatedMs  int64             `json:"created_ms"`
+	FailFast   bool              `json:"fail_fast"`
+	GroupID    string            `json:"group_id"`
+	MasterAddr *string           `json:"master_addr,omitempty"`
+	MasterPort int               `json:"master_port"`
+	Members    []SandboxResponse `json:"members"`
+	Name       string            `json:"name"`
+	Peers      []GroupPeer       `json:"peers"`
+	ProjectID  string            `json:"project_id"`
+	WorldSize  int               `json:"world_size"`
+}
+
+// GroupRoleSpec defines model for GroupRoleSpec.
+type GroupRoleSpec struct {
+	Count int                `json:"count"`
+	Role  string             `json:"role"`
+	Spec  SandboxSpecRequest `json:"spec"`
+}
+
+// GroupStopResult defines model for GroupStopResult.
+type GroupStopResult struct {
+	Code      string `json:"code,omitempty"`
+	Error     string `json:"error,omitempty"`
+	SandboxID string `json:"sandbox_id"`
+	State     string `json:"state,omitempty"`
 }
 
 // Hardware defines model for Hardware.
@@ -502,6 +607,11 @@ type MeResponse struct {
 	Staff        *bool                `json:"staff,omitempty"`
 	User         *UserSummary         `json:"user"`
 	Via          string               `json:"via"`
+}
+
+// MkdirVolumeRequest defines model for MkdirVolumeRequest.
+type MkdirVolumeRequest struct {
+	Path string `json:"path"`
 }
 
 // NodeEnrollTicketResponse defines model for NodeEnrollTicketResponse.
@@ -665,6 +775,12 @@ type ProjectOffersResponse struct {
 	Gpus              ProjectGPUOffers                 `json:"gpus"`
 	Limits            ProjectLimits                    `json:"limits"`
 	Project           string                           `json:"project"`
+}
+
+// ResizeVolumeRequest defines model for ResizeVolumeRequest.
+type ResizeVolumeRequest struct {
+	Project string `json:"project,omitempty"`
+	SizeGiB int    `json:"size_gib"`
 }
 
 // ResourceLimits defines model for ResourceLimits.
@@ -867,6 +983,28 @@ type SetSandboxExposedPortsRequest struct {
 	Ports []SandboxExposedPort `json:"ports"`
 }
 
+// Snapshot defines model for Snapshot.
+type Snapshot struct {
+	Arch          string  `json:"arch"`
+	BilledGiB     int     `json:"billed_gib"`
+	CreatedAt     int64   `json:"created_at"`
+	GPUModel      *string `json:"gpu_model,omitempty"`
+	GPUVendor     *string `json:"gpu_vendor,omitempty"`
+	ID            string  `json:"id"`
+	Name          string  `json:"name"`
+	ReadyAt       *int64  `json:"ready_at,omitempty"`
+	Region        *string `json:"region,omitempty"`
+	SizeBytes     int64   `json:"size_bytes"`
+	SourceBoxID   *string `json:"source_box_id,omitempty"`
+	State         string  `json:"state"`
+	VirtualDiskMB int64   `json:"virtual_disk_mb"`
+}
+
+// SnapshotListResponse defines model for SnapshotListResponse.
+type SnapshotListResponse struct {
+	Items []Snapshot `json:"items"`
+}
+
 // UnenrollNodeResponse defines model for UnenrollNodeResponse.
 type UnenrollNodeResponse struct {
 	Name   string `json:"name"`
@@ -879,6 +1017,61 @@ type UserSummary struct {
 	Email string `json:"email"`
 	Id    string `json:"id"`
 	Name  string `json:"name"`
+}
+
+// Volume defines model for Volume.
+type Volume struct {
+	Attachments    []VolumeAttachment `json:"attachments,omitempty"`
+	AvailableBytes *int64             `json:"available_bytes,omitempty"`
+	CreatedMs      int64              `json:"created_ms"`
+	Generation     int64              `json:"generation,omitempty"`
+	ID             string             `json:"id"`
+	Kind           string             `json:"kind,omitempty"`
+	Name           *string            `json:"name,omitempty"`
+	ReadOnly       bool               `json:"read_only,omitempty"`
+	Region         *string            `json:"region,omitempty"`
+	SizeGiB        int                `json:"size_gib"`
+	State          string             `json:"state,omitempty"`
+	UpdatedMs      int64              `json:"updated_ms,omitempty"`
+	UsedBytes      *int64             `json:"used_bytes,omitempty"`
+}
+
+// VolumeAttachment defines model for VolumeAttachment.
+type VolumeAttachment struct {
+	AttachedMs int64  `json:"attached_ms,omitempty"`
+	MountPath  string `json:"mount_path"`
+	ReadOnly   bool   `json:"read_only"`
+}
+
+// VolumeFileEntry defines model for VolumeFileEntry.
+type VolumeFileEntry struct {
+	Mode    string `json:"mode,omitempty"`
+	MtimeMs int64  `json:"mtime_ms,omitempty"`
+	Name    string `json:"name"`
+	Path    string `json:"path,omitempty"`
+	Size    int64  `json:"size,omitempty"`
+	Type    string `json:"type"`
+}
+
+// VolumeFileListResponse defines model for VolumeFileListResponse.
+type VolumeFileListResponse struct {
+	Entries   []VolumeFileEntry `json:"entries"`
+	Path      string            `json:"path"`
+	Truncated bool              `json:"truncated,omitempty"`
+}
+
+// VolumeFileWriteResponse defines model for VolumeFileWriteResponse.
+type VolumeFileWriteResponse struct {
+	Bytes  int64  `json:"bytes,omitempty"`
+	Offset int64  `json:"offset,omitempty"`
+	OK     bool   `json:"ok,omitempty"`
+	Path   string `json:"path,omitempty"`
+	Size   int64  `json:"size,omitempty"`
+}
+
+// VolumeListResponse defines model for VolumeListResponse.
+type VolumeListResponse struct {
+	Items []Volume `json:"items"`
 }
 
 // ExecID defines model for ExecID.
@@ -982,6 +1175,15 @@ type ExecSandboxParams struct {
 type SetSandboxExposedPortsParams struct {
 	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".
 	XBreadboardProject *ProjectHeader `json:"X-Breadboard-Project,omitempty"`
+}
+
+// ExtendSandboxParams defines parameters for ExtendSandbox.
+type ExtendSandboxParams struct {
+	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".
+	XBreadboardProject *ProjectHeader `json:"X-Breadboard-Project,omitempty"`
+
+	// IdempotencyKey Durable project-scoped idempotency key (^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$).
+	IdempotencyKey *IdempotencyKey `json:"Idempotency-Key,omitempty"`
 }
 
 // GetSandboxFileParams defines parameters for GetSandboxFile.
@@ -1088,6 +1290,32 @@ type WaitSandboxParams struct {
 // WaitSandboxParamsUntilState defines parameters for WaitSandbox.
 type WaitSandboxParamsUntilState string
 
+// ListGroupsParams defines parameters for ListGroups.
+type ListGroupsParams struct {
+	Project *string `form:"project,omitempty" json:"project,omitempty"`
+
+	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".
+	XBreadboardProject *ProjectHeader `json:"X-Breadboard-Project,omitempty"`
+}
+
+// CreateGroupParams defines parameters for CreateGroup.
+type CreateGroupParams struct {
+	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".
+	XBreadboardProject *ProjectHeader `json:"X-Breadboard-Project,omitempty"`
+}
+
+// DeleteGroupParams defines parameters for DeleteGroup.
+type DeleteGroupParams struct {
+	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".
+	XBreadboardProject *ProjectHeader `json:"X-Breadboard-Project,omitempty"`
+}
+
+// GetGroupParams defines parameters for GetGroup.
+type GetGroupParams struct {
+	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".
+	XBreadboardProject *ProjectHeader `json:"X-Breadboard-Project,omitempty"`
+}
+
 // ListHardwareParams defines parameters for ListHardware.
 type ListHardwareParams struct {
 	Project *string `form:"project,omitempty" json:"project,omitempty"`
@@ -1117,6 +1345,102 @@ type ListPricesParams struct {
 	Project *string `form:"project,omitempty" json:"project,omitempty"`
 }
 
+// ListSnapshotsParams defines parameters for ListSnapshots.
+type ListSnapshotsParams struct {
+	Project *string `form:"project,omitempty" json:"project,omitempty"`
+}
+
+// DeleteSnapshotParams defines parameters for DeleteSnapshot.
+type DeleteSnapshotParams struct {
+	Project *string `form:"project,omitempty" json:"project,omitempty"`
+}
+
+// GetSnapshotParams defines parameters for GetSnapshot.
+type GetSnapshotParams struct {
+	Project *string `form:"project,omitempty" json:"project,omitempty"`
+}
+
+// ListVolumesParams defines parameters for ListVolumes.
+type ListVolumesParams struct {
+	Project *string `form:"project,omitempty" json:"project,omitempty"`
+}
+
+// CreateVolumeParams defines parameters for CreateVolume.
+type CreateVolumeParams struct {
+	Project *string `form:"project,omitempty" json:"project,omitempty"`
+}
+
+// DeleteVolumeParams defines parameters for DeleteVolume.
+type DeleteVolumeParams struct {
+	Project *string `form:"project,omitempty" json:"project,omitempty"`
+}
+
+// GetVolumeParams defines parameters for GetVolume.
+type GetVolumeParams struct {
+	Project *string `form:"project,omitempty" json:"project,omitempty"`
+}
+
+// ResizeVolumeParams defines parameters for ResizeVolume.
+type ResizeVolumeParams struct {
+	Project *string `form:"project,omitempty" json:"project,omitempty"`
+}
+
+// DeleteVolumeFileParams defines parameters for DeleteVolumeFile.
+type DeleteVolumeFileParams struct {
+	Project *string `form:"project,omitempty" json:"project,omitempty"`
+
+	// Path Relative file or directory path inside the volume.
+	Path string `form:"path" json:"path"`
+
+	// Recursive Recursively delete non-empty directories when true.
+	Recursive *bool `form:"recursive,omitempty" json:"recursive,omitempty"`
+}
+
+// GetVolumeFilesParams defines parameters for GetVolumeFiles.
+type GetVolumeFilesParams struct {
+	Project *string `form:"project,omitempty" json:"project,omitempty"`
+
+	// Path Relative path inside the volume (defaults to "." for directory listing).
+	Path *string `form:"path,omitempty" json:"path,omitempty"`
+
+	// Download Set to "1" to stream raw file bytes instead of listing a directory.
+	Download *GetVolumeFilesParamsDownload `form:"download,omitempty" json:"download,omitempty"`
+}
+
+// GetVolumeFilesParamsDownload defines parameters for GetVolumeFiles.
+type GetVolumeFilesParamsDownload string
+
+// UploadVolumeFileParams defines parameters for UploadVolumeFile.
+type UploadVolumeFileParams struct {
+	Project *string `form:"project,omitempty" json:"project,omitempty"`
+
+	// Path Relative destination file path inside the volume.
+	Path string `form:"path" json:"path"`
+
+	// Offset Byte offset to write at (defaults to 0).
+	Offset *int64 `form:"offset,omitempty" json:"offset,omitempty"`
+
+	// UploadId Optional staged multi-chunk upload session identifier.
+	UploadId *string `form:"upload_id,omitempty" json:"upload_id,omitempty"`
+
+	// Final Set to "0" for intermediate staged chunks and "1" to atomically promote the final chunk.
+	Final *UploadVolumeFileParamsFinal `form:"final,omitempty" json:"final,omitempty"`
+
+	// IfNoneMatch Set to "*" to fail with HTTP 412 if the destination already exists.
+	IfNoneMatch *string `form:"if_none_match,omitempty" json:"if_none_match,omitempty"`
+
+	// ExpectedMtimeMs Optional optimistic concurrency check matching the existing file's mtime_ms.
+	ExpectedMtimeMs *int64 `form:"expected_mtime_ms,omitempty" json:"expected_mtime_ms,omitempty"`
+}
+
+// UploadVolumeFileParamsFinal defines parameters for UploadVolumeFile.
+type UploadVolumeFileParamsFinal string
+
+// MkdirVolumeParams defines parameters for MkdirVolume.
+type MkdirVolumeParams struct {
+	Project *string `form:"project,omitempty" json:"project,omitempty"`
+}
+
 // CreateSandboxJSONRequestBody defines body for CreateSandbox for application/json ContentType.
 type CreateSandboxJSONRequestBody = CreateSandboxRequest
 
@@ -1125,6 +1449,9 @@ type ExecSandboxJSONRequestBody = ExecSandboxRequest
 
 // SetSandboxExposedPortsJSONRequestBody defines body for SetSandboxExposedPorts for application/json ContentType.
 type SetSandboxExposedPortsJSONRequestBody = SetSandboxExposedPortsRequest
+
+// ExtendSandboxJSONRequestBody defines body for ExtendSandbox for application/json ContentType.
+type ExtendSandboxJSONRequestBody = ExtendSandboxRequest
 
 // PutSandboxFileMultipartRequestBody defines body for PutSandboxFile for multipart/form-data ContentType.
 type PutSandboxFileMultipartRequestBody PutSandboxFileMultipartBody
@@ -1144,11 +1471,26 @@ type RenewSandboxP2PSessionJSONRequestBody = P2PSessionRenewRequest
 // CreateSandboxPortConnectionJSONRequestBody defines body for CreateSandboxPortConnection for application/json ContentType.
 type CreateSandboxPortConnectionJSONRequestBody = PortConnectionRequest
 
+// CreateBoxSnapshotJSONRequestBody defines body for CreateBoxSnapshot for application/json ContentType.
+type CreateBoxSnapshotJSONRequestBody = CreateSnapshotRequest
+
 // ImportDatasetJSONRequestBody defines body for ImportDataset for application/json ContentType.
 type ImportDatasetJSONRequestBody = ImportDatasetRequest
+
+// CreateGroupJSONRequestBody defines body for CreateGroup for application/json ContentType.
+type CreateGroupJSONRequestBody = CreateGroupRequest
 
 // CreateNodeEnrollTicketJSONRequestBody defines body for CreateNodeEnrollTicket for application/json ContentType.
 type CreateNodeEnrollTicketJSONRequestBody = CreateNodeEnrollTicketRequest
 
 // SetNodeProjectsJSONRequestBody defines body for SetNodeProjects for application/json ContentType.
 type SetNodeProjectsJSONRequestBody = SetNodeProjectsRequest
+
+// CreateVolumeJSONRequestBody defines body for CreateVolume for application/json ContentType.
+type CreateVolumeJSONRequestBody = CreateVolumeRequest
+
+// ResizeVolumeJSONRequestBody defines body for ResizeVolume for application/json ContentType.
+type ResizeVolumeJSONRequestBody = ResizeVolumeRequest
+
+// MkdirVolumeJSONRequestBody defines body for MkdirVolume for application/json ContentType.
+type MkdirVolumeJSONRequestBody = MkdirVolumeRequest

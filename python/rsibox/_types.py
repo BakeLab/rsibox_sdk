@@ -233,6 +233,11 @@ class SandboxNetworkResponse(TypedDict):
     allowed_hosts: list[str]
 
 
+class ExtendSandboxRequest(TypedDict):
+    duration: str
+    expected_expires_ms: NotRequired[int]
+
+
 class SandboxStopResponse(TypedDict):
     sandbox_id: str
     state: str
@@ -705,6 +710,158 @@ class DeleteDatasetResponse(TypedDict):
     deleted_at: int
 
 
+class VolumeAttachment(TypedDict):
+    mount_path: str
+    read_only: bool
+    attached_ms: NotRequired[int]
+
+
+class Volume(TypedDict):
+    id: str
+    name: NotRequired[str | None]
+    kind: NotRequired[str]
+    size_gib: int
+    used_bytes: NotRequired[int | None]
+    available_bytes: NotRequired[int | None]
+    region: NotRequired[str | None]
+    read_only: NotRequired[bool]
+    state: NotRequired[str]
+    generation: NotRequired[int]
+    created_ms: int
+    updated_ms: NotRequired[int]
+    attachments: NotRequired[list[VolumeAttachment]]
+
+
+class VolumeListResponse(TypedDict):
+    items: list[Volume]
+
+
+class CreateVolumeRequest(TypedDict):
+    name: NotRequired[str]
+    kind: NotRequired[str]
+    size_gib: int
+    region: NotRequired[str]
+    read_only: NotRequired[bool]
+    project: NotRequired[str]
+
+
+class ResizeVolumeRequest(TypedDict):
+    size_gib: int
+    project: NotRequired[str]
+
+
+class DeleteVolumeResponse(TypedDict):
+    ok: bool
+    id: str
+    released_ms: NotRequired[int]
+
+
+class VolumeFileEntry(TypedDict):
+    name: str
+    path: NotRequired[str]
+    type: str
+    size: NotRequired[int]
+    mode: NotRequired[str]
+    mtime_ms: NotRequired[int]
+
+
+class VolumeFileListResponse(TypedDict):
+    path: str
+    entries: list[VolumeFileEntry]
+    truncated: NotRequired[bool]
+
+
+class VolumeFileWriteResponse(TypedDict):
+    ok: NotRequired[bool]
+    path: NotRequired[str]
+    offset: NotRequired[int]
+    bytes: NotRequired[int]
+    size: NotRequired[int]
+
+
+class MkdirVolumeRequest(TypedDict):
+    path: str
+
+
+class Snapshot(TypedDict):
+    id: str
+    name: str
+    state: str
+    size_bytes: int
+    billed_gib: int
+    virtual_disk_mb: int
+    arch: str
+    gpu_vendor: NotRequired[str | None]
+    gpu_model: NotRequired[str | None]
+    source_box_id: NotRequired[str | None]
+    region: NotRequired[str | None]
+    created_at: int
+    ready_at: NotRequired[int | None]
+
+
+class SnapshotListResponse(TypedDict):
+    items: list[Snapshot]
+
+
+class CreateSnapshotRequest(TypedDict):
+    name: str
+
+
+class DeleteSnapshotResponse(TypedDict):
+    ok: bool
+    id: str
+    deleted_at: NotRequired[int]
+
+
+class GroupRoleSpec(TypedDict):
+    role: str
+    count: int
+    spec: SandboxSpecRequest
+
+
+class CreateGroupRequest(TypedDict):
+    name: NotRequired[str]
+    region: NotRequired[str]
+    fail_fast: NotRequired[bool]
+    require_same_fabric_group: NotRequired[bool]
+    roles: list[GroupRoleSpec]
+
+
+class GroupPeer(TypedDict):
+    rank: int
+    role: str
+    sandbox_id: str
+
+
+class GroupResponse(TypedDict):
+    group_id: str
+    project_id: str
+    name: str
+    fail_fast: bool
+    created_ms: int
+    world_size: int
+    master_addr: NotRequired[str | None]
+    master_port: int
+    peers: list[GroupPeer]
+    members: list[SandboxResponse]
+
+
+class GroupListResponse(TypedDict):
+    items: list[GroupResponse]
+
+
+class GroupStopResult(TypedDict):
+    sandbox_id: str
+    state: NotRequired[str]
+    code: NotRequired[str]
+    error: NotRequired[str]
+
+
+class DeleteGroupResponse(TypedDict):
+    group_id: str
+    results: list[GroupStopResult]
+
+
 __all__ = [
     "ComputeErrorResponse",
     "ComputeErrorBody",
@@ -736,6 +893,7 @@ __all__ = [
     "SandboxLifecycleEventsResponse",
     "SandboxNetworkRequest",
     "SandboxNetworkResponse",
+    "ExtendSandboxRequest",
     "SandboxStopResponse",
     "ExecSandboxRequest",
     "ExecCreatedResponse",
@@ -799,4 +957,25 @@ __all__ = [
     "DatasetListResponse",
     "DatasetDetailResponse",
     "DeleteDatasetResponse",
+    "VolumeAttachment",
+    "Volume",
+    "VolumeListResponse",
+    "CreateVolumeRequest",
+    "ResizeVolumeRequest",
+    "DeleteVolumeResponse",
+    "VolumeFileEntry",
+    "VolumeFileListResponse",
+    "VolumeFileWriteResponse",
+    "MkdirVolumeRequest",
+    "Snapshot",
+    "SnapshotListResponse",
+    "CreateSnapshotRequest",
+    "DeleteSnapshotResponse",
+    "GroupRoleSpec",
+    "CreateGroupRequest",
+    "GroupPeer",
+    "GroupResponse",
+    "GroupListResponse",
+    "GroupStopResult",
+    "DeleteGroupResponse",
 ]

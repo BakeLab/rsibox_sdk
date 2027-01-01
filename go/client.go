@@ -512,10 +512,7 @@ func (c *Client) SetSandboxNetwork(ctx context.Context, sandboxID string, req ge
 }
 
 // ExtendSandboxRequest is the request body for POST /compute/v1/sandboxes/{sandbox_id}/extend.
-type ExtendSandboxRequest struct {
-	Duration          string `json:"duration"`
-	ExpectedExpiresMs *int64 `json:"expected_expires_ms,omitempty"`
-}
+type ExtendSandboxRequest = gen.ExtendSandboxRequest
 
 // ExtendSandbox calls POST /compute/v1/sandboxes/{sandbox_id}/extend.
 func (c *Client) ExtendSandbox(ctx context.Context, sandboxID string, req ExtendSandboxRequest, opts ...KeyedOption) (gen.SandboxResponse, error) {

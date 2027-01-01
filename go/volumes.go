@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/BakeLab/rsibox_sdk/go/gen"
 )
 
 // VolumeFileChunkSize is the maximum per-request chunk size (32 MiB) used when uploading volume files.
@@ -20,82 +22,31 @@ const VolumeFileChunkSize int64 = 32 << 20
 // ── Volumes (/v1/volumes*) ──────────────────────────────────────────────────
 
 // VolumeAttachment describes an active sandbox mount of a persistent regional volume.
-type VolumeAttachment struct {
-	MountPath  string `json:"mount_path"`
-	ReadOnly   bool   `json:"read_only"`
-	AttachedMs int64  `json:"attached_ms,omitempty"`
-}
+type VolumeAttachment = gen.VolumeAttachment
 
 // Volume represents a user-facing persistent regional volume.
-type Volume struct {
-	ID             string             `json:"id"`
-	Name           *string            `json:"name,omitempty"`
-	Kind           string             `json:"kind,omitempty"`
-	SizeGiB        int                `json:"size_gib"`
-	UsedBytes      *int64             `json:"used_bytes,omitempty"`
-	AvailableBytes *int64             `json:"available_bytes,omitempty"`
-	Region         *string            `json:"region,omitempty"`
-	ReadOnly       bool               `json:"read_only,omitempty"`
-	State          string             `json:"state,omitempty"`
-	Generation     int64              `json:"generation,omitempty"`
-	CreatedMs      int64              `json:"created_ms"`
-	UpdatedMs      int64              `json:"updated_ms,omitempty"`
-	Attachments    []VolumeAttachment `json:"attachments,omitempty"`
-}
+type Volume = gen.Volume
 
 // VolumeListResponse is returned by GET /v1/volumes.
-type VolumeListResponse struct {
-	Items []Volume `json:"items"`
-}
+type VolumeListResponse = gen.VolumeListResponse
 
 // CreateVolumeRequest is the request body for POST /v1/volumes.
-type CreateVolumeRequest struct {
-	Name     string `json:"name,omitempty"`
-	Kind     string `json:"kind,omitempty"`
-	SizeGiB  int    `json:"size_gib"`
-	Region   string `json:"region,omitempty"`
-	ReadOnly *bool  `json:"read_only,omitempty"`
-	Project  string `json:"project,omitempty"`
-}
+type CreateVolumeRequest = gen.CreateVolumeRequest
 
 // ResizeVolumeRequest is the request body for PATCH /v1/volumes/{id}.
-type ResizeVolumeRequest struct {
-	SizeGiB int    `json:"size_gib"`
-	Project string `json:"project,omitempty"`
-}
+type ResizeVolumeRequest = gen.ResizeVolumeRequest
 
 // DeleteVolumeResponse is returned by DELETE /v1/volumes/{id}.
-type DeleteVolumeResponse struct {
-	OK         bool   `json:"ok"`
-	ID         string `json:"id"`
-	ReleasedMs int64  `json:"released_ms,omitempty"`
-}
+type DeleteVolumeResponse = gen.DeleteVolumeResponse
 
 // VolumeFileEntry describes a file or directory inside a persistent volume.
-type VolumeFileEntry struct {
-	Name    string `json:"name"`
-	Path    string `json:"path,omitempty"`
-	Type    string `json:"type"`
-	Size    int64  `json:"size,omitempty"`
-	Mode    string `json:"mode,omitempty"`
-	MtimeMs int64  `json:"mtime_ms,omitempty"`
-}
+type VolumeFileEntry = gen.VolumeFileEntry
 
 // VolumeFileListResponse is returned by GET /v1/volumes/{id}/files.
-type VolumeFileListResponse struct {
-	Path      string            `json:"path"`
-	Entries   []VolumeFileEntry `json:"entries"`
-	Truncated bool              `json:"truncated,omitempty"`
-}
+type VolumeFileListResponse = gen.VolumeFileListResponse
 
 // VolumeFileWriteResponse is returned by PUT /v1/volumes/{id}/files.
-type VolumeFileWriteResponse struct {
-	OK     bool   `json:"ok,omitempty"`
-	Path   string `json:"path,omitempty"`
-	Offset int64  `json:"offset,omitempty"`
-	Bytes  int64  `json:"bytes,omitempty"`
-	Size   int64  `json:"size,omitempty"`
-}
+type VolumeFileWriteResponse = gen.VolumeFileWriteResponse
 
 // UploadVolumeFileOptions configures optional staging and precondition parameters
 // for PUT /v1/volumes/{volume_id}/files.
@@ -408,9 +359,7 @@ func (c *Client) MkdirVolume(ctx context.Context, volumeID, relPath string) erro
 		return errors.New("path is required")
 	}
 	path := "/v1/volumes/" + url.PathEscape(volumeID) + "/mkdir"
-	body := struct {
-		Path string `json:"path"`
-	}{Path: relPath}
+	body := gen.MkdirVolumeRequest{Path: relPath}
 	return c.doJSONWithRetry(ctx, http.MethodPost, path, c.projectQuery(""), body, nil, false, "", 0, false)
 }
 
