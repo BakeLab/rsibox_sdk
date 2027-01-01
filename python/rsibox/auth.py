@@ -10,9 +10,12 @@ import ipaddress
 import json
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
+
+from ._workload import WorkloadCredential, has_guest_agent
 
 DEFAULT_BASE_URL = "https://rsibox.ai"
 
@@ -26,6 +29,7 @@ class ResolvedConfig:
     base_url: str
     token: str
     project: str | None
+    workload: WorkloadCredential | None = None
 
 
 def _is_loopback(host: str | None) -> bool:
@@ -139,8 +143,12 @@ def resolve_config(
     base_url: str | None = None,
     api_key: str | None = None,
     project: str | None = None,
+    _guest_available: Callable[[], bool] | None = None,
 ) -> ResolvedConfig:
     origin = resolve_origin(base_url)
+    workload: WorkloadCredential | None = None
+    token = ""
+    scope = ""
 
     if api_key is not None and api_key != "":
         if not _token_valid(api_key):
@@ -153,12 +161,24 @@ def resolve_config(
             raise ValueError("invalid RSIBOX_API_KEY")
         scope = f"{origin}\x00{token}"
     else:
-        token, scope = _read_session(origin)
+        try:
+            token, scope = _read_session(origin)
+        except FileNotFoundError:
+            guest_check = has_guest_agent if _guest_available is None else _guest_available
+            if origin == DEFAULT_BASE_URL and guest_check():
+                workload = WorkloadCredential()
+            else:
+                raise
 
     resolved_project = project if project else os.environ.get("RSIBOX_PROJECT") or None
-    if resolved_project is None:
+    if resolved_project is None and workload is None:
         resolved_project = _read_saved_project(scope)
     if resolved_project is not None and not _PROJECT_SLUG_RE.fullmatch(resolved_project):
         raise ValueError(f"invalid project slug {resolved_project!r}")
 
-    return ResolvedConfig(base_url=origin, token=token, project=resolved_project)
+    return ResolvedConfig(
+        base_url=origin,
+        token=token,
+        project=resolved_project,
+        workload=workload,
+    )

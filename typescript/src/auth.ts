@@ -1,3 +1,5 @@
+import { hasGuestAgent, WorkloadCredential } from "./workload.js";
+
 export const DEFAULT_BASE_URL = "https://rsibox.ai";
 
 const ACCOUNT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -8,6 +10,7 @@ export interface ResolvedConfig {
   baseUrl: string;
   token: string;
   project?: string;
+  workload?: WorkloadCredential;
 }
 
 export interface AuthOptions {
@@ -138,13 +141,17 @@ function readJsonFile(node: NodeModules, filePath: string): { found: boolean; da
   }
 }
 
-export async function resolveConfig(options: AuthOptions = {}): Promise<ResolvedConfig> {
+export async function resolveConfig(
+  options: AuthOptions = {},
+  guestAvailable: () => boolean | Promise<boolean> = hasGuestAgent,
+): Promise<ResolvedConfig> {
   const origin = resolveOrigin(options.baseUrl);
   const env = typeof process !== "undefined" ? process.env : undefined;
   const node = await loadNodeModules();
 
   let token = options.apiKey ?? "";
   let scope = "";
+  let workload: WorkloadCredential | undefined;
 
   if (token) {
     if (!isValidToken(token)) throw new Error("invalid RSIBox API key");
@@ -157,30 +164,35 @@ export async function resolveConfig(options: AuthOptions = {}): Promise<Resolved
     const sessionPath = statePath(node, "session", origin);
     const loaded = readJsonFile(node, sessionPath);
     if (!loaded.found) {
-      throw new Error("no RSIBox credentials found; run rsibox login or set RSIBOX_API_KEY");
-    }
-    const obj = loaded.data as Record<string, unknown> | null;
-    if (!obj || typeof obj !== "object" || typeof obj.access_token !== "string" || !isValidToken(obj.access_token)) {
-      throw new Error("invalid RSIBox session; run rsibox login");
-    }
-    token = obj.access_token;
-    const acct = typeof obj.account === "string" ? obj.account : "";
-    const slash = acct.indexOf("/");
-    if (
-      slash > 0 &&
-      ACCOUNT_ID_RE.test(acct.slice(0, slash)) &&
-      ACCOUNT_ID_RE.test(acct.slice(slash + 1))
-    ) {
-      scope = `${origin}\0account\0${acct}`;
+      if (origin === DEFAULT_BASE_URL && (await guestAvailable())) {
+        workload = new WorkloadCredential();
+      } else {
+        throw new Error("no RSIBox credentials found; run rsibox login or set RSIBOX_API_KEY");
+      }
     } else {
-      scope = `${origin}\0${token}`;
+      const obj = loaded.data as Record<string, unknown> | null;
+      if (!obj || typeof obj !== "object" || typeof obj.access_token !== "string" || !isValidToken(obj.access_token)) {
+        throw new Error("invalid RSIBox session; run rsibox login");
+      }
+      token = obj.access_token;
+      const acct = typeof obj.account === "string" ? obj.account : "";
+      const slash = acct.indexOf("/");
+      if (
+        slash > 0 &&
+        ACCOUNT_ID_RE.test(acct.slice(0, slash)) &&
+        ACCOUNT_ID_RE.test(acct.slice(slash + 1))
+      ) {
+        scope = `${origin}\0account\0${acct}`;
+      } else {
+        scope = `${origin}\0${token}`;
+      }
     }
   } else {
     throw new Error("RSIBox apiKey is required in non-Node environments");
   }
 
   let project = options.project || env?.RSIBOX_PROJECT || undefined;
-  if (!project && node && scope) {
+  if (!project && !workload && node && scope) {
     const projectPath = statePath(node, "project", scope);
     const loaded = readJsonFile(node, projectPath);
     if (loaded.found) {
@@ -194,5 +206,5 @@ export async function resolveConfig(options: AuthOptions = {}): Promise<Resolved
     throw new Error(`invalid project slug "${project}"`);
   }
 
-  return { baseUrl: origin, token, project };
+  return { baseUrl: origin, token, project, workload };
 }

@@ -21,6 +21,7 @@ from weakref import WeakSet, finalize
 
 import httpx
 
+from . import _snapshots, _volumes
 from ._types import (
     ComputeHealthResponse,
     CreditsResponse,
@@ -28,6 +29,8 @@ from ._types import (
     DatasetListResponse,
     DatasetSourceType,
     DeleteDatasetResponse,
+    DeleteSnapshotResponse,
+    DeleteVolumeResponse,
     DirectFileTransferResponse,
     EnrolledNodeListResponse,
     ExecCreatedResponse,
@@ -59,10 +62,16 @@ from ._types import (
     SandboxStopResponse,
     SetNodeProjectsRequest,
     SetNodeProjectsResponse,
+    Snapshot,
+    SnapshotListResponse,
     UnenrollNodeResponse,
+    Volume,
+    VolumeFileListResponse,
+    VolumeFileWriteResponse,
+    VolumeListResponse,
 )
 from ._version import __version__
-from .auth import IDEMPOTENCY_KEY_RE, _is_loopback, _token_valid, resolve_config
+from .auth import DEFAULT_BASE_URL, IDEMPOTENCY_KEY_RE, _is_loopback, _token_valid, resolve_config
 from .errors import ExecWaitTimeout, RsiboxAPIError, parse_api_error
 from .ports import SandboxPortConnection
 
@@ -471,6 +480,7 @@ class RsiboxClient:
         cfg = resolve_config(base_url=base_url, api_key=api_key, project=project)
         self.base_url = cfg.base_url
         self._token = cfg.token
+        self._workload = cfg.workload
         self.project = cfg.project
         self.timeout_s = timeout_s
         self.max_retries = max_retries
@@ -479,6 +489,11 @@ class RsiboxClient:
         self._state = _ClientState()
         self._clock: Callable[[], float] = time.monotonic
         self._finalizer = finalize(self, _close_client_state, self._lock, self._state)
+
+    @property
+    def uses_workload_identity(self) -> bool:
+        """True when compute requests authenticate via the guest workload identity agent."""
+        return self._workload is not None
 
     def close(self) -> None:
         """Close active port contexts and the underlying HTTP client."""
@@ -565,10 +580,16 @@ class RsiboxClient:
         self,
         *,
         compute: bool,
+        path: str = "",
         extra: Mapping[str, str] | None = None,
     ) -> dict[str, str]:
+        token = (
+            self._workload.authorize_url(self.base_url, path, default_base_url=DEFAULT_BASE_URL)
+            if self._workload is not None
+            else self._token
+        )
         headers = {
-            "Authorization": f"Bearer {self._token}",
+            "Authorization": f"Bearer {token}",
             "User-Agent": _USER_AGENT,
         }
         if compute and self.project:
@@ -614,16 +635,9 @@ class RsiboxClient:
         retry: bool = True,
     ) -> Any:
         target = self._encode_path(path, query)
-        req_headers = self._build_headers(compute=compute, extra=headers)
-        req_headers.setdefault("Accept", "application/json")
-        if idempotency_key is not None:
-            req_headers["Idempotency-Key"] = idempotency_key
-
         payload: bytes | None = None
         if body is not None:
             payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
-            req_headers["Content-Type"] = "application/json"
-            req_headers["Content-Length"] = str(len(payload))
 
         allow_transport_retry = retry is True and (
             method.upper() in ("GET", "HEAD", "PUT", "DELETE", "OPTIONS")
@@ -633,8 +647,15 @@ class RsiboxClient:
         url = f"{self.base_url}{target}"
         eff_timeout = self.timeout_s if timeout_s is None else timeout_s
         for attempt in range(retries + 1):
+            req_headers = self._build_headers(compute=compute, path=path, extra=headers)
+            req_headers.setdefault("Accept", "application/json")
+            if idempotency_key is not None:
+                req_headers["Idempotency-Key"] = idempotency_key
+            if payload is not None:
+                req_headers["Content-Type"] = "application/json"
+                req_headers["Content-Length"] = str(len(payload))
             resp = _run_transport_retry(
-                lambda: self._get_http_client().request(method, url, headers=req_headers, content=payload, timeout=eff_timeout),
+                lambda h=req_headers: self._get_http_client().request(method, url, headers=h, content=payload, timeout=eff_timeout),
                 retry=allow_transport_retry,
             )
             if 200 <= resp.status_code < 300:
@@ -659,6 +680,7 @@ class RsiboxClient:
         *,
         name: str | None = None,
         region: str | None = None,
+        snapshot_id: str | None = None,
         idempotency_key: str | None = None,
     ) -> SandboxResponse:
         key = _validate_idempotency_key(idempotency_key)
@@ -667,6 +689,8 @@ class RsiboxClient:
             body["name"] = name
         if region is not None:
             body["region"] = region
+        if snapshot_id is not None:
+            body["snapshot_id"] = snapshot_id
         if spec is not None:
             body["spec"] = dict(spec)
         box: SandboxResponse = self._request_json(
@@ -772,6 +796,35 @@ class RsiboxClient:
             body=body,
             compute=True,
             timeout_s=max(self.timeout_s, wait_s + 15.0),
+        )
+
+    def extend_sandbox(
+        self,
+        sandbox_id: str,
+        duration: str,
+        *,
+        expected_expires_ms: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> SandboxResponse:
+        """Extend a running sandbox's lifetime (POST /compute/v1/sandboxes/{sandbox_id}/extend)."""
+        sid = _snapshots.validate_path_segment(sandbox_id, "sandbox_id")
+        trimmed = duration.strip() if isinstance(duration, str) else ""
+        if not trimmed:
+            raise ValueError("duration is required")
+        if expected_expires_ms is not None and (
+            type(expected_expires_ms) is not int or expected_expires_ms <= 0
+        ):
+            raise ValueError("expected_expires_ms must be a positive Unix timestamp in milliseconds")
+        key = _validate_idempotency_key(idempotency_key)
+        body: dict[str, Any] = {"duration": trimmed}
+        if expected_expires_ms is not None:
+            body["expected_expires_ms"] = expected_expires_ms
+        return self._request_json(
+            "POST",
+            f"/compute/v1/sandboxes/{sid}/extend",
+            body=body,
+            compute=True,
+            idempotency_key=key,
         )
 
     def stop_sandbox(self, sandbox_id: str) -> SandboxStopResponse:
@@ -1167,8 +1220,10 @@ class RsiboxClient:
         ).encode()
         epilogue = f"\r\n--{boundary}--\r\n".encode()
 
+        upload_path = f"/compute/v1/sandboxes/{sid}/files"
         headers = self._build_headers(
             compute=True,
+            path=upload_path,
             extra={
                 "Accept": "application/json",
                 "Content-Type": f"multipart/form-data; boundary={boundary}",
@@ -1239,9 +1294,12 @@ class RsiboxClient:
                 }
             else:
                 sid = urllib.parse.quote(sandbox_id, safe="")
-                target = self._encode_path(f"/compute/v1/sandboxes/{sid}/files", {"path": guest_path})
+                dl_path = f"/compute/v1/sandboxes/{sid}/files"
+                target = self._encode_path(dl_path, {"path": guest_path})
                 url = f"{self.base_url}{target}"
-                headers = self._build_headers(compute=True, extra={"Accept": "multipart/mixed"})
+                headers = self._build_headers(
+                    compute=True, path=dl_path, extra={"Accept": "multipart/mixed"}
+                )
             with self._get_http_client().stream("GET", url, headers=headers, timeout=eff_timeout) as resp:
                 headers_received = True
                 if not (200 <= resp.status_code < 300):
@@ -1407,6 +1465,132 @@ class RsiboxClient:
             f"/v1/datasets/{escaped}",
             compute=False,
         )
+
+    # ── Snapshots (/v1/boxes/{id}/snapshots, /v1/snapshots*) ──────────────────
+
+    def create_box_snapshot(self, box_id: str, name: str) -> Snapshot:
+        """Create a snapshot of a stopped box (POST /v1/boxes/{box_id}/snapshots)."""
+        return _snapshots.create_box_snapshot(self, box_id, name)
+
+    def list_snapshots(self, *, project: str | None = None) -> SnapshotListResponse:
+        """List snapshots (GET /v1/snapshots)."""
+        return _snapshots.list_snapshots(self, project=project)
+
+    def get_snapshot(self, snapshot_id: str, *, project: str | None = None) -> Snapshot:
+        """Inspect a snapshot (GET /v1/snapshots/{snapshot_id})."""
+        return _snapshots.get_snapshot(self, snapshot_id, project=project)
+
+    def delete_snapshot(self, snapshot_id: str, *, project: str | None = None) -> DeleteSnapshotResponse:
+        """Delete a snapshot (DELETE /v1/snapshots/{snapshot_id})."""
+        return _snapshots.delete_snapshot(self, snapshot_id, project=project)
+
+    # ── Volumes (/v1/volumes*) ────────────────────────────────────────────────
+
+    def list_volumes(self, *, project: str | None = None) -> VolumeListResponse:
+        """List persistent volumes (GET /v1/volumes)."""
+        return _volumes.list_volumes(self, project=project)
+
+    def create_volume(
+        self,
+        size_gib: int,
+        *,
+        name: str | None = None,
+        kind: str | None = None,
+        region: str | None = None,
+        read_only: bool | None = None,
+        project: str | None = None,
+    ) -> Volume:
+        """Create a persistent volume (POST /v1/volumes)."""
+        return _volumes.create_volume(
+            self, size_gib, name=name, kind=kind, region=region, read_only=read_only, project=project
+        )
+
+    def get_volume(self, volume_id: str, *, project: str | None = None) -> Volume:
+        """Inspect a persistent volume (GET /v1/volumes/{volume_id})."""
+        return _volumes.get_volume(self, volume_id, project=project)
+
+    def resize_volume(self, volume_id: str, size_gib: int, *, project: str | None = None) -> Volume:
+        """Grow a persistent volume (PATCH /v1/volumes/{volume_id})."""
+        return _volumes.resize_volume(self, volume_id, size_gib, project=project)
+
+    def delete_volume(self, volume_id: str, *, project: str | None = None) -> DeleteVolumeResponse:
+        """Delete a persistent volume (DELETE /v1/volumes/{volume_id})."""
+        return _volumes.delete_volume(self, volume_id, project=project)
+
+    def list_volume_files(self, volume_id: str, path: str = ".") -> VolumeFileListResponse:
+        """List files in a volume directory (GET /v1/volumes/{volume_id}/files)."""
+        return _volumes.list_volume_files(self, volume_id, path)
+
+    def mkdir_volume(self, volume_id: str, path: str) -> None:
+        """Create a directory inside a volume (POST /v1/volumes/{volume_id}/mkdir)."""
+        _volumes.mkdir_volume(self, volume_id, path)
+
+    def upload_volume_file(
+        self,
+        volume_id: str,
+        path: str,
+        data: bytes | BinaryIO,
+        *,
+        offset: int = 0,
+        upload_id: str | None = None,
+        final: bool = False,
+        if_none_match: str | None = None,
+        expected_mtime_ms: int | None = None,
+        timeout_s: float | None = None,
+    ) -> VolumeFileWriteResponse:
+        """Upload bytes to a volume file (PUT /v1/volumes/{volume_id}/files)."""
+        return _volumes.upload_volume_file(
+            self,
+            volume_id,
+            path,
+            data,
+            offset=offset,
+            upload_id=upload_id,
+            final=final,
+            if_none_match=if_none_match,
+            expected_mtime_ms=expected_mtime_ms,
+            timeout_s=timeout_s,
+        )
+
+    def upload_volume_file_chunked(
+        self,
+        volume_id: str,
+        path: str,
+        source: bytes | BinaryIO,
+        *,
+        chunk_size: int = _volumes.VOLUME_FILE_CHUNK_SIZE,
+        upload_id: str | None = None,
+        if_none_match: str | None = None,
+        expected_mtime_ms: int | None = None,
+        timeout_s: float | None = None,
+    ) -> int:
+        """Upload a file to a volume in staged chunks (default 32 MiB per chunk)."""
+        return _volumes.upload_volume_file_chunked(
+            self,
+            volume_id,
+            path,
+            source,
+            chunk_size=chunk_size,
+            upload_id=upload_id,
+            if_none_match=if_none_match,
+            expected_mtime_ms=expected_mtime_ms,
+            timeout_s=timeout_s,
+        )
+
+    def download_volume_file(
+        self,
+        volume_id: str,
+        path: str,
+        *,
+        sink: BinaryIO | None = None,
+        timeout_s: float | None = None,
+    ) -> bytes:
+        """Download a file from a volume (GET /v1/volumes/{volume_id}/files?download=1)."""
+        return _volumes.download_volume_file(self, volume_id, path, sink=sink, timeout_s=timeout_s)
+
+    def delete_volume_file(self, volume_id: str, path: str, *, recursive: bool = False) -> None:
+        """Delete a file or directory inside a volume (DELETE /v1/volumes/{volume_id}/files)."""
+        _volumes.delete_volume_file(self, volume_id, path, recursive=recursive)
 
     # ── High-level helpers ────────────────────────────────────────────────────
 
