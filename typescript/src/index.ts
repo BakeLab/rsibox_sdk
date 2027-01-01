@@ -39,6 +39,7 @@ export type {
   ExecResponse,
   ExecState,
   ExecSandboxRequest,
+  ExtendSandboxRequest,
   FileDownloadReceipt,
   FilePutResponse,
   HardwareListResponse,
@@ -80,4 +81,28 @@ export type {
   SetSandboxExposedPortsRequest,
   UnenrollNodeResponse,
 } from "./client.js";
+export type {
+  CreateSnapshotRequest,
+  DeleteSnapshotResponse,
+  Snapshot,
+  SnapshotListResponse,
+  SnapshotOptions,
+} from "./snapshots.js";
+export { VOLUME_FILE_CHUNK_SIZE } from "./volumes.js";
+export type {
+  CreateVolumeRequest,
+  DeleteVolumeResponse,
+  DownloadVolumeFileOptions,
+  MkdirVolumeRequest,
+  ResizeVolumeRequest,
+  UploadVolumeFileChunkedOptions,
+  UploadVolumeFileOptions,
+  Volume,
+  VolumeAttachment,
+  VolumeFileEntry,
+  VolumeFileListResponse,
+  VolumeFileWriteResponse,
+  VolumeListResponse,
+} from "./volumes.js";
+export { WorkloadCredential } from "./workload.js";
 export type { components, operations, paths } from "./schema.js";

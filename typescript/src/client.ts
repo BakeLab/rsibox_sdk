@@ -1,5 +1,6 @@
 import {
   type AuthOptions,
+  DEFAULT_BASE_URL,
   IDEMPOTENCY_KEY_RE,
   isLoopbackHost,
   isValidToken,
@@ -13,6 +14,28 @@ import {
   type SandboxPortConnectionOptions,
 } from "./ports.js";
 import type { components } from "./schema.js";
+import * as snapshots from "./snapshots.js";
+import type {
+  CreateSnapshotRequest,
+  DeleteSnapshotResponse,
+  Snapshot,
+  SnapshotListResponse,
+  SnapshotOptions,
+} from "./snapshots.js";
+import * as volumes from "./volumes.js";
+import type {
+  CreateVolumeRequest,
+  DeleteVolumeResponse,
+  DownloadVolumeFileOptions,
+  ResizeVolumeRequest,
+  UploadVolumeFileChunkedOptions,
+  UploadVolumeFileOptions,
+  Volume,
+  VolumeFileListResponse,
+  VolumeFileWriteResponse,
+  VolumeListResponse,
+  VolumeTransport,
+} from "./volumes.js";
 
 export type AcceleratorClass = components["schemas"]["AcceleratorClass"];
 export type AcceleratorRequest = components["schemas"]["AcceleratorRequest"];
@@ -27,6 +50,7 @@ export type SandboxRuntime = components["schemas"]["SandboxRuntime"];
 export type SandboxNetworkMode = components["schemas"]["SandboxNetworkMode"];
 export type SandboxNetworkRequest = components["schemas"]["SandboxNetworkRequest"];
 export type SandboxNetworkResponse = components["schemas"]["SandboxNetworkResponse"];
+export type ExtendSandboxRequest = components["schemas"]["ExtendSandboxRequest"];
 export type SandboxStopResponse = components["schemas"]["SandboxStopResponse"];
 export type SandboxExposedPort = components["schemas"]["SandboxExposedPort"];
 export type SandboxExposedPortProtocol = components["schemas"]["SandboxExposedPortProtocol"];
@@ -558,6 +582,48 @@ export class RsiboxClient {
     return signal ? AbortSignal.any([signal, timeout]) : timeout;
   }
 
+  async usesWorkloadIdentity(): Promise<boolean> {
+    const cfg = await this.getConfig();
+    return cfg.workload !== undefined;
+  }
+
+  private async resolveBearerToken(cfg: ResolvedConfig, path: string): Promise<string> {
+    if (cfg.workload) {
+      return cfg.workload.authorizeUrl(cfg.baseUrl, path, DEFAULT_BASE_URL);
+    }
+    return cfg.token;
+  }
+
+  private volumeTransport(): VolumeTransport {
+    return {
+      requestJson: (method, path, opts) => this.requestJson(method, path, opts),
+      resolveProject: async (explicit?: string) => {
+        const trimmed = explicit?.trim();
+        if (trimmed) return trimmed;
+        const cfg = await this.getConfig();
+        return cfg.project;
+      },
+      rawRequest: async (method, path, opts) => {
+        this.ensureOpen();
+        const cfg = await this.getConfig();
+        const token = await this.resolveBearerToken(cfg, path);
+        const url = this.buildUrl(cfg.baseUrl, path, opts.query);
+        const headers: Record<string, string> = {
+          Authorization: `Bearer ${token}`,
+          "User-Agent": USER_AGENT,
+          ...opts.headers,
+        };
+        return this.fetchImpl(url, {
+          method,
+          headers,
+          body: opts.body,
+          redirect: "error",
+          signal: opts.signal,
+        });
+      },
+    };
+  }
+
   private async requestJson<T>(
     method: string,
     path: string,
@@ -574,25 +640,28 @@ export class RsiboxClient {
     this.ensureOpen();
     const cfg = await this.getConfig();
     const url = this.buildUrl(cfg.baseUrl, path, opts.query);
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${cfg.token}`,
-      Accept: "application/json",
-      "User-Agent": USER_AGENT,
-    };
-    if (opts.compute && cfg.project) {
-      headers["X-Breadboard-Project"] = cfg.project;
-    }
-    if (opts.idempotencyKey) {
-      headers["Idempotency-Key"] = opts.idempotencyKey;
-    }
     let payload: string | undefined;
     if (opts.body !== undefined) {
       payload = JSON.stringify(opts.body);
-      headers["Content-Type"] = "application/json";
     }
 
     const attempts = opts.retry === false ? 0 : this.maxRetries;
     for (let attempt = 0; attempt <= attempts; attempt++) {
+      const token = await this.resolveBearerToken(cfg, path);
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/json",
+        "User-Agent": USER_AGENT,
+      };
+      if (opts.compute && cfg.project) {
+        headers["X-Breadboard-Project"] = cfg.project;
+      }
+      if (opts.idempotencyKey) {
+        headers["Idempotency-Key"] = opts.idempotencyKey;
+      }
+      if (payload !== undefined) {
+        headers["Content-Type"] = "application/json";
+      }
       const res = await this.fetchImpl(url, {
         method,
         headers,
@@ -725,6 +794,35 @@ export class RsiboxClient {
       body: req,
       timeoutMs: Math.max(this.timeoutMs, (waitS + 15) * 1000),
       signal,
+    });
+  }
+
+  extendSandbox(
+    sandboxId: string,
+    req: ExtendSandboxRequest,
+    opts?: { idempotencyKey?: string; signal?: AbortSignal },
+  ): Promise<SandboxResponse> {
+    const sid = snapshots.validatePathSegment(sandboxId, "sandbox_id");
+    const duration = typeof req?.duration === "string" ? req.duration.trim() : "";
+    if (!duration) {
+      throw new Error("duration is required");
+    }
+    if (
+      req.expected_expires_ms !== undefined &&
+      (!Number.isSafeInteger(req.expected_expires_ms) || req.expected_expires_ms <= 0)
+    ) {
+      throw new Error("expected_expires_ms must be a positive Unix timestamp in milliseconds");
+    }
+    const idempotencyKey = validateIdempotencyKey(opts?.idempotencyKey);
+    const body: ExtendSandboxRequest =
+      req.expected_expires_ms !== undefined
+        ? { duration, expected_expires_ms: req.expected_expires_ms }
+        : { duration };
+    return this.requestJson("POST", `/compute/v1/sandboxes/${sid}/extend`, {
+      compute: true,
+      body,
+      idempotencyKey,
+      signal: opts?.signal,
     });
   }
 
@@ -1119,8 +1217,10 @@ export class RsiboxClient {
     const partName = opts?.filename ?? path.split("/").pop() ?? "file";
     form.append("file", new Blob([copy], { type: "application/octet-stream" }), partName);
 
+    const uploadPath = `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/files`;
+    const token = await this.resolveBearerToken(cfg, uploadPath);
     const headers: Record<string, string> = {
-      Authorization: `Bearer ${cfg.token}`,
+      Authorization: `Bearer ${token}`,
       Accept: "application/json",
       "User-Agent": USER_AGENT,
       "X-BB-File-Path": path,
@@ -1132,9 +1232,7 @@ export class RsiboxClient {
       headers["X-BB-File-Mode"] = String(opts.mode);
     }
 
-    const res = await this.fetchImpl(
-      `${cfg.baseUrl}/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/files`,
-      {
+    const res = await this.fetchImpl(`${cfg.baseUrl}${uploadPath}`, {
         method: "POST",
         headers,
         body: form,
@@ -1187,13 +1285,11 @@ export class RsiboxClient {
         signal: opts?.signal,
       });
     } else {
-      const url = this.buildUrl(
-        cfg.baseUrl,
-        `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/files`,
-        { path },
-      );
+      const dlPath = `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/files`;
+      const token = await this.resolveBearerToken(cfg, dlPath);
+      const url = this.buildUrl(cfg.baseUrl, dlPath, { path });
       const headers: Record<string, string> = {
-        Authorization: `Bearer ${cfg.token}`,
+        Authorization: `Bearer ${token}`,
         Accept: "multipart/mixed",
         "User-Agent": USER_AGENT,
       };
@@ -1336,6 +1432,104 @@ export class RsiboxClient {
       compute: false,
       signal,
     });
+  }
+
+  // ── Snapshots (/v1/boxes/{id}/snapshots, /v1/snapshots*) ──────────────────
+
+  createBoxSnapshot(
+    boxId: string,
+    req: CreateSnapshotRequest,
+    signal?: AbortSignal,
+  ): Promise<Snapshot> {
+    return snapshots.createBoxSnapshot(this.volumeTransport(), boxId, req, signal);
+  }
+
+  listSnapshots(opts?: SnapshotOptions): Promise<SnapshotListResponse> {
+    return snapshots.listSnapshots(this.volumeTransport(), opts);
+  }
+
+  getSnapshot(snapshotId: string, opts?: SnapshotOptions): Promise<Snapshot> {
+    return snapshots.getSnapshot(this.volumeTransport(), snapshotId, opts);
+  }
+
+  deleteSnapshot(snapshotId: string, opts?: SnapshotOptions): Promise<DeleteSnapshotResponse> {
+    return snapshots.deleteSnapshot(this.volumeTransport(), snapshotId, opts);
+  }
+
+  // ── Volumes (/v1/volumes*) ────────────────────────────────────────────────
+
+  listVolumes(projectSlug?: string, signal?: AbortSignal): Promise<VolumeListResponse> {
+    return volumes.listVolumes(this.volumeTransport(), projectSlug, signal);
+  }
+
+  createVolume(req: CreateVolumeRequest, signal?: AbortSignal): Promise<Volume> {
+    return volumes.createVolume(this.volumeTransport(), req, signal);
+  }
+
+  getVolume(volumeId: string, projectSlug?: string, signal?: AbortSignal): Promise<Volume> {
+    return volumes.getVolume(this.volumeTransport(), volumeId, projectSlug, signal);
+  }
+
+  resizeVolume(
+    volumeId: string,
+    req: ResizeVolumeRequest,
+    signal?: AbortSignal,
+  ): Promise<Volume> {
+    return volumes.resizeVolume(this.volumeTransport(), volumeId, req, signal);
+  }
+
+  deleteVolume(
+    volumeId: string,
+    projectSlug?: string,
+    signal?: AbortSignal,
+  ): Promise<DeleteVolumeResponse> {
+    return volumes.deleteVolume(this.volumeTransport(), volumeId, projectSlug, signal);
+  }
+
+  listVolumeFiles(
+    volumeId: string,
+    relPath = ".",
+    signal?: AbortSignal,
+  ): Promise<VolumeFileListResponse> {
+    return volumes.listVolumeFiles(this.volumeTransport(), volumeId, relPath, signal);
+  }
+
+  mkdirVolume(volumeId: string, relPath: string, signal?: AbortSignal): Promise<void> {
+    return volumes.mkdirVolume(this.volumeTransport(), volumeId, relPath, signal);
+  }
+
+  uploadVolumeFile(
+    volumeId: string,
+    relPath: string,
+    data: Uint8Array | ArrayBuffer,
+    opts?: UploadVolumeFileOptions,
+  ): Promise<VolumeFileWriteResponse> {
+    return volumes.uploadVolumeFile(this.volumeTransport(), volumeId, relPath, data, opts);
+  }
+
+  uploadVolumeFileChunked(
+    volumeId: string,
+    relPath: string,
+    data: Uint8Array | ArrayBuffer,
+    opts?: UploadVolumeFileChunkedOptions,
+  ): Promise<number> {
+    return volumes.uploadVolumeFileChunked(this.volumeTransport(), volumeId, relPath, data, opts);
+  }
+
+  downloadVolumeFile(
+    volumeId: string,
+    relPath: string,
+    opts?: DownloadVolumeFileOptions,
+  ): Promise<Uint8Array> {
+    return volumes.downloadVolumeFile(this.volumeTransport(), volumeId, relPath, opts);
+  }
+
+  deleteVolumeFile(
+    volumeId: string,
+    relPath: string,
+    opts?: { recursive?: boolean; signal?: AbortSignal },
+  ): Promise<void> {
+    return volumes.deleteVolumeFile(this.volumeTransport(), volumeId, relPath, opts);
   }
 
   // ── High-level helpers ────────────────────────────────────────────────────
