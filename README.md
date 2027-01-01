@@ -1,4 +1,4 @@
-# RSIBox SDK (1.7.0)
+# RSIBox SDK (1.8.0)
 
 Official OpenAPI contract and client SDKs for the public RSIBox API (`https://rsibox.ai`):
 
