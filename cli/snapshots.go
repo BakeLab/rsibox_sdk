@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -137,15 +136,11 @@ func snapshotsCommand(a *app) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			snapID := args[0]
 			if !deleteYes {
-				if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "Delete snapshot %s? [y/N]: ", snapID); err != nil {
-					return err
-				}
-				line, eof, err := readPromptLine(bufio.NewReader(cmd.InOrStdin()))
+				ok, err := confirmAction(cmd.InOrStdin(), cmd.ErrOrStderr(), fmt.Sprintf("Delete snapshot %s?", snapID))
 				if err != nil {
 					return err
 				}
-				answer := strings.ToLower(strings.TrimSpace(line))
-				if eof || (answer != "y" && answer != "yes") {
+				if !ok {
 					return errors.New("snapshot deletion cancelled")
 				}
 			}

@@ -1,162 +1,23 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	rsibox "github.com/BakeLab/rsibox_sdk/go"
 	"github.com/BakeLab/rsibox_sdk/go/gen"
 	"github.com/spf13/cobra"
 )
-
-func isInteractiveGPUSelect(raw string) bool {
-	s := strings.TrimSpace(raw)
-	return strings.EqualFold(s, "select") || s == "?"
-}
-
-func readPromptLine(r *bufio.Reader) (string, bool, error) {
-	line, err := r.ReadString('\n')
-	if err != nil {
-		if errors.Is(err, io.EOF) {
-			return line, line == "", nil
-		}
-		return "", false, err
-	}
-	return line, false, nil
-}
-
-func selectGPUInteractive(ctx context.Context, c *rsibox.Client, a *app, in io.Reader, out io.Writer) (*gen.AcceleratorRequest, error) {
-	slug, err := resolveProjectSlug(ctx, c, a, "")
-	if err != nil {
-		return nil, err
-	}
-	offers, err := c.GetProjectOffers(ctx, slug)
-	if err != nil {
-		return nil, err
-	}
-
-	var choices []gen.AvailableGpuOffer
-	if offers.Gpus.Available != nil && len(*offers.Gpus.Available) > 0 {
-		for _, g := range *offers.Gpus.Available {
-			if g.FreeGpus > 0 {
-				choices = append(choices, g)
-			}
-		}
-		if len(choices) == 0 {
-			return nil, fmt.Errorf("no GPUs currently available in project %q", slug)
-		}
-	} else if len(offers.Gpus.Models) > 0 {
-		for _, m := range offers.Gpus.Models {
-			choices = append(choices, gen.AvailableGpuOffer{Model: m})
-		}
-	} else {
-		return nil, fmt.Errorf("no GPUs available for project %q", slug)
-	}
-
-	if _, err := fmt.Fprintf(out, "Available GPUs (project: %s):\n", offers.Project); err != nil {
-		return nil, err
-	}
-	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	for i, g := range choices {
-		if g.TotalGpus > 0 {
-			priceStr := "-"
-			if g.CreditsPerHour != nil {
-				priceStr = fmt.Sprintf("%.2f credits/hr", *g.CreditsPerHour)
-			}
-			if _, err := fmt.Fprintf(tw, "  %d)\t%s\t%s\t%d/%d free\tmax %d/node\t%s\n",
-				i+1, g.Model, dash(g.Label), g.FreeGpus, g.TotalGpus, g.MaxPerNode, priceStr); err != nil {
-				return nil, err
-			}
-		} else {
-			if _, err := fmt.Fprintf(tw, "  %d)\t%s\n", i+1, g.Model); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if err := tw.Flush(); err != nil {
-		return nil, err
-	}
-
-	reader := bufio.NewReader(in)
-	if len(choices) == 1 {
-		if _, err := fmt.Fprint(out, "Select GPU [1]: "); err != nil {
-			return nil, err
-		}
-	} else {
-		if _, err := fmt.Fprintf(out, "Select GPU [1-%d]: ", len(choices)); err != nil {
-			return nil, err
-		}
-	}
-	selLine, eof, err := readPromptLine(reader)
-	if err != nil {
-		return nil, err
-	}
-	selLine = strings.TrimSpace(selLine)
-	if selLine == "" {
-		if eof {
-			return nil, errors.New("GPU selection cancelled: no input received")
-		}
-		if len(choices) == 1 {
-			selLine = "1"
-		} else {
-			return nil, fmt.Errorf("invalid GPU selection %q (expected 1-%d)", selLine, len(choices))
-		}
-	}
-	idx, err := strconv.Atoi(selLine)
-	if err != nil || idx < 1 || idx > len(choices) {
-		return nil, fmt.Errorf("invalid GPU selection %q (expected 1-%d)", selLine, len(choices))
-	}
-	chosen := choices[idx-1]
-
-	maxCount := chosen.MaxPerNode
-	if chosen.FreeGpus > 0 && (maxCount == 0 || chosen.FreeGpus < maxCount) {
-		maxCount = chosen.FreeGpus
-	}
-	if maxCount > 0 {
-		if _, err := fmt.Fprintf(out, "GPU count for %s [1-%d, default 1]: ", chosen.Model, maxCount); err != nil {
-			return nil, err
-		}
-	} else {
-		if _, err := fmt.Fprintf(out, "GPU count for %s [default 1]: ", chosen.Model); err != nil {
-			return nil, err
-		}
-	}
-	countLine, _, err := readPromptLine(reader)
-	if err != nil {
-		return nil, err
-	}
-	countLine = strings.TrimSpace(countLine)
-	count := 1
-	if countLine != "" {
-		n, err := strconv.Atoi(countLine)
-		if err != nil || n < 1 {
-			return nil, fmt.Errorf("invalid GPU count %q (expected positive integer)", countLine)
-		}
-		if maxCount > 0 && n > maxCount {
-			return nil, fmt.Errorf("requested %d GPUs for %s exceeds available limit of %d", n, chosen.Model, maxCount)
-		}
-		count = n
-	}
-
-	selectedSpec := fmt.Sprintf("%s:%d", chosen.Model, count)
-	if _, err := fmt.Fprintf(out, "Selected GPU: %s\n", selectedSpec); err != nil {
-		return nil, err
-	}
-	return parseAcceleratorSpec(selectedSpec)
-}
 
 var acceleratorArchRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
 
@@ -253,29 +114,7 @@ func parseAcceleratorSpecWithMinCount(raw string, minCount int) (*gen.Accelerato
 	return &gen.AcceleratorRequest{Model: &target, Count: &count}, nil
 }
 
-type s3MountSpec struct {
-	Bucket    string
-	Prefix    string
-	MountPath string
-	ReadOnly  bool
-}
-
-func (m s3MountSpec) SourceURI() string {
-	if m.Prefix != "" {
-		return "s3://" + m.Bucket + "/" + m.Prefix
-	}
-	return "s3://" + m.Bucket
-}
-
-type s3MountOptions struct {
-	Endpoint string
-	Region   string
-	CacheDir string
-}
-
 var (
-	s3BucketPattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
-	s3RegionPattern   = regexp.MustCompile(`^[a-zA-Z0-9-]+$`)
 	volumeIDPattern   = regexp.MustCompile(`^vol_[A-Za-z0-9]{8,48}$`)
 	snapshotIDPattern = regexp.MustCompile(`^snp_[A-Za-z0-9]{8,48}$`)
 )
@@ -347,203 +186,6 @@ func validateGuestAbsPath(raw, label string) (string, error) {
 	return cleaned, nil
 }
 
-func parseS3MountSpec(raw string) (s3MountSpec, error) {
-	s := strings.TrimSpace(raw)
-	if !strings.HasPrefix(s, "s3://") {
-		return s3MountSpec{}, fmt.Errorf("invalid --s3-mount %q (expected s3://<bucket>[/<prefix>]:<guest_mount_path>[:ro|rw])", raw)
-	}
-	rest := strings.TrimPrefix(s, "s3://")
-	parts := strings.Split(rest, ":")
-	if len(parts) < 2 || len(parts) > 3 {
-		return s3MountSpec{}, fmt.Errorf("invalid --s3-mount %q (expected s3://<bucket>[/<prefix>]:<guest_mount_path>[:ro|rw])", raw)
-	}
-	source, mountRaw := parts[0], parts[1]
-	readOnly := true
-	if len(parts) == 3 {
-		switch parts[2] {
-		case "ro":
-			readOnly = true
-		case "rw":
-			readOnly = false
-		default:
-			return s3MountSpec{}, fmt.Errorf("invalid --s3-mount mode %q in %q (expected ro or rw)", parts[2], raw)
-		}
-	}
-
-	bucket, prefix, _ := strings.Cut(source, "/")
-	if !s3BucketPattern.MatchString(bucket) || strings.Contains(bucket, "..") {
-		return s3MountSpec{}, fmt.Errorf("invalid S3 bucket name %q in --s3-mount %q", bucket, raw)
-	}
-	if prefix != "" {
-		if strings.HasPrefix(prefix, "/") || hasUnsafeShellChars(prefix) {
-			return s3MountSpec{}, fmt.Errorf("invalid S3 prefix %q in --s3-mount %q", prefix, raw)
-		}
-		for _, seg := range strings.Split(prefix, "/") {
-			if seg == "." || seg == ".." {
-				return s3MountSpec{}, fmt.Errorf("invalid S3 prefix %q in --s3-mount %q", prefix, raw)
-			}
-		}
-	}
-
-	mountPath, err := validateGuestAbsPath(mountRaw, "--s3-mount path")
-	if err != nil {
-		return s3MountSpec{}, err
-	}
-
-	return s3MountSpec{
-		Bucket:    bucket,
-		Prefix:    prefix,
-		MountPath: mountPath,
-		ReadOnly:  readOnly,
-	}, nil
-}
-
-func validateS3MountOptions(endpoint, region, cacheDir string) (s3MountOptions, error) {
-	opts := s3MountOptions{}
-	endpoint = strings.TrimSpace(endpoint)
-	if endpoint != "" {
-		if hasUnsafeShellChars(endpoint) {
-			return s3MountOptions{}, fmt.Errorf("invalid --s3-endpoint %q", endpoint)
-		}
-		u, err := url.Parse(endpoint)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return s3MountOptions{}, fmt.Errorf("invalid --s3-endpoint %q (expected http:// or https:// URL)", endpoint)
-		}
-		if u.User != nil {
-			return s3MountOptions{}, errors.New("--s3-endpoint must not embed credentials; set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment")
-		}
-		opts.Endpoint = endpoint
-	}
-
-	region = strings.TrimSpace(region)
-	if region == "" {
-		region = strings.TrimSpace(os.Getenv("AWS_REGION"))
-	}
-	if region == "" {
-		region = strings.TrimSpace(os.Getenv("AWS_DEFAULT_REGION"))
-	}
-	if region != "" {
-		if !s3RegionPattern.MatchString(region) {
-			return s3MountOptions{}, fmt.Errorf("invalid --s3-region %q", region)
-		}
-		opts.Region = region
-	}
-
-	cacheDir = strings.TrimSpace(cacheDir)
-	if cacheDir != "" {
-		cleaned, err := validateGuestAbsPath(cacheDir, "--s3-cache")
-		if err != nil {
-			return s3MountOptions{}, err
-		}
-		opts.CacheDir = cleaned
-	}
-	return opts, nil
-}
-
-func s3CredentialsFromEnv() (map[string]string, error) {
-	accessKey := os.Getenv("AWS_ACCESS_KEY_ID")
-	secretKey := os.Getenv("AWS_SECRET_ACCESS_KEY")
-	sessionToken := os.Getenv("AWS_SESSION_TOKEN")
-	if (accessKey == "") != (secretKey == "") {
-		return nil, errors.New("incomplete AWS credentials: both AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set (or unset both for public buckets)")
-	}
-	if accessKey == "" {
-		return nil, nil
-	}
-	env := map[string]string{
-		"AWS_ACCESS_KEY_ID":     accessKey,
-		"AWS_SECRET_ACCESS_KEY": secretKey,
-	}
-	if sessionToken != "" {
-		env["AWS_SESSION_TOKEN"] = sessionToken
-	}
-	return env, nil
-}
-
-func buildS3MountExecRequest(m s3MountSpec, opts s3MountOptions, env map[string]string) gen.ExecSandboxRequest {
-	mountArgs := []string{"mount-s3"}
-	if m.ReadOnly {
-		mountArgs = append(mountArgs, "--read-only")
-	} else {
-		mountArgs = append(mountArgs, "--allow-delete", "--allow-overwrite")
-	}
-	if m.Prefix != "" {
-		mountArgs = append(mountArgs, "--prefix", m.Prefix)
-	}
-	if opts.Endpoint != "" {
-		mountArgs = append(mountArgs, "--endpoint-url", opts.Endpoint)
-	}
-	if opts.Region != "" {
-		mountArgs = append(mountArgs, "--region", opts.Region)
-	}
-	if opts.CacheDir != "" {
-		mountArgs = append(mountArgs, "--cache", opts.CacheDir)
-	}
-	if len(env) == 0 {
-		mountArgs = append(mountArgs, "--no-sign-request")
-	}
-	mountArgs = append(mountArgs, m.Bucket, m.MountPath)
-
-	var cmd []string
-	if opts.CacheDir != "" {
-		cmd = append([]string{
-			"sh", "-c",
-			`mkdir -p "$1" "$2" && shift 2 && "$@"`,
-			"rsibox-s3-mount",
-			m.MountPath,
-			opts.CacheDir,
-		}, mountArgs...)
-	} else {
-		cmd = append([]string{
-			"sh", "-c",
-			`mkdir -p "$1" && shift && "$@"`,
-			"rsibox-s3-mount",
-			m.MountPath,
-		}, mountArgs...)
-	}
-
-	timeoutS := 60
-	req := gen.ExecSandboxRequest{
-		Cmd:      cmd,
-		TimeoutS: &timeoutS,
-	}
-	if len(env) > 0 {
-		envCopy := make(map[string]string, len(env))
-		for k, v := range env {
-			envCopy[k] = v
-		}
-		req.Env = &envCopy
-	}
-	return req
-}
-
-func mountS3InSandbox(ctx context.Context, c *rsibox.Client, boxID string, mounts []s3MountSpec, opts s3MountOptions, env map[string]string) error {
-	for _, m := range mounts {
-		req := buildS3MountExecRequest(m, opts, env)
-		res, err := c.RunCommand(ctx, boxID, req)
-		if err != nil {
-			return fmt.Errorf("sandbox %s created, but failed to mount %s at %s: %w", boxID, m.SourceURI(), m.MountPath, err)
-		}
-		if res.ExitCode != nil && *res.ExitCode != 0 {
-			detail := strings.TrimSpace(res.Stderr)
-			if detail == "" {
-				detail = strings.TrimSpace(res.Stdout)
-			}
-			if *res.ExitCode == 127 || strings.Contains(detail, "mount-s3: not found") || strings.Contains(detail, "mount-s3: command not found") {
-				return fmt.Errorf("sandbox %s created, but mount-s3 is not installed in the sandbox image (cannot mount %s at %s): install Mountpoint for Amazon S3 (mount-s3) in the guest image", boxID, m.SourceURI(), m.MountPath)
-			}
-			if detail != "" {
-				return fmt.Errorf("sandbox %s created, but failed to mount %s at %s (exit %d): %s", boxID, m.SourceURI(), m.MountPath, *res.ExitCode, detail)
-			}
-			return fmt.Errorf("sandbox %s created, but failed to mount %s at %s (exit %d)", boxID, m.SourceURI(), m.MountPath, *res.ExitCode)
-		}
-		if res.State != string(gen.Done) && res.ExitCode == nil {
-			return fmt.Errorf("sandbox %s created, but mount %s at %s ended in state %q", boxID, m.SourceURI(), m.MountPath, res.State)
-		}
-	}
-	return nil
-}
-
 func boxCommand(a *app) *cobra.Command {
 	root := &cobra.Command{
 		Use:     "box",
@@ -573,240 +215,265 @@ func boxCommand(a *app) *cobra.Command {
 	return root
 }
 
-func boxCreateCmd(a *app) *cobra.Command {
+type boxCreateFlags struct {
+	name                      string
+	snapshotID                string
+	gpu                       string
+	accelerator               string
+	allowGPUDynamicAllocation bool
+	recursive                 bool
+	cores                     int
+	memorySpec                string
+	diskSpec                  string
+	life                      string
+	network                   string
+	allowHosts                []string
+	ingressPorts              []int
+	ingressCIDRs              []string
+	exposeSpecs               []string
+	storageMounts             []string
+	volumeMounts              []string
+	s3Mounts                  []string
+	s3Endpoint                string
+	s3Region                  string
+	s3Cache                   string
+	idempotencyKey            string
+	noWait                    bool
+	asJSON                    bool
+}
+
+type boxCreatePlan struct {
+	req            gen.CreateSandboxRequest
+	interactiveGPU bool
+	s3Mounts       []s3MountSpec
+	s3Opts         s3MountOptions
+	s3Env          map[string]string
+}
+
+func buildBoxCreatePlan(cmd *cobra.Command, f boxCreateFlags) (boxCreatePlan, error) {
+	spec := &gen.SandboxSpecRequest{}
+	if f.recursive {
+		if f.network == string(gen.None) {
+			return boxCreatePlan{}, errors.New("--recursive requires network access to rsibox.ai")
+		}
+		spec.Recursive = rsibox.Ptr(true)
+	}
+
+	if cmd.Flags().Changed("gpu") && cmd.Flags().Changed("accelerator") {
+		return boxCreatePlan{}, errors.New("cannot specify both --gpu and --accelerator")
+	}
+	gpuSpec := f.gpu
+	if gpuSpec == "" {
+		gpuSpec = f.accelerator
+	}
+	interactiveGPU := isInteractiveGPUSelect(gpuSpec)
+	if gpuSpec != "" && !interactiveGPU {
+		minGPUCount := 1
+		if f.allowGPUDynamicAllocation {
+			minGPUCount = 0
+		}
+		acc, err := parseAcceleratorSpecWithMinCount(gpuSpec, minGPUCount)
+		if err != nil {
+			return boxCreatePlan{}, err
+		}
+		spec.Accelerator = acc
+	}
+	if f.allowGPUDynamicAllocation {
+		spec.AllowGpuDynamicAllocation = rsibox.Ptr(true)
+	}
+
+	var cpu gen.CpuRequest
+	hasCPU := false
+	if cmd.Flags().Changed("cores") {
+		if f.cores < 1 {
+			return boxCreatePlan{}, errors.New("--cores must be positive")
+		}
+		cpu.Vcpus = &f.cores
+		hasCPU = true
+	}
+	if cmd.Flags().Changed("memory") {
+		m, err := parseSizeMiB(f.memorySpec)
+		if err != nil {
+			return boxCreatePlan{}, fmt.Errorf("--memory: %w", err)
+		}
+		cpu.MemoryMb = &m
+		hasCPU = true
+	}
+	if hasCPU {
+		spec.Cpu = &cpu
+	}
+
+	if cmd.Flags().Changed("disk") {
+		d, err := parseSizeMiB(f.diskSpec)
+		if err != nil {
+			return boxCreatePlan{}, fmt.Errorf("--disk: %w", err)
+		}
+		spec.DiskMb = &d
+	}
+
+	if f.life != "" {
+		spec.Life = &f.life
+	}
+
+	if len(f.ingressPorts) > 0 {
+		for _, p := range f.ingressPorts {
+			if p < 1 || p > 65535 {
+				return boxCreatePlan{}, fmt.Errorf("invalid --ingress-port %d", p)
+			}
+		}
+		cidrs := f.ingressCIDRs
+		if len(cidrs) == 0 {
+			cidrs = []string{"0.0.0.0/0"}
+		}
+		spec.Ingress = &gen.SandboxIngress{
+			Ports:      f.ingressPorts,
+			AllowCidrs: cidrs,
+		}
+	}
+
+	if len(f.exposeSpecs) > 0 {
+		exposed, err := parseExposeSpecs(f.exposeSpecs)
+		if err != nil {
+			return boxCreatePlan{}, err
+		}
+		spec.ExposedPorts = &exposed
+	}
+
+	allVolumeMounts := append(append([]string(nil), f.storageMounts...), f.volumeMounts...)
+	if len(allVolumeMounts) > 0 {
+		parsedVolumes := make([]gen.SandboxVolumeMount, 0, len(allVolumeMounts))
+		seenVolIDs := make(map[string]struct{}, len(allVolumeMounts))
+		seenPaths := make(map[string]struct{}, len(allVolumeMounts))
+		for _, raw := range allVolumeMounts {
+			m, err := parseVolumeMountSpec(raw)
+			if err != nil {
+				return boxCreatePlan{}, err
+			}
+			if _, dup := seenVolIDs[m.VolumeId]; dup {
+				return boxCreatePlan{}, fmt.Errorf("duplicate --storage ID %q", m.VolumeId)
+			}
+			if _, dup := seenPaths[m.MountPath]; dup {
+				return boxCreatePlan{}, fmt.Errorf("duplicate --storage mount path %q", m.MountPath)
+			}
+			seenVolIDs[m.VolumeId] = struct{}{}
+			seenPaths[m.MountPath] = struct{}{}
+			parsedVolumes = append(parsedVolumes, m)
+		}
+		spec.VolumeMounts = &parsedVolumes
+	}
+
 	var (
-		name                      string
-		snapshotID                string
-		gpu                       string
-		accelerator               string
-		allowGPUDynamicAllocation bool
-		recursive                 bool
-		cores                     int
-		memorySpec                string
-		diskSpec                  string
-		life                      string
-		network                   string
-		allowHosts                []string
-		ingressPorts              []int
-		ingressCIDRs              []string
-		exposeSpecs               []string
-		storageMounts             []string
-		volumeMounts              []string
-		s3Mounts                  []string
-		s3Endpoint                string
-		s3Region                  string
-		s3Cache                   string
-		idempotencyKey            string
-		noWait                    bool
-		asJSON                    bool
+		parsedS3Mounts []s3MountSpec
+		s3Opts         s3MountOptions
+		s3Env          map[string]string
 	)
+	if len(f.s3Mounts) > 0 {
+		if f.noWait {
+			return boxCreatePlan{}, errors.New("--s3-mount cannot be used with --no-wait (sandbox must be running to mount S3)")
+		}
+		seenPaths := make(map[string]struct{}, len(f.s3Mounts))
+		for _, raw := range f.s3Mounts {
+			m, err := parseS3MountSpec(raw)
+			if err != nil {
+				return boxCreatePlan{}, err
+			}
+			if _, dup := seenPaths[m.MountPath]; dup {
+				return boxCreatePlan{}, fmt.Errorf("duplicate --s3-mount guest path %q", m.MountPath)
+			}
+			seenPaths[m.MountPath] = struct{}{}
+			parsedS3Mounts = append(parsedS3Mounts, m)
+		}
+		var err error
+		s3Opts, err = validateS3MountOptions(f.s3Endpoint, f.s3Region, f.s3Cache)
+		if err != nil {
+			return boxCreatePlan{}, err
+		}
+		s3Env, err = s3CredentialsFromEnv()
+		if err != nil {
+			return boxCreatePlan{}, err
+		}
+	}
+
+	network := f.network
+	if network == "" && (len(f.allowHosts) > 0 || len(f.ingressPorts) > 0 || len(parsedS3Mounts) > 0) {
+		network = string(gen.Gateway)
+	}
+	if network != "" {
+		mode := gen.SandboxNetworkMode(network)
+		if mode != gen.Gateway && mode != gen.None {
+			return boxCreatePlan{}, fmt.Errorf("invalid --network %q (expected gateway or none)", network)
+		}
+		if len(parsedS3Mounts) > 0 && mode == gen.None {
+			return boxCreatePlan{}, errors.New("--s3-mount requires network access and cannot be used with --network none")
+		}
+		spec.Network = &mode
+	}
+	if len(f.allowHosts) > 0 {
+		spec.AllowedHosts = &f.allowHosts
+	}
+
+	req := gen.CreateSandboxRequest{Spec: spec}
+	if f.name != "" {
+		req.Name = &f.name
+	}
+	if s := strings.TrimSpace(f.snapshotID); s != "" {
+		if !snapshotIDPattern.MatchString(s) {
+			return boxCreatePlan{}, fmt.Errorf("invalid --snapshot %q (expected snp_...)", f.snapshotID)
+		}
+		req.SnapshotId = &s
+	}
+
+	return boxCreatePlan{
+		req:            req,
+		interactiveGPU: interactiveGPU,
+		s3Mounts:       parsedS3Mounts,
+		s3Opts:         s3Opts,
+		s3Env:          s3Env,
+	}, nil
+}
+
+func boxCreateCmd(a *app) *cobra.Command {
+	var f boxCreateFlags
 	cmd := &cobra.Command{
 		Use:   "create",
 		Short: "Create a new sandbox and wait until it is running",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			spec := &gen.SandboxSpecRequest{}
-			if recursive {
-				if network == string(gen.None) {
-					return errors.New("--recursive requires network access to rsibox.ai")
-				}
-				spec.Recursive = rsibox.Ptr(true)
+			plan, err := buildBoxCreatePlan(cmd, f)
+			if err != nil {
+				return err
 			}
-
-			if cmd.Flags().Changed("gpu") && cmd.Flags().Changed("accelerator") {
-				return errors.New("cannot specify both --gpu and --accelerator")
-			}
-			gpuSpec := gpu
-			if gpuSpec == "" {
-				gpuSpec = accelerator
-			}
-			interactiveGPU := isInteractiveGPUSelect(gpuSpec)
-			if gpuSpec != "" && !interactiveGPU {
-				minGPUCount := 1
-				if allowGPUDynamicAllocation {
-					minGPUCount = 0
-				}
-				acc, err := parseAcceleratorSpecWithMinCount(gpuSpec, minGPUCount)
-				if err != nil {
-					return err
-				}
-				spec.Accelerator = acc
-			}
-			if allowGPUDynamicAllocation {
-				spec.AllowGpuDynamicAllocation = rsibox.Ptr(true)
-			}
-
-			var cpu gen.CpuRequest
-			hasCPU := false
-			if cmd.Flags().Changed("cores") {
-				if cores < 1 {
-					return errors.New("--cores must be positive")
-				}
-				cpu.Vcpus = &cores
-				hasCPU = true
-			}
-			if cmd.Flags().Changed("memory") {
-				m, err := parseSizeMiB(memorySpec)
-				if err != nil {
-					return fmt.Errorf("--memory: %w", err)
-				}
-				cpu.MemoryMb = &m
-				hasCPU = true
-			}
-			if hasCPU {
-				spec.Cpu = &cpu
-			}
-
-			if cmd.Flags().Changed("disk") {
-				d, err := parseSizeMiB(diskSpec)
-				if err != nil {
-					return fmt.Errorf("--disk: %w", err)
-				}
-				spec.DiskMb = &d
-			}
-
-			if life != "" {
-				spec.Life = &life
-			}
-
-			if len(ingressPorts) > 0 {
-				for _, p := range ingressPorts {
-					if p < 1 || p > 65535 {
-						return fmt.Errorf("invalid --ingress-port %d", p)
-					}
-				}
-				cidrs := ingressCIDRs
-				if len(cidrs) == 0 {
-					cidrs = []string{"0.0.0.0/0"}
-				}
-				spec.Ingress = &gen.SandboxIngress{
-					Ports:      ingressPorts,
-					AllowCidrs: cidrs,
-				}
-			}
-
-			if len(exposeSpecs) > 0 {
-				exposed, err := parseExposeSpecs(exposeSpecs)
-				if err != nil {
-					return err
-				}
-				spec.ExposedPorts = &exposed
-			}
-
-			allVolumeMounts := append(append([]string(nil), storageMounts...), volumeMounts...)
-			if len(allVolumeMounts) > 0 {
-				parsedVolumes := make([]gen.SandboxVolumeMount, 0, len(allVolumeMounts))
-				seenVolIDs := make(map[string]struct{}, len(allVolumeMounts))
-				seenPaths := make(map[string]struct{}, len(allVolumeMounts))
-				for _, raw := range allVolumeMounts {
-					m, err := parseVolumeMountSpec(raw)
-					if err != nil {
-						return err
-					}
-					if _, dup := seenVolIDs[m.VolumeId]; dup {
-						return fmt.Errorf("duplicate --storage ID %q", m.VolumeId)
-					}
-					if _, dup := seenPaths[m.MountPath]; dup {
-						return fmt.Errorf("duplicate --storage mount path %q", m.MountPath)
-					}
-					seenVolIDs[m.VolumeId] = struct{}{}
-					seenPaths[m.MountPath] = struct{}{}
-					parsedVolumes = append(parsedVolumes, m)
-				}
-				spec.VolumeMounts = &parsedVolumes
-			}
-
-			var (
-				parsedS3Mounts []s3MountSpec
-				s3Opts         s3MountOptions
-				s3Env          map[string]string
-			)
-			if len(s3Mounts) > 0 {
-				if noWait {
-					return errors.New("--s3-mount cannot be used with --no-wait (sandbox must be running to mount S3)")
-				}
-				seenPaths := make(map[string]struct{}, len(s3Mounts))
-				for _, raw := range s3Mounts {
-					m, err := parseS3MountSpec(raw)
-					if err != nil {
-						return err
-					}
-					if _, dup := seenPaths[m.MountPath]; dup {
-						return fmt.Errorf("duplicate --s3-mount guest path %q", m.MountPath)
-					}
-					seenPaths[m.MountPath] = struct{}{}
-					parsedS3Mounts = append(parsedS3Mounts, m)
-				}
-				var err error
-				s3Opts, err = validateS3MountOptions(s3Endpoint, s3Region, s3Cache)
-				if err != nil {
-					return err
-				}
-				s3Env, err = s3CredentialsFromEnv()
-				if err != nil {
-					return err
-				}
-			}
-
-			if network == "" && (len(allowHosts) > 0 || len(ingressPorts) > 0 || len(parsedS3Mounts) > 0) {
-				network = string(gen.Gateway)
-			}
-			if network != "" {
-				mode := gen.SandboxNetworkMode(network)
-				if mode != gen.Gateway && mode != gen.None {
-					return fmt.Errorf("invalid --network %q (expected gateway or none)", network)
-				}
-				if len(parsedS3Mounts) > 0 && mode == gen.None {
-					return errors.New("--s3-mount requires network access and cannot be used with --network none")
-				}
-				spec.Network = &mode
-			}
-			if len(allowHosts) > 0 {
-				spec.AllowedHosts = &allowHosts
-			}
-
-			req := gen.CreateSandboxRequest{Spec: spec}
-			if name != "" {
-				req.Name = &name
-			}
-			if s := strings.TrimSpace(snapshotID); s != "" {
-				if !snapshotIDPattern.MatchString(s) {
-					return fmt.Errorf("invalid --snapshot %q (expected snp_...)", snapshotID)
-				}
-				req.SnapshotId = &s
-			}
-
 			c, err := a.client()
 			if err != nil {
 				return err
 			}
-			if interactiveGPU {
+			if plan.interactiveGPU {
 				acc, err := selectGPUInteractive(cmd.Context(), c, a, cmd.InOrStdin(), cmd.ErrOrStderr())
 				if err != nil {
 					return err
 				}
-				spec.Accelerator = acc
+				plan.req.Spec.Accelerator = acc
 			}
 			var opts []rsibox.KeyedOption
-			if idempotencyKey != "" {
-				opts = append(opts, rsibox.WithIdempotencyKey(idempotencyKey))
+			if f.idempotencyKey != "" {
+				opts = append(opts, rsibox.WithIdempotencyKey(f.idempotencyKey))
 			}
-			box, err := c.CreateSandbox(cmd.Context(), req, opts...)
+			box, err := c.CreateSandbox(cmd.Context(), plan.req, opts...)
 			if err != nil {
 				return err
 			}
-			if !noWait && box.State != "running" {
+			if !f.noWait && box.State != "running" {
 				box, err = c.WaitUntilRunning(cmd.Context(), box.Id)
 				if err != nil {
 					return err
 				}
 			}
-			if len(parsedS3Mounts) > 0 {
-				if err := mountS3InSandbox(cmd.Context(), c, box.Id, parsedS3Mounts, s3Opts, s3Env); err != nil {
+			if len(plan.s3Mounts) > 0 {
+				if err := mountS3InSandbox(cmd.Context(), c, box.Id, plan.s3Mounts, plan.s3Opts, plan.s3Env); err != nil {
 					return err
 				}
 			}
-			if asJSON {
+			if f.asJSON {
 				return writeJSON(cmd.OutOrStdout(), box)
 			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\n", box.Id, box.State, dash(box.Name))
@@ -814,30 +481,30 @@ func boxCreateCmd(a *app) *cobra.Command {
 		},
 	}
 	fs := cmd.Flags()
-	fs.StringVar(&name, "name", "", "Sandbox name")
-	fs.StringVar(&snapshotID, "snapshot", "", "Restore sandbox disk from a ready snapshot ID (snp_...)")
-	fs.StringVar(&gpu, "gpu", "", "GPU spec: MODEL[:COUNT], class=cuda|rocm|xpu|mps[,arch=ARCH][:COUNT], or select (interactive)")
-	fs.StringVar(&accelerator, "accelerator", "", "Alias for --gpu")
-	fs.BoolVar(&recursive, "recursive", false, "Allow trusted processes in this Box to manage project compute and create billable Boxes as you")
-	fs.BoolVar(&allowGPUDynamicAllocation, "allow-gpu-dynamic-allocation", false, "Allow attaching and detaching GPUs dynamically after the sandbox starts (fixed at creation)")
-	fs.IntVar(&cores, "cores", 0, "Number of vCPUs")
-	fs.StringVar(&memorySpec, "memory", "", "Memory capacity (e.g. 8GiB, 4096MiB)")
-	fs.StringVar(&diskSpec, "disk", "", "Disk capacity (e.g. 50GiB, 100GB)")
-	fs.StringVar(&life, "life", "", "Sandbox lifetime from first running state (e.g. 30m, 2h, 24h)")
-	fs.StringVar(&network, "network", "", "Network mode: gateway or none")
-	fs.StringArrayVar(&allowHosts, "allow-host", nil, "Allowed egress hostname pattern (repeatable)")
-	fs.IntSliceVar(&ingressPorts, "ingress-port", nil, "Guest loopback TCP port exposed via TLS tunnel (repeatable)")
-	fs.StringArrayVar(&ingressCIDRs, "ingress-allow-cidr", nil, "IPv4 CIDR allowed to access ingress ports (repeatable)")
-	fs.StringArrayVar(&exposeSpecs, "expose", nil, "Expose guest TCP port for direct P2P access: PORT[:NAME][:tcp|http] (repeatable)")
-	fs.StringArrayVar(&storageMounts, "storage", nil, "Mount persistent storage inside the guest: ID:MOUNT_PATH[:ro|rw|shared_rw] (repeatable)")
-	fs.StringArrayVar(&volumeMounts, "volume", nil, "Alias for --storage")
-	fs.StringArrayVar(&s3Mounts, "s3-mount", nil, "Mount an S3 bucket inside the guest via mount-s3: s3://<bucket>[/<prefix>]:<guest_mount_path>[:ro|rw] (repeatable)")
-	fs.StringVar(&s3Endpoint, "s3-endpoint", "", "Custom S3-compatible endpoint URL for --s3-mount (e.g. Cloudflare R2, Aliyun OSS, MinIO)")
-	fs.StringVar(&s3Region, "s3-region", "", "S3 region for --s3-mount (defaults to AWS_REGION / AWS_DEFAULT_REGION)")
-	fs.StringVar(&s3Cache, "s3-cache", "", "Optional guest local cache directory passed as --cache to mount-s3")
-	fs.StringVar(&idempotencyKey, "idempotency-key", "", "Idempotency-Key for safe retries")
-	fs.BoolVar(&noWait, "no-wait", false, "Return immediately after create without waiting for running state")
-	fs.BoolVar(&asJSON, "json", false, "Output sandbox record as JSON")
+	fs.StringVar(&f.name, "name", "", "Sandbox name")
+	fs.StringVar(&f.snapshotID, "snapshot", "", "Restore sandbox disk from a ready snapshot ID (snp_...)")
+	fs.StringVar(&f.gpu, "gpu", "", "GPU spec: MODEL[:COUNT], class=cuda|rocm|xpu|mps[,arch=ARCH][:COUNT], or select (interactive)")
+	fs.StringVar(&f.accelerator, "accelerator", "", "Alias for --gpu")
+	fs.BoolVar(&f.recursive, "recursive", false, "Allow trusted processes in this Box to manage project compute and create billable Boxes as you")
+	fs.BoolVar(&f.allowGPUDynamicAllocation, "allow-gpu-dynamic-allocation", false, "Allow attaching and detaching GPUs dynamically after the sandbox starts (fixed at creation)")
+	fs.IntVar(&f.cores, "cores", 0, "Number of vCPUs")
+	fs.StringVar(&f.memorySpec, "memory", "", "Memory capacity (e.g. 8GiB, 4096MiB)")
+	fs.StringVar(&f.diskSpec, "disk", "", "Disk capacity (e.g. 50GiB, 100GB)")
+	fs.StringVar(&f.life, "life", "", "Sandbox lifetime from first running state (e.g. 30m, 2h, 24h)")
+	fs.StringVar(&f.network, "network", "", "Network mode: gateway or none")
+	fs.StringArrayVar(&f.allowHosts, "allow-host", nil, "Allowed egress hostname pattern (repeatable)")
+	fs.IntSliceVar(&f.ingressPorts, "ingress-port", nil, "Guest loopback TCP port exposed via TLS tunnel (repeatable)")
+	fs.StringArrayVar(&f.ingressCIDRs, "ingress-allow-cidr", nil, "IPv4 CIDR allowed to access ingress ports (repeatable)")
+	fs.StringArrayVar(&f.exposeSpecs, "expose", nil, "Expose guest TCP port for direct P2P access: PORT[:NAME][:tcp|http] (repeatable)")
+	fs.StringArrayVar(&f.storageMounts, "storage", nil, "Mount persistent storage inside the guest: ID:MOUNT_PATH[:ro|rw|shared_rw] (repeatable)")
+	fs.StringArrayVar(&f.volumeMounts, "volume", nil, "Alias for --storage")
+	fs.StringArrayVar(&f.s3Mounts, "s3-mount", nil, "Mount an S3 bucket inside the guest via mount-s3: s3://<bucket>[/<prefix>]:<guest_mount_path>[:ro|rw] (repeatable)")
+	fs.StringVar(&f.s3Endpoint, "s3-endpoint", "", "Custom S3-compatible endpoint URL for --s3-mount (e.g. Cloudflare R2, Aliyun OSS, MinIO)")
+	fs.StringVar(&f.s3Region, "s3-region", "", "S3 region for --s3-mount (defaults to AWS_REGION / AWS_DEFAULT_REGION)")
+	fs.StringVar(&f.s3Cache, "s3-cache", "", "Optional guest local cache directory passed as --cache to mount-s3")
+	fs.StringVar(&f.idempotencyKey, "idempotency-key", "", "Idempotency-Key for safe retries")
+	fs.BoolVar(&f.noWait, "no-wait", false, "Return immediately after create without waiting for running state")
+	fs.BoolVar(&f.asJSON, "json", false, "Output sandbox record as JSON")
 	return cmd
 }
 
@@ -1333,39 +1000,19 @@ func boxDownloadCmd(a *app) *cobra.Command {
 		Args:  cobra.ExactArgs(3),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			boxID, remotePath, localPath := args[0], args[1], args[2]
-			dir := filepath.Dir(localPath)
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				return err
-			}
-			tmp, err := os.CreateTemp(dir, ".rsibox-download-*")
-			if err != nil {
-				return err
-			}
-			tmpPath := tmp.Name()
-			cleanup := true
-			defer func() {
-				if cleanup {
-					_ = os.Remove(tmpPath)
-				}
-			}()
-
 			c, err := a.client()
 			if err != nil {
-				_ = tmp.Close()
 				return err
 			}
-			receipt, err := c.DownloadFile(cmd.Context(), boxID, remotePath, tmp)
+			var receipt gen.FileDownloadReceipt
+			err = downloadToFileAtomic(localPath, ".rsibox-download-*", func(tmp *os.File) error {
+				var dlErr error
+				receipt, dlErr = c.DownloadFile(cmd.Context(), boxID, remotePath, tmp)
+				return dlErr
+			})
 			if err != nil {
-				_ = tmp.Close()
 				return err
 			}
-			if err := tmp.Close(); err != nil {
-				return err
-			}
-			if err := os.Rename(tmpPath, localPath); err != nil {
-				return err
-			}
-			cleanup = false
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), receipt)
 			}

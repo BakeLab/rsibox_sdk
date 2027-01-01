@@ -310,7 +310,7 @@ func jupyterCommand(a *app) *cobra.Command {
 			}
 
 			if asJSON {
-				if err := json.NewEncoder(cmd.OutOrStdout()).Encode(outPayload); err != nil {
+				if err := writeJSON(cmd.OutOrStdout(), outPayload); err != nil {
 					return err
 				}
 			} else {

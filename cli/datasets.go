@@ -229,27 +229,6 @@ func datasetsCommand(a *app) *cobra.Command {
 	return root
 }
 
-func formatDatasetBytes(b int64) string {
-	const (
-		kib = 1024
-		mib = 1024 * kib
-		gib = 1024 * mib
-		tib = 1024 * gib
-	)
-	switch {
-	case b >= tib:
-		return fmt.Sprintf("%.2f TiB", float64(b)/float64(tib))
-	case b >= gib:
-		return fmt.Sprintf("%.2f GiB", float64(b)/float64(gib))
-	case b >= mib:
-		return fmt.Sprintf("%.2f MiB", float64(b)/float64(mib))
-	case b >= kib:
-		return fmt.Sprintf("%.2f KiB", float64(b)/float64(kib))
-	default:
-		return fmt.Sprintf("%d B", b)
-	}
-}
-
 func formatUnixMs(ms int64) string {
 	if ms <= 0 {
 		return "-"
