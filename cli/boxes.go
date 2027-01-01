@@ -274,9 +274,10 @@ type s3MountOptions struct {
 }
 
 var (
-	s3BucketPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
-	s3RegionPattern = regexp.MustCompile(`^[a-zA-Z0-9-]+$`)
-	volumeIDPattern = regexp.MustCompile(`^vol_[A-Za-z0-9]{8,48}$`)
+	s3BucketPattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+	s3RegionPattern   = regexp.MustCompile(`^[a-zA-Z0-9-]+$`)
+	volumeIDPattern   = regexp.MustCompile(`^vol_[A-Za-z0-9]{8,48}$`)
+	snapshotIDPattern = regexp.MustCompile(`^snp_[A-Za-z0-9]{8,48}$`)
 )
 
 func parseVolumeMountSpec(raw string) (gen.SandboxVolumeMount, error) {
@@ -566,6 +567,7 @@ func boxCommand(a *app) *cobra.Command {
 		boxExposeCmd(a),
 		boxPortForwardCmd(a),
 		boxQuiesceCmd(a),
+		boxSnapshotCmd(a),
 		boxStopCmd(a),
 	)
 	return root
@@ -574,6 +576,7 @@ func boxCommand(a *app) *cobra.Command {
 func boxCreateCmd(a *app) *cobra.Command {
 	var (
 		name                      string
+		snapshotID                string
 		gpu                       string
 		accelerator               string
 		allowGPUDynamicAllocation bool
@@ -766,6 +769,12 @@ func boxCreateCmd(a *app) *cobra.Command {
 			if name != "" {
 				req.Name = &name
 			}
+			if s := strings.TrimSpace(snapshotID); s != "" {
+				if !snapshotIDPattern.MatchString(s) {
+					return fmt.Errorf("invalid --snapshot %q (expected snp_...)", snapshotID)
+				}
+				req.SnapshotId = &s
+			}
 
 			c, err := a.client()
 			if err != nil {
@@ -806,6 +815,7 @@ func boxCreateCmd(a *app) *cobra.Command {
 	}
 	fs := cmd.Flags()
 	fs.StringVar(&name, "name", "", "Sandbox name")
+	fs.StringVar(&snapshotID, "snapshot", "", "Restore sandbox disk from a ready snapshot ID (snp_...)")
 	fs.StringVar(&gpu, "gpu", "", "GPU spec: MODEL[:COUNT], class=cuda|rocm|xpu|mps[,arch=ARCH][:COUNT], or select (interactive)")
 	fs.StringVar(&accelerator, "accelerator", "", "Alias for --gpu")
 	fs.BoolVar(&recursive, "recursive", false, "Allow trusted processes in this Box to manage project compute and create billable Boxes as you")
