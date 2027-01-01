@@ -210,6 +210,7 @@ func boxCommand(a *app) *cobra.Command {
 		boxPortForwardCmd(a),
 		boxQuiesceCmd(a),
 		boxSnapshotCmd(a),
+		boxPoweroffCmd(a),
 		boxStopCmd(a),
 	)
 	return root
@@ -1219,11 +1220,49 @@ func boxExtendCmd(a *app) *cobra.Command {
 	return cmd
 }
 
+func boxPoweroffCmd(a *app) *cobra.Command {
+	var (
+		wait   bool
+		asJSON bool
+	)
+	cmd := &cobra.Command{
+		Use:   "poweroff <BOX>",
+		Short: "Gracefully power off a sandbox while retaining its disk for snapshots",
+		Long: "Gracefully power off a running sandbox and retain its disk so you can create a snapshot with 'rsibox box snapshot <BOX> <NAME>'.\n\n" +
+			"Unlike 'rsibox box stop', which permanently terminates the sandbox and discards its disk, 'poweroff' preserves the disk.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c, err := a.client()
+			if err != nil {
+				return err
+			}
+			box, err := c.PoweroffSandbox(cmd.Context(), args[0])
+			if err != nil {
+				return err
+			}
+			if wait && box.State != "powered_off" {
+				box, err = c.WaitUntilPoweredOff(cmd.Context(), args[0])
+				if err != nil {
+					return err
+				}
+			}
+			if asJSON {
+				return writeJSON(cmd.OutOrStdout(), box)
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\n", box.Id, box.State)
+			return err
+		},
+	}
+	cmd.Flags().BoolVar(&wait, "wait", false, "Wait until the sandbox reaches the powered_off state")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output sandbox record as JSON")
+	return cmd
+}
+
 func boxStopCmd(a *app) *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "stop <BOX>",
-		Short: "Stop a sandbox",
+		Short: "Permanently stop a sandbox and discard its disk",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := a.client()

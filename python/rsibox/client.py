@@ -837,6 +837,17 @@ class RsiboxClient:
             compute=True,
         )
 
+    def poweroff_sandbox(self, sandbox_id: str) -> SandboxResponse:
+        """Gracefully power off a sandbox while retaining its disk for snapshots (POST /compute/v1/sandboxes/{sandbox_id}/poweroff)."""
+        sid = _snapshots.validate_path_segment(sandbox_id, "sandbox_id")
+        self._forget_direct_unavailable(sandbox_id)
+        return self._request_json(
+            "POST",
+            f"/compute/v1/sandboxes/{sid}/poweroff",
+            body={},
+            compute=True,
+        )
+
     def quiesce_sandbox(
         self, sandbox_id: str, *, idempotency_key: str | None = None
     ) -> ExecResponse:
@@ -1621,6 +1632,45 @@ class RsiboxClient:
             sandbox = self.wait_sandbox(
                 sandbox_id,
                 until_state="running",
+                wait_s=min(25.0, remaining),
+            )
+            state = sandbox["state"]
+
+    def wait_until_powered_off(
+        self,
+        sandbox_id: str,
+        *,
+        timeout_s: float = 300.0,
+        initial_state: str | None = None,
+    ) -> SandboxResponse:
+        """Wait until a sandbox enters 'powered_off', raising on terminal state or timeout."""
+        deadline = time.monotonic() + timeout_s
+        sandbox = (
+            self.get_sandbox(sandbox_id)
+            if initial_state is None or initial_state == "powered_off"
+            else None
+        )
+        state = sandbox["state"] if sandbox else initial_state
+        while True:
+            if sandbox is not None and state == "powered_off":
+                self._forget_direct_unavailable(sandbox_id)
+                return sandbox
+            if state in _TERMINAL_SANDBOX_STATES:
+                reason = (
+                    " ".join(filter(None, (sandbox.get("state_reason_code"), sandbox.get("state_reason"))))
+                    if sandbox is not None
+                    else ""
+                )
+                msg = f"sandbox {sandbox_id} entered terminal state {state!r}"
+                raise RuntimeError(f"{msg}: {reason}" if reason else msg)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"sandbox {sandbox_id} did not reach powered_off within {timeout_s}s (last state: {state})"
+                )
+            sandbox = self.wait_sandbox(
+                sandbox_id,
+                while_state=state or "powering_off",
                 wait_s=min(25.0, remaining),
             )
             state = sandbox["state"]

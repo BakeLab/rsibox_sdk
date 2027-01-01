@@ -383,6 +383,40 @@ paths:
         '404':
           $ref: '#/components/responses/ComputeError'
 
+  /compute/v1/sandboxes/{sandbox_id}/poweroff:
+    post:
+      operationId: poweroffSandbox
+      tags: [compute]
+      summary: Gracefully power off a sandbox while retaining its disk for snapshots
+      description: >-
+        Requests a graceful guest power-off and retains the sandbox disk so it
+        can be snapshotted via POST /v1/boxes/{id}/snapshots. Unlike stop,
+        poweroff does not discard the disk.
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - $ref: '#/components/parameters/SandboxID'
+      responses:
+        '200':
+          description: Power-off accepted or completed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SandboxResponse'
+        '400':
+          $ref: '#/components/responses/ComputeError'
+        '401':
+          $ref: '#/components/responses/ComputeError'
+        '403':
+          $ref: '#/components/responses/ComputeError'
+        '404':
+          $ref: '#/components/responses/ComputeError'
+        '409':
+          $ref: '#/components/responses/ComputeError'
+        '502':
+          $ref: '#/components/responses/ComputeError'
+        '504':
+          $ref: '#/components/responses/ComputeError'
+
   /compute/v1/sandboxes/{sandbox_id}/quiesce:
     post:
       operationId: quiesceSandbox

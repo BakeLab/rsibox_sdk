@@ -484,3 +484,65 @@ def test_workload_credential_caching_boundaries_and_precedence(
     cfg_explicit = resolve_config(api_key="explicit_tok", _guest_available=lambda: True)
     assert cfg_explicit.workload is None
     assert cfg_explicit.token == "explicit_tok"
+
+
+def test_poweroff_sandbox_and_wait() -> None:
+    def _box(state: str) -> dict[str, Any]:
+        return {
+            "id": "sb_pwr1",
+            "name": "demo",
+            "project_id": "proj_1",
+            "state": state,
+            "lifecycle_seq": 5,
+            "state_reason_code": None,
+            "state_reason": None,
+            "state_changed_ms": 1700000001000,
+            "created_ms": 1700000000000,
+            "terminated_ms": None,
+            "retry_count": 0,
+            "network": "gateway",
+            "allowed_hosts": [],
+            "spec": {
+                "runtime": "sandbox-vm",
+                "cpu": {"vcpus": 4, "memory_mb": 8192},
+                "disk_mb": 20480,
+                "network": "gateway",
+            },
+        }
+
+    def handle(req: dict[str, Any]) -> tuple[int, dict[str, str], Any]:
+        method, path, q = req["method"], req["path"], req["query"]
+        if method == "POST" and path == "/compute/v1/sandboxes/sb_pwr1/poweroff":
+            assert json.loads(req["body"].decode("utf-8")) == {}
+            return 200, {"Content-Type": "application/json"}, _box("powering_off")
+        if method == "GET" and path == "/compute/v1/sandboxes/sb_pwr1":
+            return 200, {"Content-Type": "application/json"}, _box("powering_off")
+        if method == "GET" and path == "/compute/v1/sandboxes/sb_pwr1/wait":
+            assert q.get("while_state") == ["powering_off"]
+            return 200, {"Content-Type": "application/json"}, _box("powered_off")
+        if method == "POST" and path == "/compute/v1/sandboxes/sb_dead/poweroff":
+            return (
+                409,
+                {"Content-Type": "application/json"},
+                {"error": {"code": "sandbox_not_poweroffable", "detail": "Already terminated"}},
+            )
+        raise AssertionError(f"unexpected {method} {path}")
+
+    srv = _ParityServer(handle)
+    try:
+        with RsiboxClient(base_url=srv.base_url, api_key="rsi_test_key", project="research") as client:
+            res = client.poweroff_sandbox("sb_pwr1")
+            assert res["id"] == "sb_pwr1"
+            assert res["state"] == "powering_off"
+
+            off = client.wait_until_powered_off("sb_pwr1", timeout_s=10.0)
+            assert off["state"] == "powered_off"
+
+            with pytest.raises(RsiboxAPIError) as exc_info:
+                client.poweroff_sandbox("sb_dead")
+            assert exc_info.value.status == 409
+
+            with pytest.raises(ValueError, match="invalid sandbox_id"):
+                client.poweroff_sandbox("..")
+    finally:
+        srv.close()

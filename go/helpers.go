@@ -69,6 +69,41 @@ func (c *Client) WaitUntilRunning(ctx context.Context, sandboxID string) (gen.Sa
 	}
 }
 
+// WaitUntilPoweredOff waits until the sandbox reaches the powered_off state or a terminal state.
+func (c *Client) WaitUntilPoweredOff(ctx context.Context, sandboxID string) (gen.SandboxResponse, error) {
+	box, err := c.GetSandbox(ctx, sandboxID)
+	if err != nil {
+		return gen.SandboxResponse{}, err
+	}
+	for {
+		if box.State == "powered_off" {
+			c.direct.forget(sandboxID)
+			return box, nil
+		}
+		if isTerminalSandboxState(box.State) {
+			return box, formatTerminalSandboxError(sandboxID, box.State, box.StateReasonCode, box.StateReason)
+		}
+		if box.State == "" {
+			return gen.SandboxResponse{}, errors.New("sandbox response missing state")
+		}
+		waitS := 25.0
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := time.Until(deadline).Seconds()
+			if remaining <= 0 {
+				return box, context.DeadlineExceeded
+			}
+			waitS = min(waitS, remaining)
+		}
+		box, err = c.WaitSandbox(ctx, sandboxID, box.State, waitS)
+		if err != nil {
+			return gen.SandboxResponse{}, err
+		}
+		if box.State == "" {
+			return gen.SandboxResponse{}, errors.New("sandbox response missing state")
+		}
+	}
+}
+
 // RunResult holds the completed status and captured output of RunCommand.
 type RunResult struct {
 	ExecID    string

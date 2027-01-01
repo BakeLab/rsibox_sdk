@@ -835,6 +835,17 @@ export class RsiboxClient {
     });
   }
 
+  /** Gracefully power off a sandbox while retaining its disk for snapshots. */
+  poweroffSandbox(sandboxId: string, signal?: AbortSignal): Promise<SandboxResponse> {
+    const sid = snapshots.validatePathSegment(sandboxId, "sandbox_id");
+    this.forgetDirectUnavailable(sandboxId);
+    return this.requestJson<SandboxResponse>("POST", `/compute/v1/sandboxes/${sid}/poweroff`, {
+      compute: true,
+      body: {},
+      signal,
+    });
+  }
+
   /** Stop managed workloads without resetting the VM or its disk. Retry with the same key. */
   async quiesceSandbox(
     sandboxId: string,
@@ -1561,6 +1572,44 @@ export class RsiboxClient {
       }
       const waitS = Math.min(25, remainingMs / 1000);
       sandbox = await this.waitSandbox(sandboxId, { untilState: "running" }, waitS, opts?.signal);
+    }
+  }
+
+  async waitUntilPoweredOff(
+    sandboxId: string,
+    opts?: { timeoutMs?: number; initialState?: string; signal?: AbortSignal },
+  ): Promise<SandboxResponse> {
+    const timeoutMs = opts?.timeoutMs ?? 300_000;
+    const deadline = Date.now() + timeoutMs;
+    let sandbox =
+      !opts?.initialState || opts.initialState === "powered_off"
+        ? await this.getSandbox(sandboxId, opts?.signal)
+        : undefined;
+    while (true) {
+      if (sandbox?.state === "powered_off") {
+        this.forgetDirectUnavailable(sandboxId);
+        return sandbox;
+      }
+      const state = sandbox?.state ?? opts?.initialState;
+      if (state && TERMINAL_SANDBOX_STATES.has(state)) {
+        const detail = [sandbox?.state_reason_code, sandbox?.state_reason].filter(Boolean).join(" ");
+        throw new Error(
+          `sandbox ${sandboxId} entered terminal state "${state}"${detail ? `: ${detail}` : ""}`,
+        );
+      }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        throw new Error(
+          `sandbox ${sandboxId} did not reach powered_off within ${timeoutMs}ms (last state: ${state ?? "unknown"})`,
+        );
+      }
+      const waitS = Math.min(25, remainingMs / 1000);
+      sandbox = await this.waitSandbox(
+        sandboxId,
+        state || "powering_off",
+        waitS,
+        opts?.signal,
+      );
     }
   }
 
