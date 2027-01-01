@@ -608,8 +608,8 @@ func (c *Client) uploadFileDirect(ctx context.Context, directURL, token string, 
 		return gen.FilePutResponse{}, err
 	}
 	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return gen.FilePutResponse{}, parseAPIError(res, "")
+	if err := checkHTTPStatus(res); err != nil {
+		return gen.FilePutResponse{}, err
 	}
 
 	var receipt gen.FilePutResponse
@@ -625,8 +625,8 @@ func (c *Client) uploadFileDirect(ctx context.Context, directURL, token string, 
 
 func decodeDownloadResponse(res *http.Response, dst io.Writer) (gen.FileDownloadReceipt, error) {
 	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return gen.FileDownloadReceipt{}, parseAPIError(res, "")
+	if err := checkHTTPStatus(res); err != nil {
+		return gen.FileDownloadReceipt{}, err
 	}
 	media, params, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	if err != nil {
@@ -749,25 +749,16 @@ func (c *Client) UploadFile(ctx context.Context, sandboxID, guestPath string, sr
 	mw := multipart.NewWriter(pipeW)
 	contentType := mw.FormDataContentType()
 
-	target := c.baseURL + "/compute/v1/sandboxes/" + url.PathEscape(sandboxID) + "/files"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, pipeR)
+	reqPath := "/compute/v1/sandboxes/" + url.PathEscape(sandboxID) + "/files"
+	req, err := c.newAuthorizedRequest(ctx, http.MethodPost, reqPath, nil, pipeR, true)
 	if err != nil {
 		_ = pipeR.Close()
 		_ = pipeW.Close()
 		return gen.FilePutResponse{}, err
 	}
-	if err := c.authorize(req); err != nil {
-		_ = pipeR.Close()
-		_ = pipeW.Close()
-		return gen.FilePutResponse{}, err
-	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("X-BB-File-Path", dest)
-	if c.project != "" {
-		req.Header.Set("X-Breadboard-Project", c.project)
-	}
 	if uo.mode != nil {
 		req.Header.Set("X-BB-File-Mode", strconv.Itoa(*uo.mode))
 	}
@@ -798,8 +789,8 @@ func (c *Client) UploadFile(ctx context.Context, sandboxID, guestPath string, sr
 		return gen.FilePutResponse{}, err
 	}
 	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return gen.FilePutResponse{}, parseAPIError(res, "")
+	if err := checkHTTPStatus(res); err != nil {
+		return gen.FilePutResponse{}, err
 	}
 
 	var receipt gen.FilePutResponse
@@ -848,19 +839,12 @@ func (c *Client) DownloadFile(ctx context.Context, sandboxID, guestPath string, 
 	}
 
 	q := url.Values{"path": {source}}
-	target := c.baseURL + "/compute/v1/sandboxes/" + url.PathEscape(sandboxID) + "/files?" + q.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	reqPath := "/compute/v1/sandboxes/" + url.PathEscape(sandboxID) + "/files"
+	req, err := c.newAuthorizedRequest(ctx, http.MethodGet, reqPath, q, nil, true)
 	if err != nil {
 		return gen.FileDownloadReceipt{}, err
 	}
-	if err := c.authorize(req); err != nil {
-		return gen.FileDownloadReceipt{}, err
-	}
 	req.Header.Set("Accept", "multipart/mixed")
-	req.Header.Set("User-Agent", userAgent)
-	if c.project != "" {
-		req.Header.Set("X-Breadboard-Project", c.project)
-	}
 
 	res, err := c.streamHTTPClient().Do(req)
 	if err != nil {
