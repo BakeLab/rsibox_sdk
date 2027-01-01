@@ -21,6 +21,7 @@ var (
 	accountIDPattern      = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 	projectSlugPattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,38}$`)
 	idempotencyKeyPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+	errHomeDirUnavailable = errors.New("home directory unavailable")
 )
 
 // SavedSession represents a persisted RSIBox CLI/SDK login session.
@@ -99,7 +100,7 @@ func ConfigDir() (string, error) {
 	if base == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("%w: %w", errHomeDirUnavailable, err)
 		}
 		base = filepath.Join(home, ".config")
 	}
@@ -122,6 +123,9 @@ func StateFilePath(kind, scope string) (string, error) {
 func ReadSession(origin string) (SavedSession, error) {
 	path, err := StateFilePath("session", origin)
 	if err != nil {
+		if errors.Is(err, errHomeDirUnavailable) {
+			return SavedSession{}, fmt.Errorf("no RSIBox credentials found; run rsibox login or set RSIBOX_API_KEY: %w", os.ErrNotExist)
+		}
 		return SavedSession{}, err
 	}
 	data, err := os.ReadFile(path)
@@ -165,6 +169,9 @@ func CurrentProjectScope(origin string) (string, error) {
 func readSavedProject(scope string) (string, error) {
 	path, err := StateFilePath("project", scope)
 	if err != nil {
+		if errors.Is(err, errHomeDirUnavailable) {
+			return "", nil
+		}
 		return "", err
 	}
 	data, err := os.ReadFile(path)

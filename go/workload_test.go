@@ -90,3 +90,72 @@ func TestWorkloadCredentialSelection(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkloadProofClockSkewTolerance(t *testing.T) {
+	// Proofs slightly past +60s due to CP/guest clock skew (up to +maxWorkloadProofTTL+workloadClockSkewSlack)
+	// should be accepted, while proofs beyond the slack must still be rejected.
+	for _, offset := range []int64{61, maxWorkloadProofTTL + workloadClockSkewSlack} {
+		w := &workloadCredential{request: func(context.Context) ([]byte, error) {
+			return []byte(fmt.Sprintf(`{"token":"bbw1.skew_%d","expires_at":%d}`, offset, time.Now().Unix()+offset)), nil
+		}}
+		before := time.Now().Unix()
+		tok, err := w.token(t.Context())
+		after := time.Now().Unix()
+		if err != nil {
+			t.Fatalf("offset +%ds rejected: %v", offset, err)
+		}
+		want := fmt.Sprintf("bbw1.skew_%d", offset)
+		if tok != want {
+			t.Fatalf("offset +%ds token = %q, want %q", offset, tok, want)
+		}
+		// Cached expiry must be capped to local TTL so refresh margin stays clean.
+		if w.proof.ExpiresAt > after+maxWorkloadProofTTL || w.proof.ExpiresAt < before+maxWorkloadProofTTL {
+			t.Fatalf("offset +%ds cached ExpiresAt = %d, want in [%d, %d]", offset, w.proof.ExpiresAt, before+maxWorkloadProofTTL, after+maxWorkloadProofTTL)
+		}
+	}
+
+	// Beyond maxWorkloadProofTTL + workloadClockSkewSlack must fail closed.
+	w := &workloadCredential{request: func(context.Context) ([]byte, error) {
+		return []byte(fmt.Sprintf(`{"token":"bbw1.too_far","expires_at":%d}`, time.Now().Unix()+maxWorkloadProofTTL+workloadClockSkewSlack+2)), nil
+	}}
+	if got, err := w.token(t.Context()); err == nil || got != "" {
+		t.Fatalf("excessive skew proof accepted: tok=%q err=%v", got, err)
+	}
+}
+
+func TestWorkloadFallbackWithUnsetHome(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("RSIBOX_API_URL", "")
+	t.Setenv("RSIBOX_PROJECT", "")
+	t.Setenv("RSIBOX_API_KEY", "")
+
+	// ReadSession treats unavailable HOME as absent session (os.ErrNotExist) rather than fatal.
+	if _, err := ReadSession(DefaultBaseURL); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadSession with unset HOME: err = %v, want os.ErrNotExist", err)
+	}
+
+	// In a recursive guest VM, unset HOME cleanly falls back to @bb-workload identity.
+	cfg, err := resolveConfig("", "", "", func() bool { return true })
+	if err != nil || cfg.Workload == nil || cfg.Token != "" {
+		t.Fatalf("resolveConfig with unset HOME in guest: cfg=%+v err=%v", cfg, err)
+	}
+
+	// Outside a guest VM, unset HOME still returns os.ErrNotExist.
+	if _, err := resolveConfig("", "", "", func() bool { return false }); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("resolveConfig with unset HOME outside guest: err = %v, want os.ErrNotExist", err)
+	}
+
+	// Explicit API key with unset HOME and no RSIBOX_PROJECT should also succeed
+	// without failing in readSavedProject.
+	cfg, err = resolveConfig("", "rsi_explicit_token", "", func() bool { return false })
+	if err != nil || cfg.Token != "rsi_explicit_token" || cfg.Workload != nil {
+		t.Fatalf("resolveConfig with explicit token and unset HOME: cfg=%+v err=%v", cfg, err)
+	}
+
+	// Explicit invalid XDG_CONFIG_HOME must still fail rather than silently falling back.
+	t.Setenv("XDG_CONFIG_HOME", "relative/path")
+	if _, err := resolveConfig("", "", "", func() bool { return true }); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("resolveConfig with relative XDG_CONFIG_HOME: err = %v, want non-NotExist error", err)
+	}
+}
