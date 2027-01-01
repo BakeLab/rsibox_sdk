@@ -16,6 +16,33 @@ All three SDKs resolve configuration identically to `rsibox login` and `rsibox p
 2. **Bearer token**: explicit option → `RSIBOX_API_KEY` → `~/.config/rsibox/session-<sha256(origin)>.json`
 3. **Project slug**: explicit option → `RSIBOX_PROJECT` → `~/.config/rsibox/project-<sha256(scope)>.json`
 
+## Recursive Boxes
+
+Use `rsi box create --recursive` for a trusted Box. Install the current `rsi`
+CLI in the guest if needed. With no API key or saved login, the CLI and Go SDK
+use the guest agent to obtain a short-lived proof for compute at `https://rsibox.ai`.
+The proof stays in memory. Account and API key management require a user credential.
+
+```sh
+# On your machine, using the Linux CLI matching the guest architecture
+a=$(rsi box create --name runner-a --recursive | cut -f1)
+rsi box upload --mode 0755 "$a" ./rsi-linux usr/local/bin/rsi
+rsi box exec "$a" -- /usr/local/bin/rsi doctor
+
+# Run the next create from A with its own Box identity
+rsi box exec "$a" -- /usr/local/bin/rsi box create --name worker
+rsi box exec "$a" -- /usr/local/bin/rsi box create --name runner-b --recursive
+```
+
+Repeat the CLI installation on runner-b if needed. Start the successor independently
+and verify it is ready before using it to stop runner-a.
+
+Every process with guest broker access in a recursive Box can use the creator's
+project compute access and incur charges. Ordinary children receive no such access.
+Each Box has an independent lifetime. A Box cannot use its own proof to stop or
+quiesce itself. Use a different recursive Box or the original user login to stop it.
+Existing explicit credentials and saved sessions take precedence.
+
 ## Quickstarts
 
 ### Go

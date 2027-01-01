@@ -35,6 +35,7 @@ const (
 type Client struct {
 	baseURL    string
 	token      string
+	workload   *workloadCredential
 	project    string
 	http       *http.Client
 	maxRetries int
@@ -100,7 +101,7 @@ func NewClient(opts ...Option) (*Client, error) {
 			opt(&cfgOpts)
 		}
 	}
-	resolved, err := resolveConfig(cfgOpts.baseURL, cfgOpts.apiKey, cfgOpts.project)
+	resolved, err := resolveConfig(cfgOpts.baseURL, cfgOpts.apiKey, cfgOpts.project, hasGuestAgent)
 	if err != nil {
 		return nil, err
 	}
@@ -117,6 +118,13 @@ func NewClient(opts ...Option) (*Client, error) {
 		}
 	}
 
+	if resolved.Workload != nil {
+		// Even a custom client must not forward a VM proof outside the compute API.
+		clone := *hc
+		clone.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
+		hc = &clone
+	}
+
 	maxRetries := defaultMaxRetries
 	if cfgOpts.maxRetries != nil && *cfgOpts.maxRetries >= 0 {
 		maxRetries = *cfgOpts.maxRetries
@@ -125,12 +133,17 @@ func NewClient(opts ...Option) (*Client, error) {
 	return &Client{
 		baseURL:    resolved.BaseURL,
 		token:      resolved.Token,
+		workload:   resolved.Workload,
 		project:    resolved.Project,
 		http:       hc,
 		maxRetries: maxRetries,
 		direct:     newDirectTransferCache(),
 	}, nil
 }
+
+// UsesWorkloadIdentity reports whether compute requests use the guest agent.
+// Availability and permission are checked on the first request.
+func (c *Client) UsesWorkloadIdentity() bool { return c.workload != nil }
 
 // BaseURL returns the normalized gateway origin.
 func (c *Client) BaseURL() string { return c.baseURL }
@@ -274,7 +287,9 @@ func (c *Client) doJSONWithRetry(
 		if err != nil {
 			return err
 		}
-		req.Header.Set("Authorization", "Bearer "+c.token)
+		if err := c.authorize(req); err != nil {
+			return err
+		}
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("User-Agent", userAgent)
 		if compute && c.project != "" {

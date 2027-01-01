@@ -31,9 +31,10 @@ type SavedSession struct {
 }
 
 type resolvedConfig struct {
-	BaseURL string
-	Token   string
-	Project string
+	Workload *workloadCredential
+	BaseURL  string
+	Token    string
+	Project  string
 }
 
 // ResolveOrigin resolves and validates the RSIBox gateway origin from raw,
@@ -180,13 +181,14 @@ func readSavedProject(scope string) (string, error) {
 	return slug, nil
 }
 
-func resolveConfig(baseURL, token, project string) (resolvedConfig, error) {
+func resolveConfig(baseURL, token, project string, guestAvailable func() bool) (resolvedConfig, error) {
 	origin, err := ResolveOrigin(baseURL)
 	if err != nil {
 		return resolvedConfig{}, err
 	}
 
 	var scope string
+	var workload *workloadCredential
 	switch {
 	case token != "":
 		if !ValidToken(token) {
@@ -201,17 +203,21 @@ func resolveConfig(baseURL, token, project string) (resolvedConfig, error) {
 		scope = origin + "\x00" + token
 	default:
 		session, err := ReadSession(origin)
-		if err != nil {
+		switch {
+		case err == nil:
+			token = session.AccessToken
+			scope = projectScope(origin, session)
+		case errors.Is(err, os.ErrNotExist) && origin == DefaultBaseURL && guestAvailable():
+			workload = &workloadCredential{request: requestWorkloadProof}
+		default:
 			return resolvedConfig{}, err
 		}
-		token = session.AccessToken
-		scope = projectScope(origin, session)
 	}
 
 	if project == "" {
 		project = os.Getenv("RSIBOX_PROJECT")
 	}
-	if project == "" {
+	if project == "" && workload == nil {
 		saved, err := readSavedProject(scope)
 		if err != nil {
 			return resolvedConfig{}, err
@@ -223,8 +229,9 @@ func resolveConfig(baseURL, token, project string) (resolvedConfig, error) {
 	}
 
 	return resolvedConfig{
-		BaseURL: origin,
-		Token:   token,
-		Project: project,
+		BaseURL:  origin,
+		Workload: workload,
+		Token:    token,
+		Project:  project,
 	}, nil
 }

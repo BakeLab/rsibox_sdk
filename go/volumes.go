@@ -242,7 +242,9 @@ func (c *Client) DownloadVolumeFile(ctx context.Context, volumeID, relPath strin
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	if err := c.authorize(req); err != nil {
+		return nil, err
+	}
 	req.Header.Set("User-Agent", userAgent)
 
 	res, err := c.streamHTTPClient().Do(req)
@@ -302,7 +304,9 @@ func (c *Client) UploadVolumeFileWithOptions(ctx context.Context, volumeID, relP
 	if err != nil {
 		return VolumeFileWriteResponse{}, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	if err := c.authorize(req); err != nil {
+		return VolumeFileWriteResponse{}, err
+	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("User-Agent", userAgent)

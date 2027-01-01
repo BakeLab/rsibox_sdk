@@ -442,6 +442,27 @@ func runDoctorChecks(ctx context.Context, a *app) []doctorCheck {
 		)
 	}
 
+	if c.UsesWorkloadIdentity() {
+		// The Box proof is intentionally scoped to compute. Health also verifies
+		// the source Box and its current project membership at the gateway.
+		start := time.Now()
+		health, err := c.ComputeHealth(ctx)
+		ms := time.Since(start).Milliseconds()
+		if err != nil {
+			return append(checks, doctorCheck{Name: "auth", Status: "fail", Detail: err.Error(), LatencyMs: &ms, Hint: "Check that this Box was created with --recursive and can reach rsibox.ai"})
+		}
+		api := doctorCheck{Name: "api", Status: "ok", Detail: "compute gateway healthy", LatencyMs: &ms}
+		if !health.Ok {
+			api.Status = "fail"
+			api.Detail = "compute gateway reported ok=false"
+		}
+		return append(checks,
+			doctorCheck{Name: "auth", Status: "ok", Detail: "Box workload identity"},
+			api,
+			doctorCheck{Name: "project", Status: "ok", Detail: "Bound to the creating project"},
+		)
+	}
+
 	// Auth check: GET /v1/me
 	start := time.Now()
 	me, meErr := c.GetMe(ctx)

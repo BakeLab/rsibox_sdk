@@ -756,7 +756,11 @@ func (c *Client) UploadFile(ctx context.Context, sandboxID, guestPath string, sr
 		_ = pipeW.Close()
 		return gen.FilePutResponse{}, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	if err := c.authorize(req); err != nil {
+		_ = pipeR.Close()
+		_ = pipeW.Close()
+		return gen.FilePutResponse{}, err
+	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Content-Type", contentType)
@@ -849,7 +853,9 @@ func (c *Client) DownloadFile(ctx context.Context, sandboxID, guestPath string, 
 	if err != nil {
 		return gen.FileDownloadReceipt{}, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	if err := c.authorize(req); err != nil {
+		return gen.FileDownloadReceipt{}, err
+	}
 	req.Header.Set("Accept", "multipart/mixed")
 	req.Header.Set("User-Agent", userAgent)
 	if c.project != "" {
