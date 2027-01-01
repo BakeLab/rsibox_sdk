@@ -122,17 +122,6 @@ func generateVolumeUploadID() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-func (c *Client) projectQuery(explicit string) url.Values {
-	slug := strings.TrimSpace(explicit)
-	if slug == "" {
-		slug = c.project
-	}
-	if slug == "" {
-		return nil
-	}
-	return url.Values{"project": {slug}}
-}
-
 func (c *Client) volumeQuery(extra map[string]string) url.Values {
 	q := c.projectQuery("")
 	if q == nil {
@@ -237,24 +226,19 @@ func (c *Client) DownloadVolumeFile(ctx context.Context, volumeID, relPath strin
 		"path":     relPath,
 		"download": "1",
 	})
-	target := c.baseURL + "/v1/volumes/" + url.PathEscape(volumeID) + "/files?" + q.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	path := "/v1/volumes/" + url.PathEscape(volumeID) + "/files"
+	req, err := c.newAuthorizedRequest(ctx, http.MethodGet, path, q, nil, false)
 	if err != nil {
 		return nil, err
 	}
-	if err := c.authorize(req); err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", userAgent)
 
 	res, err := c.streamHTTPClient().Do(req)
 	if err != nil {
 		return nil, err
 	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		apiErr := parseAPIError(res, "")
+	if err := checkHTTPStatus(res); err != nil {
 		_ = res.Body.Close()
-		return nil, apiErr
+		return nil, err
 	}
 	return res.Body, nil
 }
@@ -299,17 +283,13 @@ func (c *Client) UploadVolumeFileWithOptions(ctx context.Context, volumeID, relP
 		params["expected_mtime_ms"] = strconv.FormatInt(opts.ExpectedMtimeMs, 10)
 	}
 	q := c.volumeQuery(params)
-	target := c.baseURL + "/v1/volumes/" + url.PathEscape(volumeID) + "/files?" + q.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, target, r)
+	path := "/v1/volumes/" + url.PathEscape(volumeID) + "/files"
+	req, err := c.newAuthorizedRequest(ctx, http.MethodPut, path, q, r, false)
 	if err != nil {
-		return VolumeFileWriteResponse{}, err
-	}
-	if err := c.authorize(req); err != nil {
 		return VolumeFileWriteResponse{}, err
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("User-Agent", userAgent)
 
 	res, err := c.streamHTTPClient().Do(req)
 	if err != nil {
@@ -319,8 +299,8 @@ func (c *Client) UploadVolumeFileWithOptions(ctx context.Context, volumeID, relP
 		_, _ = io.CopyN(io.Discard, res.Body, 4096)
 		_ = res.Body.Close()
 	}()
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return VolumeFileWriteResponse{}, parseAPIError(res, "")
+	if err := checkHTTPStatus(res); err != nil {
+		return VolumeFileWriteResponse{}, err
 	}
 	var out VolumeFileWriteResponse
 	if err := json.NewDecoder(res.Body).Decode(&out); err != nil && !errors.Is(err, io.EOF) {
