@@ -548,6 +548,21 @@ func (c *Client) StopSandbox(ctx context.Context, sandboxID string) (gen.Sandbox
 	return out, err
 }
 
+// PoweroffSandbox calls POST /compute/v1/sandboxes/{sandbox_id}/poweroff.
+// Unlike StopSandbox (which permanently terminates the sandbox and discards its
+// disk), PoweroffSandbox gracefully powers off the guest while retaining its
+// disk so it can be snapshotted.
+func (c *Client) PoweroffSandbox(ctx context.Context, sandboxID string) (gen.SandboxResponse, error) {
+	if err := validatePathSegment(sandboxID, "sandbox_id"); err != nil {
+		return gen.SandboxResponse{}, err
+	}
+	c.direct.forget(sandboxID)
+	var out gen.SandboxResponse
+	path := "/compute/v1/sandboxes/" + url.PathEscape(sandboxID) + "/poweroff"
+	err := c.doJSON(ctx, http.MethodPost, path, nil, struct{}{}, &out, true, "", 0)
+	return out, err
+}
+
 // QuiesceSandbox stops managed workloads and verifies GPU idleness, retaining
 // the VM and its disk. Retry uncertain outcomes with the same idempotency key.
 func (c *Client) QuiesceSandbox(ctx context.Context, sandboxID string, opts ...KeyedOption) (gen.ExecResponse, error) {

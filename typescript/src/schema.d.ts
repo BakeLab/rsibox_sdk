@@ -178,6 +178,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/compute/v1/sandboxes/{sandbox_id}/poweroff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Gracefully power off a sandbox while retaining its disk for snapshots
+         * @description Requests a graceful guest power-off and retains the sandbox disk so it can be snapshotted via POST /v1/boxes/{id}/snapshots. Unlike stop, poweroff does not discard the disk.
+         */
+        post: operations["poweroffSandbox"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/compute/v1/sandboxes/{sandbox_id}/quiesce": {
         parameters: {
             query?: never;
@@ -1986,6 +2006,38 @@ export interface operations {
             };
             403: components["responses"]["ComputeError"];
             404: components["responses"]["ComputeError"];
+        };
+    };
+    poweroffSandbox: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description RSIBox project slug. Defaults to the key's bound project or "default". */
+                "X-Breadboard-Project"?: components["parameters"]["ProjectHeader"];
+            };
+            path: {
+                sandbox_id: components["parameters"]["SandboxID"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Power-off accepted or completed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxResponse"];
+                };
+            };
+            400: components["responses"]["ComputeError"];
+            401: components["responses"]["ComputeError"];
+            403: components["responses"]["ComputeError"];
+            404: components["responses"]["ComputeError"];
+            409: components["responses"]["ComputeError"];
+            502: components["responses"]["ComputeError"];
+            504: components["responses"]["ComputeError"];
         };
     };
     quiesceSandbox: {

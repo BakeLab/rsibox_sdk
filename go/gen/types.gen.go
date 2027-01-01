@@ -1262,6 +1262,12 @@ type CreateSandboxPortConnectionParams struct {
 	XBreadboardProject *ProjectHeader `json:"X-Breadboard-Project,omitempty"`
 }
 
+// PoweroffSandboxParams defines parameters for PoweroffSandbox.
+type PoweroffSandboxParams struct {
+	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".
+	XBreadboardProject *ProjectHeader `json:"X-Breadboard-Project,omitempty"`
+}
+
 // QuiesceSandboxParams defines parameters for QuiesceSandbox.
 type QuiesceSandboxParams struct {
 	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".

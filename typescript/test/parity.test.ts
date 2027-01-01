@@ -445,3 +445,60 @@ test("WorkloadCredential caching, scope enforcement, fail-closed, and resolveCon
   assert.equal(cfgExplicit.workload, undefined);
   assert.equal(cfgExplicit.token, "explicit_tok");
 });
+
+test("poweroffSandbox and waitUntilPoweredOff", async (t) => {
+  const makeBox = (state: string) => ({
+    id: "sb_pwr1",
+    name: "demo",
+    project_id: "proj_1",
+    state,
+    lifecycle_seq: 5,
+    state_reason_code: null,
+    state_reason: null,
+    state_changed_ms: 1700000001000,
+    created_ms: 1700000000000,
+    terminated_ms: null,
+    retry_count: 0,
+    network: "gateway",
+    allowed_hosts: [],
+    spec: {
+      runtime: "sandbox-vm",
+      cpu: { vcpus: 4, memory_mb: 8192 },
+      disk_mb: 20480,
+      network: "gateway",
+    },
+  });
+
+  const { client, requests } = await gateway(
+    t,
+    { body: makeBox("powering_off") },
+    { body: makeBox("powering_off") },
+    { body: makeBox("powered_off") },
+    {
+      status: 409,
+      body: { error: { code: "sandbox_not_poweroffable", detail: "Already terminated" } },
+    },
+  );
+
+  const res = await client.poweroffSandbox("sb_pwr1");
+  assert.equal(res.id, "sb_pwr1");
+  assert.equal(res.state, "powering_off");
+  assert.equal(requests[0]?.method, "POST");
+  assert.equal(requests[0]?.url, "/compute/v1/sandboxes/sb_pwr1/poweroff");
+  assert.deepEqual(JSON.parse(requests[0]!.body), {});
+
+  const off = await client.waitUntilPoweredOff("sb_pwr1", { timeoutMs: 10_000 });
+  assert.equal(off.state, "powered_off");
+  assert.equal(requests[1]?.url, "/compute/v1/sandboxes/sb_pwr1");
+  assert.ok(
+    (requests[2]?.url ?? "").startsWith(
+      "/compute/v1/sandboxes/sb_pwr1/wait?while_state=powering_off&wait_s=",
+    ),
+  );
+
+  await assert.rejects(
+    () => client.poweroffSandbox("sb_dead"),
+    (err: unknown) => err instanceof RsiboxAPIError && err.status === 409,
+  );
+  assert.throws(() => client.poweroffSandbox(".."), /invalid sandbox_id/);
+});

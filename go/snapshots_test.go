@@ -135,3 +135,57 @@ func TestSnapshotOperationsAndPublicBoundary(t *testing.T) {
 		t.Fatalf("expected snapshot_id in CreateSandbox body, got %#v", gotCreateSandboxBody)
 	}
 }
+
+func TestPoweroffSandboxAndWaitUntilPoweredOff(t *testing.T) {
+	waitCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes/box_pwr1/poweroff":
+			_, _ = w.Write([]byte(`{"id":"box_pwr1","name":"demo","state":"powering_off","network":"gateway","allowed_hosts":[],"created_ms":1700000000000,"spec":{"runtime":"sandbox-vm","cpu":{"vcpus":4,"memory_mb":8192},"disk_mb":51200,"network":"gateway"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/sandboxes/box_pwr1":
+			_, _ = w.Write([]byte(`{"id":"box_pwr1","name":"demo","state":"powering_off","network":"gateway","allowed_hosts":[],"created_ms":1700000000000,"spec":{"runtime":"sandbox-vm","cpu":{"vcpus":4,"memory_mb":8192},"disk_mb":51200,"network":"gateway"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/sandboxes/box_pwr1/wait":
+			waitCalls++
+			if got := r.URL.Query().Get("while_state"); got != "powering_off" {
+				t.Fatalf("expected while_state=powering_off, got %q", got)
+			}
+			_, _ = w.Write([]byte(`{"id":"box_pwr1","name":"demo","state":"powered_off","network":"gateway","allowed_hosts":[],"created_ms":1700000000000,"spec":{"runtime":"sandbox-vm","cpu":{"vcpus":4,"memory_mb":8192},"disk_mb":51200,"network":"gateway"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes/box_terminated/poweroff":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":{"code":"sandbox_not_poweroffable","detail":"Cannot power off a terminated or failed box"}}`))
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(WithBaseURL(srv.URL), WithAPIKey("rsi_test"), WithProject("research"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	box, err := c.PoweroffSandbox(ctx, "box_pwr1")
+	if err != nil || box.Id != "box_pwr1" || box.State != "powering_off" {
+		t.Fatalf("PoweroffSandbox = %+v, %v", box, err)
+	}
+
+	off, err := c.WaitUntilPoweredOff(ctx, "box_pwr1")
+	if err != nil || off.State != "powered_off" || waitCalls != 1 {
+		t.Fatalf("WaitUntilPoweredOff = %+v, %v (waitCalls=%d)", off, err, waitCalls)
+	}
+
+	if _, err := c.PoweroffSandbox(ctx, "box_terminated"); err == nil {
+		t.Fatal("expected 409 conflict error")
+	} else {
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict {
+			t.Fatalf("expected 409 APIError, got %T %v", err, err)
+		}
+	}
+
+	if _, err := c.PoweroffSandbox(ctx, ".."); err == nil {
+		t.Fatal("expected invalid sandbox_id error")
+	}
+}

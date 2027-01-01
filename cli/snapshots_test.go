@@ -198,3 +198,64 @@ func TestSnapshotsCLIAndBoxCreateSnapshot(t *testing.T) {
 		t.Fatal("expected error for invalid --snapshot ID")
 	}
 }
+
+func TestBoxPoweroffCLI(t *testing.T) {
+	waitCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes/box_pwr1/poweroff":
+			_, _ = w.Write([]byte(`{"id":"box_pwr1","name":"demo","state":"powering_off","network":"gateway","allowed_hosts":[],"created_ms":1700000000000,"spec":{"runtime":"sandbox-vm","cpu":{"vcpus":4,"memory_mb":8192},"disk_mb":51200,"network":"gateway"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/sandboxes/box_pwr1":
+			_, _ = w.Write([]byte(`{"id":"box_pwr1","name":"demo","state":"powering_off","network":"gateway","allowed_hosts":[],"created_ms":1700000000000,"spec":{"runtime":"sandbox-vm","cpu":{"vcpus":4,"memory_mb":8192},"disk_mb":51200,"network":"gateway"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/sandboxes/box_pwr1/wait":
+			waitCalls++
+			if got := r.URL.Query().Get("while_state"); got != "powering_off" {
+				t.Fatalf("expected while_state=powering_off, got %q", got)
+			}
+			_, _ = w.Write([]byte(`{"id":"box_pwr1","name":"demo","state":"powered_off","network":"gateway","allowed_hosts":[],"created_ms":1700000000000,"spec":{"runtime":"sandbox-vm","cpu":{"vcpus":4,"memory_mb":8192},"disk_mb":51200,"network":"gateway"}}`))
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("RSIBOX_API_URL", srv.URL)
+	t.Setenv("RSIBOX_API_KEY", testAPIKey)
+	t.Setenv("RSIBOX_PROJECT", "research")
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	// Immediate poweroff without --wait.
+	out, stderr, err := runCLI(t, "box", "poweroff", "box_pwr1")
+	if err != nil {
+		t.Fatalf("box poweroff failed: %v\nstderr: %s", err, stderr)
+	}
+	if strings.TrimSpace(out) != "box_pwr1\tpowering_off" {
+		t.Fatalf("unexpected box poweroff output: %q", out)
+	}
+	if waitCalls != 0 {
+		t.Fatalf("expected 0 wait calls without --wait, got %d", waitCalls)
+	}
+
+	// Poweroff with --wait --json.
+	jsonOut, stderr, err := runCLI(t, "box", "poweroff", "box_pwr1", "--wait", "--json")
+	if err != nil {
+		t.Fatalf("box poweroff --wait --json failed: %v\nstderr: %s", err, stderr)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(jsonOut), &parsed); err != nil || parsed["id"] != "box_pwr1" || parsed["state"] != "powered_off" {
+		t.Fatalf("unexpected box poweroff --wait --json output:\n%s (err=%v)", jsonOut, err)
+	}
+	if waitCalls != 1 {
+		t.Fatalf("expected 1 wait call with --wait, got %d", waitCalls)
+	}
+
+	// Help text explains retention for snapshots vs stop.
+	helpOut, _, err := runCLI(t, "box", "poweroff", "--help")
+	if err != nil {
+		t.Fatalf("box poweroff --help failed: %v", err)
+	}
+	if !strings.Contains(helpOut, "snapshot") || !strings.Contains(helpOut, "stop") {
+		t.Fatalf("expected poweroff help text to explain snapshot vs stop:\n%s", helpOut)
+	}
+}
