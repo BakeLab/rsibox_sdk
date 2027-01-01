@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -51,37 +50,6 @@ func formatVolumeMode(readOnly bool) string {
 	return "rw"
 }
 
-func formatBytes(b int64) string {
-	if b < 0 {
-		return "-"
-	}
-	const (
-		kib = 1024
-		mib = 1024 * kib
-		gib = 1024 * mib
-		tib = 1024 * gib
-	)
-	switch {
-	case b >= tib:
-		return fmt.Sprintf("%.1f TiB", float64(b)/float64(tib))
-	case b >= gib:
-		return fmt.Sprintf("%.1f GiB", float64(b)/float64(gib))
-	case b >= mib:
-		return fmt.Sprintf("%.1f MiB", float64(b)/float64(mib))
-	case b >= kib:
-		return fmt.Sprintf("%.1f KiB", float64(b)/float64(kib))
-	default:
-		return fmt.Sprintf("%d B", b)
-	}
-}
-
-func formatOptBytes(b *int64) string {
-	if b == nil {
-		return "-"
-	}
-	return formatBytes(*b)
-}
-
 func printVolumeSummary(w io.Writer, vol rsibox.Volume) error {
 	pairs := [][2]string{
 		{"id", vol.ID},
@@ -125,9 +93,20 @@ func volumesCommand(a *app) *cobra.Command {
 		Aliases: []string{"volumes", "volume", "vol"},
 		Short:   "Create, list, inspect, resize, delete, and browse persistent regional storage",
 	}
+	root.AddCommand(
+		volumeListCmd(a),
+		volumeCreateCmd(a),
+		volumeGetCmd(a),
+		volumeResizeCmd(a),
+		volumeDeleteCmd(a),
+		volumeFilesCmd(a),
+	)
+	return root
+}
 
-	var listJSON bool
-	listCmd := &cobra.Command{
+func volumeListCmd(a *app) *cobra.Command {
+	var asJSON bool
+	cmd := &cobra.Command{
 		Use:     "list",
 		Aliases: []string{"ls"},
 		Short:   "List persistent regional volumes",
@@ -141,7 +120,7 @@ func volumesCommand(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if listJSON {
+			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), res)
 			}
 			if len(res.Items) == 0 {
@@ -163,20 +142,28 @@ func volumesCommand(a *app) *cobra.Command {
 			return writeTable(cmd.OutOrStdout(), []string{"ID", "NAME", "SIZE", "USED", "REGION", "MODE", "STATE", "MOUNTS"}, rows)
 		},
 	}
-	listCmd.Flags().BoolVar(&listJSON, "json", false, "Output JSON")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output JSON")
+	return cmd
+}
 
-	var createName, createSize, createRegion string
-	var createReadOnly, createJSON bool
-	createCmd := &cobra.Command{
+func volumeCreateCmd(a *app) *cobra.Command {
+	var (
+		name     string
+		size     string
+		region   string
+		readOnly bool
+		asJSON   bool
+	)
+	cmd := &cobra.Command{
 		Use:   "create",
 		Short: "Create a persistent regional volume",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			name := strings.TrimSpace(createName)
-			if name == "" {
+			trimmedName := strings.TrimSpace(name)
+			if trimmedName == "" {
 				return errors.New("--name is required")
 			}
-			sizeGiB, err := parseVolumeSizeGiB(createSize)
+			sizeGiB, err := parseVolumeSizeGiB(size)
 			if err != nil {
 				return err
 			}
@@ -184,30 +171,33 @@ func volumesCommand(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			req := rsibox.CreateVolumeRequest{Name: name, SizeGiB: sizeGiB, Region: strings.TrimSpace(createRegion), Project: a.project}
-			if createReadOnly {
+			req := rsibox.CreateVolumeRequest{Name: trimmedName, SizeGiB: sizeGiB, Region: strings.TrimSpace(region), Project: a.project}
+			if readOnly {
 				req.ReadOnly = rsibox.Ptr(true)
 			}
 			vol, err := c.CreateVolume(cmd.Context(), req)
 			if err != nil {
 				return err
 			}
-			if createJSON {
+			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), vol)
 			}
 			return printVolumeSummary(cmd.OutOrStdout(), vol)
 		},
 	}
-	createCmd.Flags().StringVar(&createName, "name", "", "Volume name (required)")
-	createCmd.Flags().StringVar(&createSize, "size", "", "Volume size in GiB, e.g. 100, 100GiB, or 1TiB (required)")
-	createCmd.Flags().StringVar(&createRegion, "region", "", "Target region (optional)")
-	createCmd.Flags().BoolVar(&createReadOnly, "read-only", false, "Create volume in read-only mode")
-	createCmd.Flags().BoolVar(&createJSON, "json", false, "Output JSON")
-	_ = createCmd.MarkFlagRequired("name")
-	_ = createCmd.MarkFlagRequired("size")
+	cmd.Flags().StringVar(&name, "name", "", "Volume name (required)")
+	cmd.Flags().StringVar(&size, "size", "", "Volume size in GiB, e.g. 100, 100GiB, or 1TiB (required)")
+	cmd.Flags().StringVar(&region, "region", "", "Target region (optional)")
+	cmd.Flags().BoolVar(&readOnly, "read-only", false, "Create volume in read-only mode")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output JSON")
+	_ = cmd.MarkFlagRequired("name")
+	_ = cmd.MarkFlagRequired("size")
+	return cmd
+}
 
-	var getJSON bool
-	getCmd := &cobra.Command{
+func volumeGetCmd(a *app) *cobra.Command {
+	var asJSON bool
+	cmd := &cobra.Command{
 		Use:   "get <VOLUME_ID>",
 		Short: "Inspect a persistent regional volume",
 		Args:  cobra.ExactArgs(1),
@@ -220,22 +210,27 @@ func volumesCommand(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if getJSON {
+			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), vol)
 			}
 			return printVolumeSummary(cmd.OutOrStdout(), vol)
 		},
 	}
-	getCmd.Flags().BoolVar(&getJSON, "json", false, "Output JSON")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output JSON")
+	return cmd
+}
 
-	var resizeSize string
-	var resizeJSON bool
-	resizeCmd := &cobra.Command{
+func volumeResizeCmd(a *app) *cobra.Command {
+	var (
+		size   string
+		asJSON bool
+	)
+	cmd := &cobra.Command{
 		Use:   "resize <VOLUME_ID>",
 		Short: "Resize a persistent regional volume",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			sizeGiB, err := parseVolumeSizeGiB(resizeSize)
+			sizeGiB, err := parseVolumeSizeGiB(size)
 			if err != nil {
 				return err
 			}
@@ -250,18 +245,21 @@ func volumesCommand(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if resizeJSON {
+			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), vol)
 			}
 			return printVolumeSummary(cmd.OutOrStdout(), vol)
 		},
 	}
-	resizeCmd.Flags().StringVar(&resizeSize, "size", "", "New volume size in GiB, e.g. 200, 200GiB, or 1TiB (required)")
-	resizeCmd.Flags().BoolVar(&resizeJSON, "json", false, "Output JSON")
-	_ = resizeCmd.MarkFlagRequired("size")
+	cmd.Flags().StringVar(&size, "size", "", "New volume size in GiB, e.g. 200, 200GiB, or 1TiB (required)")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output JSON")
+	_ = cmd.MarkFlagRequired("size")
+	return cmd
+}
 
-	var deleteJSON bool
-	deleteCmd := &cobra.Command{
+func volumeDeleteCmd(a *app) *cobra.Command {
+	var asJSON bool
+	cmd := &cobra.Command{
 		Use:     "delete <VOLUME_ID>",
 		Aliases: []string{"rm"},
 		Short:   "Delete an unattached persistent regional volume",
@@ -275,17 +273,36 @@ func volumesCommand(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if deleteJSON {
+			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), res)
 			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Deleted volume %s\n", res.ID)
 			return err
 		},
 	}
-	deleteCmd.Flags().BoolVar(&deleteJSON, "json", false, "Output JSON")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output JSON")
+	return cmd
+}
 
-	var lsJSON bool
-	lsCmd := &cobra.Command{
+func volumeFilesCmd(a *app) *cobra.Command {
+	filesCmd := &cobra.Command{
+		Use:     "files",
+		Aliases: []string{"file"},
+		Short:   "Browse and transfer files in persistent storage volumes",
+	}
+	filesCmd.AddCommand(
+		volumeFilesLsCmd(a),
+		volumeFilesMkdirCmd(a),
+		volumeFilesUploadCmd(a),
+		volumeFilesDownloadCmd(a),
+		volumeFilesRmCmd(a),
+	)
+	return filesCmd
+}
+
+func volumeFilesLsCmd(a *app) *cobra.Command {
+	var asJSON bool
+	cmd := &cobra.Command{
 		Use:   "ls <VOLUME_ID> [PATH]",
 		Short: "List files in a persistent volume",
 		Args:  cobra.RangeArgs(1, 2),
@@ -302,7 +319,7 @@ func volumesCommand(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if lsJSON {
+			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), res)
 			}
 			if len(res.Entries) == 0 {
@@ -320,9 +337,12 @@ func volumesCommand(a *app) *cobra.Command {
 			return writeTable(cmd.OutOrStdout(), []string{"TYPE", "SIZE", "MODIFIED", "NAME"}, rows)
 		},
 	}
-	lsCmd.Flags().BoolVar(&lsJSON, "json", false, "Output JSON")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output JSON")
+	return cmd
+}
 
-	mkdirCmd := &cobra.Command{
+func volumeFilesMkdirCmd(a *app) *cobra.Command {
+	return &cobra.Command{
 		Use:   "mkdir <VOLUME_ID> <PATH>",
 		Short: "Create a directory in a persistent volume",
 		Args:  cobra.ExactArgs(2),
@@ -338,9 +358,11 @@ func volumesCommand(a *app) *cobra.Command {
 			return err
 		},
 	}
+}
 
-	var uploadNoClobber bool
-	uploadCmd := &cobra.Command{
+func volumeFilesUploadCmd(a *app) *cobra.Command {
+	var noClobber bool
+	cmd := &cobra.Command{
 		Use:   "upload <VOLUME_ID> <LOCAL_FILE> <REMOTE_PATH>",
 		Short: "Upload a local file to a persistent volume",
 		Args:  cobra.ExactArgs(3),
@@ -363,7 +385,7 @@ func volumesCommand(a *app) *cobra.Command {
 				return err
 			}
 			var opts rsibox.UploadVolumeFileOptions
-			if uploadNoClobber {
+			if noClobber {
 				opts.IfNoneMatch = "*"
 			}
 			written, err := c.UploadVolumeFileChunkedWithOptions(cmd.Context(), volumeID, remotePath, f, rsibox.VolumeFileChunkSize, opts)
@@ -374,64 +396,47 @@ func volumesCommand(a *app) *cobra.Command {
 			return err
 		},
 	}
-	uploadCmd.Flags().BoolVar(&uploadNoClobber, "no-clobber", false, "Fail if the destination file already exists (sends if_none_match=*)")
+	cmd.Flags().BoolVar(&noClobber, "no-clobber", false, "Fail if the destination file already exists (sends if_none_match=*)")
+	return cmd
+}
 
-	downloadCmd := &cobra.Command{
+func volumeFilesDownloadCmd(a *app) *cobra.Command {
+	return &cobra.Command{
 		Use:   "download <VOLUME_ID> <REMOTE_PATH> <LOCAL_FILE>",
 		Short: "Download a file from a persistent volume",
 		Args:  cobra.ExactArgs(3),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			volumeID, remotePath, localPath := args[0], args[1], args[2]
-			dir := filepath.Dir(localPath)
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				return err
-			}
-			tmp, err := os.CreateTemp(dir, ".rsibox-vol-download-*")
-			if err != nil {
-				return err
-			}
-			tmpPath := tmp.Name()
-			cleanup := true
-			defer func() {
-				if cleanup {
-					_ = os.Remove(tmpPath)
-				}
-			}()
-
 			c, err := a.client()
 			if err != nil {
-				_ = tmp.Close()
 				return err
 			}
-			rc, err := c.DownloadVolumeFile(cmd.Context(), volumeID, remotePath)
-			if err != nil {
-				_ = tmp.Close()
-				return err
-			}
-			n, copyErr := io.Copy(tmp, rc)
-			closeErr := rc.Close()
-			if copyErr != nil {
-				_ = tmp.Close()
-				return copyErr
-			}
-			if closeErr != nil {
-				_ = tmp.Close()
+			var n int64
+			err = downloadToFileAtomic(localPath, ".rsibox-vol-download-*", func(tmp *os.File) error {
+				rc, dlErr := c.DownloadVolumeFile(cmd.Context(), volumeID, remotePath)
+				if dlErr != nil {
+					return dlErr
+				}
+				var copyErr error
+				n, copyErr = io.Copy(tmp, rc)
+				closeErr := rc.Close()
+				if copyErr != nil {
+					return copyErr
+				}
 				return closeErr
-			}
-			if err := tmp.Close(); err != nil {
+			})
+			if err != nil {
 				return err
 			}
-			if err := os.Rename(tmpPath, localPath); err != nil {
-				return err
-			}
-			cleanup = false
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Downloaded %d bytes -> %s\n", n, localPath)
 			return err
 		},
 	}
+}
 
-	var rmRecursive bool
-	rmCmd := &cobra.Command{
+func volumeFilesRmCmd(a *app) *cobra.Command {
+	var recursive bool
+	cmd := &cobra.Command{
 		Use:   "rm <VOLUME_ID> <PATH>",
 		Short: "Remove a file or directory from a persistent volume",
 		Args:  cobra.ExactArgs(2),
@@ -440,22 +445,13 @@ func volumesCommand(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := c.DeleteVolumeFile(cmd.Context(), args[0], args[1], rmRecursive); err != nil {
+			if err := c.DeleteVolumeFile(cmd.Context(), args[0], args[1], recursive); err != nil {
 				return err
 			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Removed %s\n", args[1])
 			return err
 		},
 	}
-	rmCmd.Flags().BoolVarP(&rmRecursive, "recursive", "r", false, "Remove directories and their contents recursively")
-
-	filesCmd := &cobra.Command{
-		Use:     "files",
-		Aliases: []string{"file"},
-		Short:   "Browse and transfer files in persistent storage volumes",
-	}
-	filesCmd.AddCommand(lsCmd, mkdirCmd, uploadCmd, downloadCmd, rmCmd)
-
-	root.AddCommand(listCmd, createCmd, getCmd, resizeCmd, deleteCmd, filesCmd)
-	return root
+	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "Remove directories and their contents recursively")
+	return cmd
 }
