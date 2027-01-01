@@ -2346,3 +2346,24 @@ func TestBoxExtendCommand(t *testing.T) {
 		})
 	}
 }
+
+func TestDoctorSucceedsWithUnsetHome(t *testing.T) {
+	mg := newMockGateway(t)
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("RSIBOX_API_URL", mg.server.URL)
+	t.Setenv("RSIBOX_API_KEY", testAPIKey)
+	t.Setenv("RSIBOX_PROJECT", "")
+
+	docOut, _, err := runCLI(t, "doctor", "--json")
+	if err != nil {
+		t.Fatalf("doctor --json with unset HOME failed: %v (out=%s)", err, docOut)
+	}
+	var report doctorReport
+	if err := json.Unmarshal([]byte(docOut), &report); err != nil {
+		t.Fatalf("parse doctor JSON: %v", err)
+	}
+	if !report.OK {
+		t.Fatalf("expected doctor OK=true with unset HOME, got %+v", report)
+	}
+}

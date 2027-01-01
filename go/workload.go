@@ -13,7 +13,12 @@ import (
 	"time"
 )
 
-const guestAgent = "/usr/bin/bb-guest-agent"
+const (
+	guestAgent             = "/usr/bin/bb-guest-agent"
+	maxWorkloadProofTTL    = 60
+	workloadClockSkewSlack = 15
+	workloadRefreshMargin  = 10
+)
 
 func hasGuestAgent() bool {
 	if runtime.GOOS != "linux" {
@@ -46,7 +51,7 @@ func (w *workloadCredential) token(ctx context.Context) (string, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	now := time.Now().Unix()
-	if w.proof.ExpiresAt > now+10 {
+	if w.proof.ExpiresAt > now+workloadRefreshMargin {
 		return w.proof.Token, nil
 	}
 	raw, err := w.request(ctx)
@@ -57,8 +62,13 @@ func (w *workloadCredential) token(ctx context.Context) (string, error) {
 	now = time.Now().Unix()
 	if err != nil || json.Unmarshal(raw, &proof) != nil ||
 		!strings.HasPrefix(proof.Token, "bbw1.") || !ValidToken(proof.Token) ||
-		proof.ExpiresAt <= now || proof.ExpiresAt > now+60 {
+		proof.ExpiresAt <= now || proof.ExpiresAt > now+maxWorkloadProofTTL+workloadClockSkewSlack {
 		return "", errors.New("Box identity unavailable or expired. Use a Box created with --recursive or supply an API key")
+	}
+	// Cap the cached expiry to the local TTL bound so positive control-plane
+	// clock skew cannot delay proof refresh past the server-side lifetime.
+	if maxExp := now + maxWorkloadProofTTL; proof.ExpiresAt > maxExp {
+		proof.ExpiresAt = maxExp
 	}
 	w.proof = proof
 	return proof.Token, nil

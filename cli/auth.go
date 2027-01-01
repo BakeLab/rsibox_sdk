@@ -427,13 +427,21 @@ func runDoctorChecks(ctx context.Context, a *app) []doctorCheck {
 			doctorCheck{Name: "project", Status: "warn", Detail: "skipped (invalid API URL)"},
 		)
 	}
+	c, err := a.client()
 	if cfgErr != nil {
-		checks = append(checks, doctorCheck{Name: "config", Status: "fail", Detail: cfgErr.Error(), Hint: "Set XDG_CONFIG_HOME to an absolute path or unset it"})
+		if err == nil && os.Getenv("XDG_CONFIG_HOME") == "" {
+			checks = append(checks, doctorCheck{Name: "config", Status: "ok", Detail: fmt.Sprintf("%s (no config dir: %v)", origin, cfgErr)})
+		} else {
+			hint := "Set XDG_CONFIG_HOME to an absolute path or unset it"
+			if os.Getenv("XDG_CONFIG_HOME") == "" {
+				hint = "Set HOME or XDG_CONFIG_HOME to an absolute path"
+			}
+			checks = append(checks, doctorCheck{Name: "config", Status: "fail", Detail: cfgErr.Error(), Hint: hint})
+		}
 	} else {
 		checks = append(checks, doctorCheck{Name: "config", Status: "ok", Detail: fmt.Sprintf("%s (config: %s)", origin, cfgDir)})
 	}
 
-	c, err := a.client()
 	if err != nil {
 		return append(checks,
 			doctorCheck{Name: "auth", Status: "fail", Detail: err.Error(), Hint: fmt.Sprintf("Run '%s login' or set RSIBOX_API_KEY", bin)},
