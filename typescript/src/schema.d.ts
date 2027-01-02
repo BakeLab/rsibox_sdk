@@ -442,7 +442,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get offered GPU models/classes, per-GPU ratios, and team limits */
+        /** Get offered GPU models/classes, per-GPU ratios, and organization limits */
         get: operations["getProjectOffers"];
         put?: never;
         post?: never;
@@ -595,7 +595,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List team-private and official public datasets with storage usage */
+        /** List organization-private and official public datasets with storage usage */
         get: operations["listDatasets"];
         put?: never;
         post?: never;
@@ -1400,7 +1400,13 @@ export interface components {
         DatasetImportJobStatus: "queued" | "running" | "succeeded" | "failed";
         Dataset: {
             id: string;
-            team_id: string | null;
+            /** @description Owning organization ID, or null for official public datasets. */
+            org_id?: string | null;
+            /**
+             * @deprecated
+             * @description Deprecated alias for org_id retained during migration.
+             */
+            team_id?: string | null;
             name: string;
             visibility: components["schemas"]["DatasetVisibility"];
             source_type: components["schemas"]["DatasetSourceType"];
@@ -1430,7 +1436,13 @@ export interface components {
             id: string;
             dataset_id: string;
             version_id: string;
-            team_id: string;
+            /** @description Owning organization ID. */
+            org_id?: string;
+            /**
+             * @deprecated
+             * @description Deprecated alias for org_id retained during migration.
+             */
+            team_id?: string;
             source_type: components["schemas"]["DatasetSourceType"];
             source_uri: string;
             status: components["schemas"]["DatasetImportJobStatus"];

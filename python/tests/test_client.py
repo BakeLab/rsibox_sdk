@@ -1537,7 +1537,8 @@ def test_datasets_api() -> None:
             return 202, {}, {
                 "dataset": {
                     "id": "ds_01",
-                    "team_id": "team_1",
+                    "org_id": "org_1",
+                    "team_id": "org_1",
                     "name": "fineweb-edu",
                     "visibility": "private",
                     "source_type": "huggingface",
@@ -1561,7 +1562,8 @@ def test_datasets_api() -> None:
                     "id": "dij_01",
                     "dataset_id": "ds_01",
                     "version_id": "dsv_01",
-                    "team_id": "team_1",
+                    "org_id": "org_1",
+                    "team_id": "org_1",
                     "source_type": "huggingface",
                     "source_uri": "HuggingFaceFW/fineweb-edu",
                     "status": "queued",
@@ -1575,7 +1577,8 @@ def test_datasets_api() -> None:
                 "items": [
                     {
                         "id": "ds_01",
-                        "team_id": "team_1",
+                        "org_id": "org_1",
+                        "team_id": "org_1",
                         "name": "fineweb-edu",
                         "visibility": "private",
                         "source_type": "huggingface",
@@ -1596,7 +1599,8 @@ def test_datasets_api() -> None:
             return 200, {}, {
                 "dataset": {
                     "id": "ds_01",
-                    "team_id": "team_1",
+                    "org_id": "org_1",
+                    "team_id": "org_1",
                     "name": "fineweb-edu",
                     "visibility": "private",
                     "source_type": "huggingface",

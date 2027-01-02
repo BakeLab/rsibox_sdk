@@ -902,7 +902,7 @@ paths:
     get:
       operationId: getProjectOffers
       tags: [discovery]
-      summary: Get offered GPU models/classes, per-GPU ratios, and team limits
+      summary: Get offered GPU models/classes, per-GPU ratios, and organization limits
       parameters:
         - name: slug
           in: path
@@ -1140,7 +1140,7 @@ paths:
     get:
       operationId: listDatasets
       tags: [datasets]
-      summary: List team-private and official public datasets with storage usage
+      summary: List organization-private and official public datasets with storage usage
       responses:
         '200':
           description: Accessible datasets and private storage usage summary
@@ -3324,7 +3324,6 @@ components:
       type: object
       required:
         - id
-        - team_id
         - name
         - visibility
         - source_type
@@ -3336,9 +3335,15 @@ components:
       properties:
         id:
           type: string
+        org_id:
+          type: string
+          nullable: true
+          description: Owning organization ID, or null for official public datasets.
         team_id:
           type: string
           nullable: true
+          deprecated: true
+          description: Deprecated alias for org_id retained during migration.
         name:
           type: string
         visibility:
@@ -3399,7 +3404,6 @@ components:
         - id
         - dataset_id
         - version_id
-        - team_id
         - source_type
         - source_uri
         - status
@@ -3413,8 +3417,13 @@ components:
           type: string
         version_id:
           type: string
+        org_id:
+          type: string
+          description: Owning organization ID.
         team_id:
           type: string
+          deprecated: true
+          description: Deprecated alias for org_id retained during migration.
         source_type:
           $ref: '#/components/schemas/DatasetSourceType'
         source_uri:

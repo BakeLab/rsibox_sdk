@@ -1034,7 +1034,8 @@ func TestDatasetsAPI(t *testing.T) {
 			_, _ = io.WriteString(w, `{
 				"dataset": {
 					"id": "ds_01",
-					"team_id": "team_1",
+					"org_id": "org_1",
+					"team_id": "org_1",
 					"name": "fineweb-edu",
 					"visibility": "private",
 					"source_type": "huggingface",
@@ -1058,7 +1059,8 @@ func TestDatasetsAPI(t *testing.T) {
 					"id": "dij_01",
 					"dataset_id": "ds_01",
 					"version_id": "dsv_01",
-					"team_id": "team_1",
+					"org_id": "org_1",
+					"team_id": "org_1",
 					"source_type": "huggingface",
 					"source_uri": "HuggingFaceFW/fineweb-edu",
 					"status": "queued",
@@ -1072,7 +1074,8 @@ func TestDatasetsAPI(t *testing.T) {
 				"items": [
 					{
 						"id": "ds_01",
-						"team_id": "team_1",
+						"org_id": "org_1",
+						"team_id": "org_1",
 						"name": "fineweb-edu",
 						"visibility": "private",
 						"source_type": "huggingface",
@@ -1084,6 +1087,7 @@ func TestDatasetsAPI(t *testing.T) {
 					},
 					{
 						"id": "ds_pub",
+						"org_id": null,
 						"team_id": null,
 						"name": "imagenet",
 						"visibility": "public",
@@ -1105,7 +1109,8 @@ func TestDatasetsAPI(t *testing.T) {
 			_, _ = io.WriteString(w, `{
 				"dataset": {
 					"id": "ds_01",
-					"team_id": "team_1",
+					"org_id": "org_1",
+					"team_id": "org_1",
 					"name": "fineweb-edu",
 					"visibility": "private",
 					"source_type": "huggingface",
@@ -1131,7 +1136,8 @@ func TestDatasetsAPI(t *testing.T) {
 					"id": "dij_01",
 					"dataset_id": "ds_01",
 					"version_id": "dsv_01",
-					"team_id": "team_1",
+					"org_id": "org_1",
+					"team_id": "org_1",
 					"source_type": "huggingface",
 					"source_uri": "HuggingFaceFW/fineweb-edu",
 					"status": "succeeded",
@@ -1144,6 +1150,7 @@ func TestDatasetsAPI(t *testing.T) {
 			_, _ = io.WriteString(w, `{
 				"dataset": {
 					"id": "ds_pub",
+					"org_id": null,
 					"team_id": null,
 					"name": "imagenet",
 					"visibility": "public",
