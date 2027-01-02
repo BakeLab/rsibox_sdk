@@ -75,7 +75,7 @@ func enrollCommand(a *app) *cobra.Command {
 		},
 	}
 	fs := cmd.Flags()
-	fs.StringVar(&org, "org", "", "Organization slug (defaults to your active team)")
+	fs.StringVar(&org, "org", "", "Organization slug (defaults to your active organization)")
 	fs.BoolVar(&reissue, "reissue", false, "Issue a fresh one-time ticket for an existing node")
 	fs.BoolVar(&asJSON, "json", false, "Output enrollment ticket response as JSON")
 	return cmd

@@ -639,7 +639,8 @@ class DatasetImportJobStatus(StrEnum):
 
 class Dataset(TypedDict):
     id: str
-    team_id: str | None
+    org_id: NotRequired[str | None]
+    team_id: NotRequired[str | None]
     name: str
     visibility: DatasetVisibility
     source_type: DatasetSourceType
@@ -665,7 +666,8 @@ class DatasetImportJob(TypedDict):
     id: str
     dataset_id: str
     version_id: str
-    team_id: str
+    org_id: NotRequired[str]
+    team_id: NotRequired[str]
     source_type: DatasetSourceType
     source_uri: str
     status: DatasetImportJobStatus

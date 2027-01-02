@@ -746,7 +746,8 @@ describe("RsiboxClient (TypeScript)", () => {
           JSON.stringify({
             dataset: {
               id: "ds_01",
-              team_id: "team_1",
+              org_id: "org_1",
+              team_id: "org_1",
               name: "fineweb-edu",
               visibility: "private",
               source_type: "huggingface",
@@ -770,7 +771,8 @@ describe("RsiboxClient (TypeScript)", () => {
               id: "dij_01",
               dataset_id: "ds_01",
               version_id: "dsv_01",
-              team_id: "team_1",
+              org_id: "org_1",
+              team_id: "org_1",
               source_type: "huggingface",
               source_uri: "HuggingFaceFW/fineweb-edu",
               status: "queued",
@@ -788,7 +790,8 @@ describe("RsiboxClient (TypeScript)", () => {
             items: [
               {
                 id: "ds_01",
-                team_id: "team_1",
+                org_id: "org_1",
+                team_id: "org_1",
                 name: "fineweb-edu",
                 visibility: "private",
                 source_type: "huggingface",
@@ -813,7 +816,8 @@ describe("RsiboxClient (TypeScript)", () => {
           JSON.stringify({
             dataset: {
               id: "ds_01",
-              team_id: "team_1",
+              org_id: "org_1",
+              team_id: "org_1",
               name: "fineweb-edu",
               visibility: "private",
               source_type: "huggingface",

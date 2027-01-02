@@ -254,13 +254,19 @@ type CreditsResponse struct {
 
 // Dataset defines model for Dataset.
 type Dataset struct {
-	CreatedAt  int64             `json:"created_at"`
-	Id         string            `json:"id"`
-	Name       string            `json:"name"`
+	CreatedAt int64  `json:"created_at"`
+	Id        string `json:"id"`
+	Name      string `json:"name"`
+
+	// OrgId Owning organization ID, or null for official public datasets.
+	OrgId      *string           `json:"org_id"`
 	SizeBytes  int64             `json:"size_bytes"`
 	SourceType DatasetSourceType `json:"source_type"`
 	SourceUri  string            `json:"source_uri"`
 	Status     DatasetStatus     `json:"status"`
+
+	// TeamId Deprecated alias for org_id retained during migration.
+	// Deprecated:
 	TeamId     *string           `json:"team_id"`
 	UpdatedAt  int64             `json:"updated_at"`
 	Visibility DatasetVisibility `json:"visibility"`
@@ -275,16 +281,22 @@ type DatasetDetailResponse struct {
 
 // DatasetImportJob defines model for DatasetImportJob.
 type DatasetImportJob struct {
-	CreatedAt    int64                  `json:"created_at"`
-	DatasetId    string                 `json:"dataset_id"`
-	ErrorMessage *string                `json:"error_message"`
-	Id           string                 `json:"id"`
-	SourceType   DatasetSourceType      `json:"source_type"`
-	SourceUri    string                 `json:"source_uri"`
-	Status       DatasetImportJobStatus `json:"status"`
-	TeamId       string                 `json:"team_id"`
-	UpdatedAt    int64                  `json:"updated_at"`
-	VersionId    string                 `json:"version_id"`
+	CreatedAt    int64   `json:"created_at"`
+	DatasetId    string  `json:"dataset_id"`
+	ErrorMessage *string `json:"error_message"`
+	Id           string  `json:"id"`
+
+	// OrgId Owning organization ID.
+	OrgId      *string                `json:"org_id,omitempty"`
+	SourceType DatasetSourceType      `json:"source_type"`
+	SourceUri  string                 `json:"source_uri"`
+	Status     DatasetImportJobStatus `json:"status"`
+
+	// TeamId Deprecated alias for org_id retained during migration.
+	// Deprecated:
+	TeamId    *string `json:"team_id,omitempty"`
+	UpdatedAt int64   `json:"updated_at"`
+	VersionId string  `json:"version_id"`
 }
 
 // DatasetImportJobStatus defines model for DatasetImportJobStatus.
