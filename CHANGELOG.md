@@ -2,6 +2,13 @@
 
 All notable user-facing changes to the RSIBox SDK and CLI are documented here.
 
+## [1.8.1] - 2027-01-02
+
+### Compatibility & Maintenance
+
+- **Datasets `org_id` migration compatibility**: Added `org_id` to `Dataset` and `DatasetImportJob` across OpenAPI, Go, Python, and TypeScript SDKs while retaining `team_id` as a deprecated optional alias, and aligned remaining organization wording in OpenAPI summaries and `rsi nodes` CLI help (#66).
+- **PyPI release packaging**: Published platform-specific wheels only to PyPI, dropping the source tarball (#65).
+
 ## [1.8.0] - 2027-01-01
 
 ### New Features

@@ -132,7 +132,7 @@ export interface DownloadFileResult {
   sha256: string;
 }
 
-export const SDK_VERSION = "1.8.0";
+export const SDK_VERSION = "1.8.1";
 
 const USER_AGENT = `rsibox-ts/${SDK_VERSION}`;
 const TERMINAL_SANDBOX_STATES = new Set(["failed", "terminated"]);
