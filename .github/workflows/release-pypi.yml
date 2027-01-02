@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: "Publish built wheels and sdist to PyPI via OIDC Trusted Publishing"
+        description: "Publish built wheels to PyPI via OIDC Trusted Publishing"
         type: boolean
         default: false
 
@@ -231,41 +231,9 @@ jobs:
           path: dist/*.whl
           if-no-files-found: error
 
-  build-sdist:
-    name: Build sdist
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Build source distribution
-        run: |
-          python -m pip install --upgrade pip build hatchling
-          mkdir -p dist
-          python -m build --sdist --no-isolation --outdir dist python
-          ls -lh dist/
-      - name: Verify sdist archive entries
-        run: |
-          python - <<'PY'
-          import glob, tarfile
-          sdists = glob.glob("dist/rsibox-*.tar.gz")
-          assert len(sdists) == 1, f"expected 1 sdist, got {sdists}"
-          with tarfile.open(sdists[0]) as tf:
-              names = tf.getnames()
-          for req in ("LICENSE", "THIRD_PARTY_NOTICES", "rsibox/__init__.py"):
-              assert any(n.endswith(f"/{req}") for n in names), f"missing {req} in {sdists[0]}"
-          print(f"Verified {sdists[0]} ({len(names)} entries)")
-          PY
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-sdist
-          path: dist/*.tar.gz
-          if-no-files-found: error
-
   publish:
     name: Publish to PyPI
-    needs: [verify-boundary, verify-tests, build-wheels, build-sdist]
+    needs: [verify-boundary, verify-tests, build-wheels]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
     runs-on: ubuntu-latest
     environment:
@@ -287,22 +255,17 @@ jobs:
       - name: Validate distributions with twine and verify license files
         run: |
           python -m pip install --upgrade pip twine
-          python -m twine check dist/*.whl dist/*.tar.gz
+          python -m twine check dist/*.whl
           python - <<'PY'
-          import glob, tarfile, zipfile
+          import glob, zipfile
           wheels = sorted(glob.glob("dist/rsibox-*.whl"))
-          sdists = sorted(glob.glob("dist/rsibox-*.tar.gz"))
-          assert wheels and len(sdists) == 1, f"unexpected dists: wheels={wheels} sdists={sdists}"
+          assert len(wheels) == 4, f"expected 4 wheels, got {wheels}"
           for whl in wheels:
               with zipfile.ZipFile(whl) as zf:
                   names = zf.namelist()
               for lf in ("LICENSE", "THIRD_PARTY_NOTICES"):
                   assert any(n.endswith(f".dist-info/licenses/{lf}") for n in names), f"missing {lf} in {whl}"
-          with tarfile.open(sdists[0]) as tf:
-              names = tf.getnames()
-          for lf in ("LICENSE", "THIRD_PARTY_NOTICES"):
-              assert any(n.endswith(f"/{lf}") for n in names), f"missing {lf} in {sdists[0]}"
-          print(f"Verified twine + licenses for {len(wheels)} wheels and 1 sdist")
+          print(f"Verified twine + licenses for {len(wheels)} wheels")
           PY
       - name: Publish to PyPI via OIDC Trusted Publishing
         uses: pypa/gh-action-pypi-publish@release/v1
